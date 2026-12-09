@@ -472,6 +472,14 @@ impl ConfigurationSchemaRegistry {
             ]),
             SettingSchema::new("workbench.statusBar.visible", SettingType::Boolean)
                 .with_default(json!(true)),
+            SettingSchema::new("workbench.editor.labelFormat", SettingType::String)
+                .with_default(json!("default"))
+                .with_enum(vec![
+                    json!("default"),
+                    json!("short"),
+                    json!("medium"),
+                    json!("long"),
+                ]),
             SettingSchema::new("workbench.colorTheme", SettingType::String),
             SettingSchema::new("workbench.colorCustomizations", SettingType::Object),
             SettingSchema::new("editor.tokenColorCustomizations", SettingType::Object),

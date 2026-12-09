@@ -78,11 +78,14 @@ describe('generate-keymaps command discovery and helpers', () => {
       'workbench.action.editor.previousChange',
       'editor.action.accessibleDiffViewer.next',
       'editor.action.accessibleDiffViewer.prev',
-      'closeAccessibleDiffViewer',
       'breadcrumbs.toggleToOn',
     ]) {
       assert.ok(ids.has(id), `expected window command '${id}'`);
     }
+    assert.ok(
+      !ids.has('closeAccessibleDiffViewer'),
+      'closeAccessibleDiffViewer does not exist in VS Code and must not be registered',
+    );
     // Non-command filenames must be excluded
     for (const bad of ['settings.json', 'keybindings.json', 'launch.json']) {
       assert.ok(!ids.has(bad), `filename '${bad}' must not be discovered as a command`);
@@ -301,13 +304,6 @@ describe('generate-keymaps command discovery and helpers', () => {
       null,
     );
     assert.equal(focusBc.when, 'breadcrumbsPossible && breadcrumbsVisible');
-
-    const closeAccDiff = { key: 'escape', command: 'closeAccessibleDiffViewer' };
-    assert.equal(
-      gen.carryWhen(closeAccDiff, [closeAccDiff], [{ key: 'escape', command: 'closeAccessibleDiffViewer', when: 'accessibleDiffViewerVisible' }]),
-      null,
-    );
-    assert.equal(closeAccDiff.when, 'accessibleDiffViewerVisible');
 
     const nextAccDiff = { key: 'f7', command: 'editor.action.accessibleDiffViewer.next' };
     assert.equal(
@@ -861,7 +857,6 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
         [`${m}+k ${m}+b`, 'editor.action.setSelectionAnchor', 'editorTextFocus'],
         [`${m}+k ${m}+k`, 'editor.action.selectFromAnchorToCursor', anchorSetWhen],
         ['escape', 'editor.action.cancelSelectionAnchor', anchorSetWhen],
-        ['escape', 'closeAccessibleDiffViewer', 'accessibleDiffViewerVisible'],
         ['f7', 'editor.action.accessibleDiffViewer.next', 'isInDiffEditor'],
         ['shift+f7', 'editor.action.accessibleDiffViewer.prev', 'isInDiffEditor'],
         ['alt+f5', 'workbench.action.compareEditor.nextChange', 'textCompareEditorVisible'],
@@ -902,18 +897,20 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
       assert.ok(toggleToOnIdx !== -1 && replaceDownIdx < toggleToOnIdx, `${osName}: inPlaceReplace.down/breadcrumbs.toggleToOn ordering`);
 
       // f7/shift+f7 must NOT be bound to compareEditor.{next,previous}Change; instead accessibleDiffViewer.{next,prev}
-      // follow wordHighlight.{next,prev}, and closeAccessibleDiffViewer follows cancelSelectionAnchor on escape.
+      // follow wordHighlight.{next,prev}. VS Code has no closeAccessibleDiffViewer keybinding (Escape is handled in the widget).
       assert.equal(findBinding(entries, 'f7', 'workbench.action.compareEditor.nextChange'), undefined, `${osName}: f7 must not bind compareEditor.nextChange`);
       assert.equal(findBinding(entries, 'shift+f7', 'workbench.action.compareEditor.previousChange'), undefined, `${osName}: shift+f7 must not bind compareEditor.previousChange`);
+      assert.equal(
+        entries.find((e) => e.command === 'closeAccessibleDiffViewer'),
+        undefined,
+        `${osName}.json: closeAccessibleDiffViewer does not exist in VS Code`,
+      );
       const whNextIdx = findIndex(entries, 'f7', 'editor.action.wordHighlight.next');
       const accNextIdx = findIndex(entries, 'f7', 'editor.action.accessibleDiffViewer.next');
       assert.ok(whNextIdx !== -1 && accNextIdx !== -1 && whNextIdx < accNextIdx, `${osName}: f7 wordHighlight/accessibleDiffViewer ordering`);
       const whPrevIdx = findIndex(entries, 'shift+f7', 'editor.action.wordHighlight.prev');
       const accPrevIdx = findIndex(entries, 'shift+f7', 'editor.action.accessibleDiffViewer.prev');
       assert.ok(whPrevIdx !== -1 && accPrevIdx !== -1 && whPrevIdx < accPrevIdx, `${osName}: shift+f7 wordHighlight/accessibleDiffViewer ordering`);
-      const cancelAnchorIdx = findIndex(entries, 'escape', 'editor.action.cancelSelectionAnchor');
-      const closeAccIdx = findIndex(entries, 'escape', 'closeAccessibleDiffViewer');
-      assert.ok(cancelAnchorIdx !== -1 && closeAccIdx !== -1 && cancelAnchorIdx < closeAccIdx, `${osName}: escape cancelSelectionAnchor/closeAccessibleDiffViewer ordering`);
 
       // compareEditor.{next,previous}Change must precede editor.{next,previous}Change on alt+f5/shift+alt+f5
       const cmpNextIdx = findIndex(entries, 'alt+f5', 'workbench.action.compareEditor.nextChange');
@@ -1043,8 +1040,8 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: false }), null);
     assert.equal(resolve(win, 'escape', { editorTextFocus: false, selectionAnchorSet: true }), null);
     assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
-    assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: true, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
-    assert.equal(resolve(win, 'escape', { editorTextFocus: false, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
+    assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: false, accessibleDiffViewerVisible: true }), null);
+    assert.equal(resolve(win, 'escape', { editorTextFocus: false, accessibleDiffViewerVisible: true }), null);
 
     // Change navigation: alt+f5/shift+alt+f5 in diff editors and normal modified editors;
     // f7/shift+f7 open Accessible Diff Viewer in diff editors and keep word highlights outside diff editors
@@ -1110,7 +1107,7 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(macLayered, 'cmd+k cmd+n', { editorTextFocus: true, isInDiffEditor: true, isInDiffRightEditor: true, resourceScheme: 'git' }), 'git.unstageSelectedRanges');
     assert.equal(resolve(macLayered, 'cmd+k cmd+k', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.selectFromAnchorToCursor');
     assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
-    assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: true, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
+    assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: false, accessibleDiffViewerVisible: true }), null);
     assert.equal(resolve(macLayered, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.nextChange');
     assert.equal(resolve(macLayered, 'shift+alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.previousChange');
     assert.equal(resolve(macLayered, 'alt+f5', { editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 1 }), 'workbench.action.editor.nextChange');

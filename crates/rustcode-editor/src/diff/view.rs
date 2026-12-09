@@ -1077,7 +1077,12 @@ impl DiffEditorView {
                     self.jump_to_focused_accessible_diff_line();
                     return EventResult::Consumed;
                 }
-                KeyCode::Escape => {
+                KeyCode::Escape
+                    if !key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && !key.modifiers.shift
+                        && !key.modifiers.meta =>
+                {
                     self.close_accessible_diff_viewer();
                     return EventResult::Consumed;
                 }
@@ -2948,7 +2953,7 @@ fn alpha() {
         diff.open_accessible_diff_viewer_prev();
         assert_eq!(diff.accessible_viewer.current_diff_index, 0);
 
-        // Escape closes the viewer and is consumed.
+        // Escape closes the viewer, queues the close announcement, and is consumed.
         assert_eq!(
             diff.handle_event(
                 &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
@@ -2957,6 +2962,10 @@ fn alpha() {
             EventResult::Consumed
         );
         assert!(!diff.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            diff.take_pending_accessible_announcement().as_deref(),
+            Some("Accessible Diff Viewer closed")
+        );
 
         // Mouse click on a row focuses it; mouse click on `×` closes the overlay.
         diff.open_accessible_diff_viewer_next();
@@ -3003,6 +3012,10 @@ fn alpha() {
             EventResult::Consumed
         );
         assert!(!diff.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            diff.take_pending_accessible_announcement().as_deref(),
+            Some("Accessible Diff Viewer closed")
+        );
     }
 
     #[test]

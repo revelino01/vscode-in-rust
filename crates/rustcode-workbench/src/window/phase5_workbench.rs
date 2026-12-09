@@ -350,7 +350,7 @@ impl WorkbenchWindow {
             }
         }
 
-        // 3. Editor tab settings (`wrapTabs`, `tabSizing`, `pinnedTabSizing`)
+        // 3. Editor tab settings (`wrapTabs`, `tabSizing`, `pinnedTabSizing`, `labelFormat`)
         self.view.editor_area.wrap_tabs = self
             .config
             .get::<bool>("workbench.editor.wrapTabs")
@@ -365,6 +365,14 @@ impl WorkbenchWindow {
             .get::<String>("workbench.editor.pinnedTabSizing")
             .map(|s| PinnedTabSizing::from_str_lossy(&s))
             .unwrap_or(PinnedTabSizing::Normal);
+        self.view.editor_area.editor_label_format = self
+            .config
+            .get::<String>("workbench.editor.labelFormat")
+            .map(|s| crate::editor_area::EditorLabelFormat::from_str_lossy(&s))
+            .unwrap_or(crate::editor_area::EditorLabelFormat::Default);
+        self.view
+            .editor_area
+            .set_workspace(Some(&self.view.workspace));
 
         // 4. Explorer M5.2 settings (`files.exclude`, `files.enableTrash`, `explorer.autoReveal`,
         //    `explorer.sortOrder`, `workbench.tree.renderIndentGuides`)
@@ -962,21 +970,37 @@ impl WorkbenchWindow {
         let repo_active = self.view.scm_view.is_repo_active();
         if repo_active {
             let ab = &self.view.scm_view.ahead_behind;
-            let has_upstream = ab.upstream.is_some() || !self.view.scm_view.remotes.is_empty();
+            let upstream = ab
+                .upstream
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.view
+                        .scm_view
+                        .repo
+                        .current_branch
+                        .upstream
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let has_upstream = upstream.is_some() || !self.view.scm_view.remotes.is_empty();
             let read_only_remote = self.view.scm_view.is_upstream_remote_read_only();
-            self.view.status_bar.model.set_git_sync_with_remote(
+            self.view.status_bar.model.set_git_sync_with_upstream(
                 true,
                 ab.ahead as usize,
                 ab.behind as usize,
                 has_upstream,
                 self.git_sync_in_progress,
                 read_only_remote,
+                upstream,
             );
         } else {
             self.view
                 .status_bar
                 .model
-                .set_git_sync_with_remote(false, 0, 0, false, false, false);
+                .set_git_sync_with_upstream(false, 0, 0, false, false, false, None);
         }
     }
 
@@ -3457,6 +3481,15 @@ mod tests {
                 .map(|i| i.text.as_str()),
             Some("$(sync) 2↓")
         );
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 2 commits from origin/main")
+        );
 
         mem_backend.set_ahead_behind(GitAheadBehind {
             ahead: 3,
@@ -3474,8 +3507,92 @@ mod tests {
                 .map(|i| i.text.as_str()),
             Some("$(sync)")
         );
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Synchronize Changes")
+        );
 
-        // 2. Real Git repository with `no_push` and `git://` push URLs.
+        // Writable remote: verify pull-only, push-only, and pull+push VS Code tooltips.
+        mem_backend.set_remotes(vec![GitRemote {
+            name: "origin".to_string(),
+            fetch_url: "https://example.invalid/repo.git".to_string(),
+            push_url: "https://example.invalid/repo.git".to_string(),
+        }]);
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 1,
+            behind: 0,
+            upstream: Some("origin/main".to_string()),
+        });
+        win_mem.view.scm_view.refresh_from_git().unwrap();
+        win_mem.sync_live_status_bar_items();
+        assert!(!win_mem.view.scm_view.upstream_remote_read_only);
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Push 1 commit to origin/main")
+        );
+
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 4,
+            behind: 0,
+            upstream: Some("origin/main".to_string()),
+        });
+        win_mem.view.scm_view.refresh_from_git().unwrap();
+        win_mem.sync_live_status_bar_items();
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Push 4 commits to origin/main")
+        );
+
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 0,
+            behind: 1,
+            upstream: Some("origin/main".to_string()),
+        });
+        win_mem.view.scm_view.refresh_from_git().unwrap();
+        win_mem.sync_live_status_bar_items();
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 1 commit from origin/main")
+        );
+
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 3,
+            behind: 2,
+            upstream: Some("origin/main".to_string()),
+        });
+        win_mem.view.scm_view.refresh_from_git().unwrap();
+        win_mem.sync_live_status_bar_items();
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 2 and push 3 commits between origin/main")
+        );
+
+        // 2. Real Git repository with `no_push` (read-only) and `git://` (writable, matching VS Code).
         if std::process::Command::new("git").arg("--version").output().is_err() {
             return;
         }
@@ -3549,6 +3666,14 @@ mod tests {
                 .map(|i| i.text.as_str()),
             Some("$(sync)")
         );
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Synchronize Changes")
+        );
 
         // Push a commit from clone_a and fetch in clone_b (1 ahead, 1 behind) -> shows `$(sync) 1↓`.
         std::fs::write(clone_a.join("remote.txt"), "remote\n").unwrap();
@@ -3570,8 +3695,16 @@ mod tests {
                 .map(|i| i.text.as_str()),
             Some("$(sync) 1↓")
         );
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 1 commit from origin/main")
+        );
 
-        // Strictly read-only `git://` push URL also renders `$(sync) 1↓`.
+        // `git://` push URL is NOT treated as read-only (matching VS Code `git.ts:3312`) -> renders `$(sync) 1↓ 1↑`.
         run_git(
             &clone_b,
             &[
@@ -3584,17 +3717,25 @@ mod tests {
         );
         win.view.scm_view.refresh_graph_and_sync_status();
         win.sync_live_status_bar_items();
-        assert!(win.view.scm_view.upstream_remote_read_only);
+        assert!(!win.view.scm_view.upstream_remote_read_only);
         assert_eq!(
             win.view
                 .status_bar
                 .model
                 .item(crate::statusbar::STATUS_GIT_SYNC_ID)
                 .map(|i| i.text.as_str()),
-            Some("$(sync) 1↓")
+            Some("$(sync) 1↓ 1↑")
+        );
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 1 and push 1 commits between origin/main")
         );
 
-        // Restoring writable push URL switches back to `$(sync) 1↓ 1↑`.
+        // Restoring writable push URL continues to render `$(sync) 1↓ 1↑` and combined tooltip.
         run_git(
             &clone_b,
             &["remote", "set-url", "--push", "origin", &bare_url],
@@ -3609,6 +3750,14 @@ mod tests {
                 .item(crate::statusbar::STATUS_GIT_SYNC_ID)
                 .map(|i| i.text.as_str()),
             Some("$(sync) 1↓ 1↑")
+        );
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .and_then(|i| i.tooltip.as_deref()),
+            Some("Pull 1 and push 1 commits between origin/main")
         );
     }
 
@@ -3680,6 +3829,138 @@ mod tests {
         assert_eq!(
             win.context_keys.get("accessibleDiffViewerVisible"),
             Some(serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn editor_label_format_config_and_workspace_root_sync_to_editor_area() {
+        use crate::editor_area::EditorLabelFormat;
+        use rustcode_platform::configuration::ConfigurationTarget;
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let temp = tempfile::tempdir().unwrap();
+        let ws_root = rustcode_platform::strip_windows_verbatim_prefix(temp.path().to_path_buf());
+        let explorer_mod = ws_root
+            .join("crates")
+            .join("rustcode-workbench")
+            .join("src")
+            .join("explorer")
+            .join("mod.rs");
+        let scm_mod = ws_root
+            .join("crates")
+            .join("rustcode-workbench")
+            .join("src")
+            .join("scm")
+            .join("mod.rs");
+        let lib_rs = ws_root
+            .join("crates")
+            .join("rustcode-workbench")
+            .join("src")
+            .join("lib.rs");
+        std::fs::create_dir_all(explorer_mod.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(scm_mod.parent().unwrap()).unwrap();
+        std::fs::write(&explorer_mod, "// explorer\n").unwrap();
+        std::fs::write(&scm_mod, "// scm\n").unwrap();
+        std::fs::write(&lib_rs, "// lib\n").unwrap();
+
+        let mut win = WorkbenchWindow::default();
+        win.open_workspace(&ws_root);
+        assert_eq!(win.view.editor_area.workspace_root.as_ref(), Some(&ws_root));
+        assert_eq!(
+            win.view.editor_area.editor_label_format,
+            EditorLabelFormat::Default
+        );
+
+        assert!(win.open_path(&explorer_mod, false));
+        assert!(win.open_path(&scm_mod, false));
+        assert!(win.open_path(&lib_rs, false));
+
+        let explorer_uri = rustcode_platform::path_to_file_uri(&explorer_mod);
+        let scm_uri = rustcode_platform::path_to_file_uri(&scm_mod);
+        let lib_uri = rustcode_platform::path_to_file_uri(&lib_rs);
+        let group_id = win.view.editor_area.model.active_group_id();
+        let tab_idx = |win: &WorkbenchWindow, uri: &str| -> usize {
+            win.view
+                .editor_area
+                .model
+                .group_by_id(group_id)
+                .unwrap()
+                .tabs
+                .iter()
+                .position(|t| t.uri == uri)
+                .expect("expected opened tab")
+        };
+        let explorer_idx = tab_idx(&win, &explorer_uri);
+        let scm_idx = tab_idx(&win, &scm_uri);
+        let lib_idx = tab_idx(&win, &lib_uri);
+
+        // Default mode disambiguates duplicate `mod.rs` tabs and leaves unique `lib.rs` blank.
+        assert_eq!(
+            win.view
+                .editor_area
+                .tab_description(group_id, explorer_idx)
+                .as_deref(),
+            Some(format!("\u{2026}{sep}explorer").as_str())
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .tab_description(group_id, scm_idx)
+                .as_deref(),
+            Some(format!("\u{2026}{sep}scm").as_str())
+        );
+        assert_eq!(
+            win.view.editor_area.tab_description(group_id, lib_idx),
+            None
+        );
+
+        // Live config update: "short" shows immediate parent for all file-backed tabs.
+        win.config
+            .update(
+                "workbench.editor.labelFormat",
+                serde_json::json!("short"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert_eq!(
+            win.view.editor_area.editor_label_format,
+            EditorLabelFormat::Short
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .tab_description(group_id, explorer_idx)
+                .as_deref(),
+            Some("explorer")
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .tab_description(group_id, lib_idx)
+                .as_deref(),
+            Some("src")
+        );
+
+        // Live config update: "medium" shows workspace-relative parent paths.
+        win.config
+            .update(
+                "workbench.editor.labelFormat",
+                serde_json::json!("medium"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert_eq!(
+            win.view.editor_area.editor_label_format,
+            EditorLabelFormat::Medium
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .tab_description(group_id, lib_idx)
+                .as_deref(),
+            Some(format!("crates{sep}rustcode-workbench{sep}src").as_str())
         );
     }
 }

@@ -532,8 +532,6 @@ pub struct WorkbenchWindow {
     trust_banner_session_dismissed: bool,
     /// Last synced `security.workspace.trust.banner` mode (detects runtime setting changes).
     trust_banner_prev_mode: WorkspaceTrustBannerMode,
-    /// Last known workspace trust state while `trust_service.is_enforcing()` was true on the same workspace.
-    trust_banner_last_enforcing_trusted: Option<bool>,
     /// Last value of `view.trust_banner_dismissed` written by `recompute_trust_banner_state`.
     last_synced_view_banner_dismissed: bool,
 }
@@ -950,7 +948,6 @@ impl WorkbenchWindow {
             trust_banner_workspace_key: None,
             trust_banner_session_dismissed: false,
             trust_banner_prev_mode: WorkspaceTrustBannerMode::UntilDismissed,
-            trust_banner_last_enforcing_trusted: None,
             last_synced_view_banner_dismissed: false,
         };
         let sink_dyn: Arc<dyn rustcode_platform::accessibility::SignalSink> =
@@ -1738,7 +1735,6 @@ impl WorkbenchWindow {
     pub fn revoke_workspace_trust(&mut self) -> Result<(), String> {
         let _ = self.trust_service.revoke_active_workspace_trust()?;
         self.pending_trust_action = None;
-        self.clear_trust_banner_dismissed_for_active_workspace();
         self.sync_workspace_trust();
         Ok(())
     }
@@ -1845,32 +1841,23 @@ impl WorkbenchWindow {
             .unwrap_or(false)
     }
 
-    fn set_trust_banner_persisted_dismissed(&self, ws_key: &str, dismissed: bool) {
-        let val = dismissed.then_some(serde_json::Value::Bool(true));
+    fn persist_trust_banner_dismissed(&self, ws_key: &str) {
         let _ = self.storage_backend.memento_update(
             MementoScope::Workspace(ws_key.to_string()),
             WORKBENCH_LAYOUT_MEMENTO_EXT,
             BANNER_RESTRICTED_MODE_DISMISSED_KEY,
-            val,
+            Some(serde_json::Value::Bool(true)),
         );
-    }
-
-    fn clear_trust_banner_dismissed_for_active_workspace(&mut self) {
-        let ws_key = self.workspace_banner_storage_key();
-        self.set_trust_banner_persisted_dismissed(&ws_key, false);
-        self.trust_banner_session_dismissed = false;
-        self.view.trust_banner_dismissed = false;
-        self.last_synced_view_banner_dismissed = false;
     }
 
     /// Dismiss the Restricted Mode banner for the current session and persist
     /// `workbench.banner.restrictedMode.dismissed = true` in per-workspace storage
-    /// (matching VS Code `workspace.contribution.ts:644`).
+    /// (matching VS Code `workspace.contribution.ts:644`, which never removes the key).
     pub fn dismiss_trust_banner(&mut self) {
         let ws_key = self.workspace_banner_storage_key();
         self.trust_banner_workspace_key = Some(ws_key.clone());
         self.trust_banner_session_dismissed = true;
-        self.set_trust_banner_persisted_dismissed(&ws_key, true);
+        self.persist_trust_banner_dismissed(&ws_key);
         self.view.trust_banner_dismissed = true;
         self.last_synced_view_banner_dismissed = true;
         *self.view.trust_banner_rects.write() = None;
@@ -1882,11 +1869,9 @@ impl WorkbenchWindow {
         if workspace_changed {
             self.trust_banner_workspace_key = Some(ws_key.clone());
             self.trust_banner_session_dismissed = false;
-            self.trust_banner_last_enforcing_trusted = None;
         }
 
         let trusted = self.trust_service.is_workspace_trusted();
-        let enforcing = self.trust_service.is_enforcing();
         let banner_mode = self
             .config
             .get::<String>("security.workspace.trust.banner")
@@ -1896,21 +1881,6 @@ impl WorkbenchWindow {
         let mode_changed = banner_mode != self.trust_banner_prev_mode;
         self.trust_banner_prev_mode = banner_mode;
         self.view.trust_banner_mode = banner_mode;
-
-        // Genuine trusted -> untrusted transition on the same workspace clears persisted dismissal.
-        let revoked_same_workspace = !workspace_changed
-            && enforcing
-            && self.trust_banner_last_enforcing_trusted == Some(true)
-            && !trusted;
-
-        if revoked_same_workspace {
-            self.set_trust_banner_persisted_dismissed(&ws_key, false);
-            self.trust_banner_session_dismissed = false;
-            self.view.trust_banner_dismissed = false;
-            self.last_synced_view_banner_dismissed = false;
-        }
-
-        self.trust_banner_last_enforcing_trusted = enforcing.then_some(trusted);
 
         self.view.is_restricted_mode = !trusted;
 
@@ -1932,7 +1902,6 @@ impl WorkbenchWindow {
         // Preserve direct session dismissal if a caller set `view.trust_banner_dismissed = true`
         // while staying on the same untrusted workspace.
         if !workspace_changed
-            && !revoked_same_workspace
             && self.view.trust_banner_dismissed
             && !self.last_synced_view_banner_dismissed
         {
@@ -8924,12 +8893,18 @@ impl WorkbenchWindow {
         // (unless modal overlay, popup menu, statusbar picker, or explorer inline input is open)
         if !self.view.is_command_palette_open && !self.view.is_prompt_open() && no_blocking_popup {
             if let InputEvent::KeyDown(key_ev) = event {
-                if self.view.layout.zen_mode
-                    && key_ev.key == rustcode_platform::render::KeyCode::Escape
+                let is_plain_escape = key_ev.key == rustcode_platform::render::KeyCode::Escape
                     && !key_ev.modifiers.ctrl
                     && !key_ev.modifiers.alt
                     && !key_ev.modifiers.shift
-                    && !key_ev.modifiers.meta
+                    && !key_ev.modifiers.meta;
+                let defer_escape_to_accessible_diff_viewer = is_plain_escape
+                    && self.view.focused_region == FocusedRegion::Editor
+                    && self.view.editor_area.is_accessible_diff_viewer_visible()
+                    && self.keybindings.pending_chord_sequence().is_empty();
+                if self.view.layout.zen_mode
+                    && is_plain_escape
+                    && !defer_escape_to_accessible_diff_viewer
                     && self.handle_zen_mode_escape()
                 {
                     return EventResult::Consumed;
@@ -8972,7 +8947,10 @@ impl WorkbenchWindow {
                 let terminal_focused = self.is_terminal_focused();
                 let skip_keybindings_for_shell =
                     terminal_focused && self.terminal_send_keybindings_to_shell();
-                if !suppress_for_ext_search && !skip_keybindings_for_shell {
+                if !suppress_for_ext_search
+                    && !skip_keybindings_for_shell
+                    && !defer_escape_to_accessible_diff_viewer
+                {
                     match self.resolve_keybinding_with_scan_code(&key_ev.to_key_combo()) {
                         rustcode_platform::keybindings::KeyDispatchResult::Command {
                             command: cmd_id,
@@ -8980,11 +8958,7 @@ impl WorkbenchWindow {
                         } => {
                             let defer_cancel_anchor_to_editor_widget =
                                 cmd_id == "editor.action.cancelSelectionAnchor"
-                                    && key_ev.key == rustcode_platform::render::KeyCode::Escape
-                                    && !key_ev.modifiers.ctrl
-                                    && !key_ev.modifiers.alt
-                                    && !key_ev.modifiers.shift
-                                    && !key_ev.modifiers.meta
+                                    && is_plain_escape
                                     && self.view.editor_area.active_editor().is_some_and(|ed| {
                                         ed.context_menu.is_visible
                                             || ed.rename_input.is_visible
@@ -18614,16 +18588,38 @@ mod tests {
         restarted_always.sync_configuration();
         assert!(!restarted_always.view.is_trust_banner_visible());
 
-        // Granting then revoking trust clears persisted dismissal so the banner reappears.
+        // Granting then revoking trust preserves persisted dismissal (VS Code workspace.contribution.ts:644):
+        // once dismissed for a workspace, the banner stays hidden under `untilDismissed`.
         restarted_always.grant_workspace_trust().unwrap();
         assert!(restarted_always.is_workspace_trusted());
         assert!(!restarted_always.view.is_trust_banner_visible());
 
         restarted_always.revoke_workspace_trust().unwrap();
         assert!(!restarted_always.is_workspace_trusted());
-        assert!(restarted_always.view.is_trust_banner_visible());
+        assert!(!restarted_always.view.is_trust_banner_visible());
 
         let ws_key = restarted_always.workspace_banner_storage_key();
+        assert_eq!(
+            storage
+                .memento_get(
+                    MementoScope::Workspace(ws_key.clone()),
+                    WORKBENCH_LAYOUT_MEMENTO_EXT,
+                    BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+                )
+                .unwrap(),
+            Some(json!(true))
+        );
+
+        // Indirect revoke via trust_service + sync_workspace_trust also preserves persisted dismissal.
+        restarted_always.grant_workspace_trust().unwrap();
+        assert!(restarted_always.is_workspace_trusted());
+        let _ = restarted_always
+            .trust_service
+            .revoke_active_workspace_trust()
+            .unwrap();
+        restarted_always.sync_workspace_trust();
+        assert!(!restarted_always.is_workspace_trusted());
+        assert!(!restarted_always.view.is_trust_banner_visible());
         assert_eq!(
             storage
                 .memento_get(
@@ -18632,15 +18628,32 @@ mod tests {
                     BANNER_RESTRICTED_MODE_DISMISSED_KEY,
                 )
                 .unwrap(),
-            None
+            Some(json!(true))
         );
 
-        // Simulated restart after revoke still shows the banner.
+        // Switching to `always` after revoke still shows the banner (and revoking under `always` shows it).
+        restarted_always
+            .config
+            .update(
+                "security.workspace.trust.banner",
+                json!("always"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        restarted_always.sync_configuration();
+        assert!(restarted_always.view.is_trust_banner_visible());
+
+        restarted_always.grant_workspace_trust().unwrap();
+        assert!(!restarted_always.view.is_trust_banner_visible());
+        restarted_always.revoke_workspace_trust().unwrap();
+        assert!(restarted_always.view.is_trust_banner_visible());
+
+        // Simulated restart after revoke under default `untilDismissed` keeps the banner hidden.
         let mut after_revoke = WorkbenchWindow::default()
             .with_trust_service(WorkspaceTrustService::in_memory())
             .with_storage_backend(Arc::clone(&storage));
         after_revoke.open_workspace(&ws);
-        assert!(after_revoke.view.is_trust_banner_visible());
+        assert!(!after_revoke.view.is_trust_banner_visible());
     }
 
     #[cfg(feature = "desktop")]

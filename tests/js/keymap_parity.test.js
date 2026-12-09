@@ -61,6 +61,14 @@ describe('default keymap parity with VS Code', () => {
       const ours = os === 'macos' ? [...keymap('linux'), ...keymap('macos')] : keymap(os);
       const vscode = read(path.join(fixtures, `vscode-keybindings-${os}.json`));
       assert.ok(vscode.length > 50, `${os}: fixture looks truncated`);
+      assert.ok(
+        !vscode.some((e) => e.command === 'closeAccessibleDiffViewer'),
+        `${os}: VS Code fixture must not contain non-existent closeAccessibleDiffViewer`,
+      );
+      assert.ok(
+        !ours.some((e) => e.command === 'closeAccessibleDiffViewer'),
+        `${os}: default keymap must not contain non-existent closeAccessibleDiffViewer`,
+      );
 
       const osAllowed = allowed[os];
       assert.ok(
@@ -274,7 +282,6 @@ describe('default keymap parity with VS Code', () => {
         'workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup',
         'workbench.action.quickOpenNavigateNextInEditorPicker',
       ],
-      escape: ['editor.action.cancelSelectionAnchor', 'closeAccessibleDiffViewer'],
       f11: ['workbench.action.toggleFullScreen', 'workbench.action.debug.stepInto'],
       f2: ['editor.action.rename', 'renameFile'],
       f5: ['workbench.action.debug.start', 'workbench.action.debug.continue'],
@@ -296,7 +303,6 @@ describe('default keymap parity with VS Code', () => {
       ],
       'ctrl+shift+tab': ctrlShared['ctrl+shift+tab'],
       'ctrl+tab': ctrlShared['ctrl+tab'],
-      escape: ctrlShared.escape,
       f2: ctrlShared.f2,
       f5: ctrlShared.f5,
       f6: ctrlShared.f6,

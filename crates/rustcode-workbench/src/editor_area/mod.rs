@@ -18,14 +18,14 @@ use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
     FileIcons, FILE_ICON_ADVANCE,
     measure_label_width, push_label_glyph_runs, truncate_label_to_width, CursorShape, Edges,
-    EventResult, FontMetrics, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
     View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::{ColorTheme, ThemeService};
 use rustcode_protocols::lsp::{DocumentChange, WorkspaceEdit};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use crate::breadcrumbs::{BreadcrumbItem, BreadcrumbKind, BreadcrumbsAction, BreadcrumbsBar};
 use crate::extensions_view::{ExtensionDetailAction, ExtensionDetailView};
@@ -46,6 +46,34 @@ use crate::workspace::Workspace;
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::trust::WorkspaceTrustService;
 
+
+/// Display format for editor tab descriptions (`workbench.editor.labelFormat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorLabelFormat {
+    /// Show a minimal disambiguating shortened folder path only when two or more tabs in the
+    /// same editor group share the same file name (VS Code `"default"`).
+    #[default]
+    Default,
+    /// Always show the immediate parent folder name (VS Code `"short"`).
+    Short,
+    /// Always show the workspace-relative parent directory path, falling back to the full parent
+    /// path outside the workspace (VS Code `"medium"`).
+    Medium,
+    /// Always show the full parent directory path (VS Code `"long"`).
+    Long,
+}
+
+impl EditorLabelFormat {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "short" => Self::Short,
+            "medium" => Self::Medium,
+            "long" => Self::Long,
+            _ => Self::Default,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorTab {
@@ -495,6 +523,251 @@ fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
         return None;
     }
     Some(rustcode_platform::file_uri_to_path(uri))
+}
+
+const LABEL_ELLIPSIS: char = '\u{2026}';
+
+/// Resolve a file-system path for tab label formatting, supporting regular local files as well
+/// as file-backed `diff://` and `merge://` tabs while returning `None` for untitled/virtual tabs.
+fn tab_label_path(uri: &str) -> Option<PathBuf> {
+    if let Some(path) = uri_to_local_path(uri) {
+        return Some(path);
+    }
+    if let Some(rest) = uri.strip_prefix("diff://") {
+        let inner = if let Some(after) = rest
+            .strip_prefix("saved/")
+            .or_else(|| rest.strip_prefix("clipboard/"))
+        {
+            if rustcode_platform::is_file_uri(after)
+                || after.starts_with("untitled:")
+                || after.contains("://")
+            {
+                after
+            } else {
+                rest
+            }
+        } else if let Some(after) = rest.strip_prefix("staged/") {
+            after
+        } else {
+            rest
+        };
+        if !inner.is_empty() {
+            return uri_to_local_path(inner);
+        }
+    }
+    if let Some(rest) = uri.strip_prefix("merge://").filter(|s| !s.is_empty()) {
+        return uri_to_local_path(rest);
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct LabelPathParts {
+    prefix: String,
+    segments: Vec<String>,
+}
+
+impl LabelPathParts {
+    fn is_empty_relative(&self) -> bool {
+        self.prefix.is_empty() && self.segments.is_empty()
+    }
+
+    fn format_full(&self, sep: char) -> String {
+        if self.segments.is_empty() {
+            return self.prefix.clone();
+        }
+        let mut out = self.prefix.clone();
+        for (i, seg) in self.segments.iter().enumerate() {
+            if i > 0 {
+                out.push(sep);
+            }
+            out.push_str(seg);
+        }
+        out
+    }
+}
+
+fn split_path_for_label(path: &Path, sep: char) -> LabelPathParts {
+    let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
+    let mut prefix = String::new();
+    let mut has_root = false;
+    let mut segments = Vec::new();
+    for comp in cleaned.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix.push_str(&p.as_os_str().to_string_lossy());
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.push("..".to_string());
+            }
+            Component::Normal(s) => {
+                segments.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if has_root {
+        prefix.push(sep);
+    }
+    LabelPathParts { prefix, segments }
+}
+
+fn path_segment_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn label_segments_eq(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| path_segment_eq(x, y))
+}
+
+fn label_subpath_matches_other(
+    candidate: &[String],
+    cand_prefix: &str,
+    is_start: bool,
+    is_end: bool,
+    other: &LabelPathParts,
+) -> bool {
+    let clen = candidate.len();
+    let olen = other.segments.len();
+    if clen > olen {
+        return false;
+    }
+    match (is_start, is_end) {
+        (true, true) => {
+            path_segment_eq(cand_prefix, &other.prefix)
+                && label_segments_eq(candidate, &other.segments)
+        }
+        (true, false) => {
+            path_segment_eq(cand_prefix, &other.prefix)
+                && label_segments_eq(candidate, &other.segments[..clen])
+        }
+        (false, true) => label_segments_eq(candidate, &other.segments[olen - clen..]),
+        (false, false) => other
+            .segments
+            .windows(clen)
+            .any(|win| label_segments_eq(candidate, win)),
+    }
+}
+
+/// Shorten a set of parent directory paths to the minimal unique contiguous segment slices
+/// that disambiguate each path from all others (matching VS Code `base/common/labels.ts` `shorten`).
+fn shorten_label_paths(entries: &[LabelPathParts], sep: char) -> Vec<String> {
+    let mut out = Vec::with_capacity(entries.len());
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_empty_relative() {
+            out.push(format!(".{sep}"));
+            continue;
+        }
+        if entry.segments.is_empty() {
+            out.push(entry.prefix.clone());
+            continue;
+        }
+
+        let len = entry.segments.len();
+        let mut chosen: Option<String> = None;
+
+        'search: for subpath_len in 1..=len {
+            for start in (0..=(len - subpath_len)).rev() {
+                let end = start + subpath_len;
+                let candidate = &entry.segments[start..end];
+                let is_start = start == 0;
+                let is_end = end == len;
+
+                let collides = entries.iter().enumerate().any(|(other_idx, other)| {
+                    other_idx != idx
+                        && label_subpath_matches_other(
+                            candidate,
+                            &entry.prefix,
+                            is_start,
+                            is_end,
+                            other,
+                        )
+                });
+
+                if !collides {
+                    let mut formatted = String::new();
+                    if is_start {
+                        formatted.push_str(&entry.prefix);
+                    } else {
+                        formatted.push(LABEL_ELLIPSIS);
+                        formatted.push(sep);
+                    }
+                    for (i, seg) in candidate.iter().enumerate() {
+                        if i > 0 {
+                            formatted.push(sep);
+                        }
+                        formatted.push_str(seg);
+                    }
+                    if !is_end {
+                        formatted.push(sep);
+                        formatted.push(LABEL_ELLIPSIS);
+                    }
+                    chosen = Some(formatted);
+                    break 'search;
+                }
+            }
+        }
+
+        out.push(chosen.unwrap_or_else(|| entry.format_full(sep)));
+    }
+
+    out
+}
+
+/// Truncate plain text (such as a folder description) with `…` to fit strictly within
+/// `max_width` pixels, returning an empty string when not even one meaningful character fits.
+fn truncate_plain_text_to_width(
+    text: &str,
+    max_width: f32,
+    font: &FontMetrics,
+    font_size: f32,
+) -> String {
+    if text.is_empty() || !max_width.is_finite() || max_width <= 0.0 || !font.is_finite() {
+        return String::new();
+    }
+    if font.text_width_sized(text, font_size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "\u{2026}";
+    let ellipsis_w = font.text_width_sized(ellipsis, font_size);
+    if max_width < ellipsis_w {
+        return String::new();
+    }
+    let budget = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut ch_buf = [0u8; 4];
+    for ch in text.chars() {
+        let s = ch.encode_utf8(&mut ch_buf);
+        let w = font.text_width_sized(s, font_size);
+        if cur_w + w <= budget {
+            out.push(ch);
+            cur_w += w;
+        } else {
+            break;
+        }
+    }
+    if out
+        .chars()
+        .all(|c| matches!(c, LABEL_ELLIPSIS | '/' | '\\'))
+    {
+        return String::new();
+    }
+    if !out.ends_with(LABEL_ELLIPSIS) {
+        out.push(LABEL_ELLIPSIS);
+    }
+    out
 }
 
 fn normalized_grid_bounds() -> Rect {
@@ -2028,6 +2301,11 @@ pub struct EditorAreaView {
     pub min_shrink_tab_width: f32,
     /// `workbench.editor.pinnedTabSizing` (`Normal` / `Compact` / `Shrink`).
     pub pinned_tab_sizing: PinnedTabSizing,
+    /// `workbench.editor.labelFormat` (`Default` / `Short` / `Medium` / `Long`).
+    pub editor_label_format: EditorLabelFormat,
+    /// Primary workspace root used for workspace-relative tab descriptions (synced by
+    /// [`Self::set_workspace`] / [`Self::sync_breadcrumbs`] or set directly).
+    pub workspace_root: Option<PathBuf>,
     /// Manual horizontal tab-bar scroll offsets per group ID.
     pub group_tab_scroll: HashMap<usize, f32>,
     /// Stack of closed editors for `Reopen Closed Editor` (`Ctrl+Shift+T`).
@@ -2094,6 +2372,8 @@ impl EditorAreaView {
             fixed_tab_width: 140.0,
             min_shrink_tab_width: 64.0,
             pinned_tab_sizing: PinnedTabSizing::Normal,
+            editor_label_format: EditorLabelFormat::Default,
+            workspace_root: None,
             group_tab_scroll: HashMap::new(),
             closed_editors_stack: Vec::new(),
             split_in_group: HashMap::new(),
@@ -2436,47 +2716,233 @@ impl EditorAreaView {
     const TAB_ROW_HEIGHT: f32 = 35.0;
     const TAB_SCROLL_BTN_W: f32 = 20.0;
     const COMPACT_PINNED_TAB_W: f32 = 38.0;
+    const TAB_DESCRIPTION_GAP: f32 = 6.0;
+    const TAB_DESCRIPTION_FONT_SCALE: f32 = 0.9;
     const MAX_CLOSED_EDITORS_STACK: usize = 50;
 
-    fn compute_tab_width(&self, title: &str, font: &FontMetrics) -> f32 {
-        (measure_label_width(title, font, font.font_size) + 40.0 + self.tab_icon_width())
-            .clamp(80.0, 220.0)
+    /// Update the active workspace reference used for breadcrumbs and tab path disambiguation.
+    pub fn set_workspace(&mut self, workspace: Option<&Workspace>) {
+        self.known_workspace = workspace.cloned();
+        self.workspace_root = workspace
+            .and_then(|ws| ws.folders().first())
+            .map(|f| f.path.clone());
+    }
+
+    fn tab_description_font_size(font: &FontMetrics) -> f32 {
+        (font.font_size * Self::TAB_DESCRIPTION_FONT_SCALE)
+            .min(font.font_size)
+            .max(8.0)
+    }
+
+    fn workspace_relative_parent_parts(
+        &self,
+        file_path: &Path,
+        parent: &Path,
+        sep: char,
+    ) -> LabelPathParts {
+        if let Some((folder, rel_parent)) = self
+            .known_workspace
+            .as_ref()
+            .filter(|ws| ws.is_multi_root())
+            .and_then(|ws| ws.get_folder_for_path(file_path))
+            .and_then(|folder| folder.relative_path(parent).map(|rel| (folder, rel)))
+        {
+            let mut rel_parts = split_path_for_label(&rel_parent, sep);
+            let mut segments = Vec::with_capacity(1 + rel_parts.segments.len());
+            segments.push(folder.name.clone());
+            segments.append(&mut rel_parts.segments);
+            return LabelPathParts {
+                prefix: String::new(),
+                segments,
+            };
+        }
+
+        let single_root = self.workspace_root.as_deref().or_else(|| {
+            self.known_workspace
+                .as_ref()
+                .and_then(|ws| ws.folders().first().map(|f| f.path.as_path()))
+        });
+        if let Some(rel_parent) =
+            single_root.and_then(|root| rustcode_platform::path_strip_prefix(parent, root))
+        {
+            let rel_parts = split_path_for_label(&rel_parent, sep);
+            return LabelPathParts {
+                prefix: String::new(),
+                segments: rel_parts.segments,
+            };
+        }
+
+        split_path_for_label(parent, sep)
+    }
+
+    /// Compute the optional folder description for each tab in `group` according to
+    /// `self.editor_label_format` and the active workspace.
+    pub fn compute_group_tab_descriptions(&self, group: &EditorGroup) -> Vec<Option<String>> {
+        let count = group.tabs.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let mut results: Vec<Option<String>> = vec![None; count];
+
+        match self.editor_label_format {
+            EditorLabelFormat::Short => {
+                for (idx, tab) in group.tabs.iter().enumerate() {
+                    let Some(file_path) = tab_label_path(&tab.uri) else {
+                        continue;
+                    };
+                    let cleaned = rustcode_platform::strip_windows_verbatim_prefix(file_path);
+                    let Some(parent) = cleaned.parent() else {
+                        continue;
+                    };
+                    if let Some(name) = parent.file_name().filter(|n| !n.is_empty()) {
+                        results[idx] = Some(name.to_string_lossy().into_owned());
+                    } else {
+                        let parts = split_path_for_label(parent, sep);
+                        if !parts.prefix.is_empty() {
+                            results[idx] = Some(parts.prefix);
+                        }
+                    }
+                }
+            }
+            EditorLabelFormat::Medium => {
+                for (idx, tab) in group.tabs.iter().enumerate() {
+                    let Some(file_path) = tab_label_path(&tab.uri) else {
+                        continue;
+                    };
+                    let cleaned = rustcode_platform::strip_windows_verbatim_prefix(file_path);
+                    let Some(parent) = cleaned.parent() else {
+                        continue;
+                    };
+                    let parts = self.workspace_relative_parent_parts(&cleaned, parent, sep);
+                    if !parts.is_empty_relative() {
+                        results[idx] = Some(parts.format_full(sep));
+                    }
+                }
+            }
+            EditorLabelFormat::Long => {
+                for (idx, tab) in group.tabs.iter().enumerate() {
+                    let Some(file_path) = tab_label_path(&tab.uri) else {
+                        continue;
+                    };
+                    let cleaned = rustcode_platform::strip_windows_verbatim_prefix(file_path);
+                    let Some(parent) = cleaned.parent() else {
+                        continue;
+                    };
+                    let parts = split_path_for_label(parent, sep);
+                    if !parts.is_empty_relative() {
+                        results[idx] = Some(parts.format_full(sep));
+                    }
+                }
+            }
+            EditorLabelFormat::Default => {
+                let mut by_title: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (idx, tab) in group.tabs.iter().enumerate() {
+                    if !tab.title.is_empty() {
+                        by_title.entry(tab.title.as_str()).or_default().push(idx);
+                    }
+                }
+                for indices in by_title.values() {
+                    if indices.len() < 2 {
+                        continue;
+                    }
+                    let mut path_indices: Vec<usize> = Vec::with_capacity(indices.len());
+                    let mut path_parts: Vec<LabelPathParts> = Vec::with_capacity(indices.len());
+                    for &idx in indices {
+                        let Some(file_path) = tab_label_path(&group.tabs[idx].uri) else {
+                            continue;
+                        };
+                        let cleaned = rustcode_platform::strip_windows_verbatim_prefix(file_path);
+                        let Some(parent) = cleaned.parent() else {
+                            continue;
+                        };
+                        let parts = self.workspace_relative_parent_parts(&cleaned, parent, sep);
+                        path_indices.push(idx);
+                        path_parts.push(parts);
+                    }
+                    if path_parts.is_empty() {
+                        continue;
+                    }
+                    let shortened = shorten_label_paths(&path_parts, sep);
+                    for (tab_idx, desc) in path_indices.into_iter().zip(shortened) {
+                        if !desc.is_empty() {
+                            results[tab_idx] = Some(desc);
+                        }
+                    }
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Compute the optional folder description for a specific tab `(group_id, tab_index)`.
+    pub fn tab_description(&self, group_id: usize, tab_index: usize) -> Option<String> {
+        let group = self.model.group_by_id(group_id)?;
+        let descriptions = self.compute_group_tab_descriptions(group);
+        descriptions.into_iter().nth(tab_index).flatten()
+    }
+
+    fn compute_tab_width(&self, title: &str, description: Option<&str>, font: &FontMetrics) -> f32 {
+        let title_w = measure_label_width(title, font, font.font_size);
+        let desc_extra = match description.filter(|d| !d.is_empty()) {
+            Some(desc) => {
+                let desc_size = Self::tab_description_font_size(font);
+                Self::TAB_DESCRIPTION_GAP + font.text_width_sized(desc, desc_size)
+            }
+            None => 0.0,
+        };
+        let max_w = if desc_extra > 0.0 { 320.0 } else { 220.0 };
+        (title_w + desc_extra + 40.0 + self.tab_icon_width()).clamp(80.0, max_w)
     }
 
     fn compute_tab_width_for_group(
         &self,
         group: &EditorGroup,
-        tab: &EditorTab,
+        tab_index: usize,
+        descriptions: &[Option<String>],
         available_w: f32,
         font: &FontMetrics,
     ) -> f32 {
+        let Some(tab) = group.tabs.get(tab_index) else {
+            return 80.0;
+        };
+        let desc = descriptions.get(tab_index).and_then(Option::as_deref);
         if tab.is_pinned {
             match self.pinned_tab_sizing {
                 PinnedTabSizing::Compact => return Self::COMPACT_PINNED_TAB_W,
                 PinnedTabSizing::Shrink => {
-                    return (self.compute_tab_width(&tab.title, font) * 0.65).clamp(56.0, 110.0);
+                    return (self.compute_tab_width(&tab.title, desc, font) * 0.65)
+                        .clamp(56.0, 110.0);
                 }
                 PinnedTabSizing::Normal => {}
             }
         }
         match self.tab_sizing {
-            TabSizingMode::Fit => self.compute_tab_width(&tab.title, font),
+            TabSizingMode::Fit => self.compute_tab_width(&tab.title, desc, font),
             TabSizingMode::Fixed => self.fixed_tab_width.clamp(60.0, 320.0),
             TabSizingMode::Shrink => {
-                let fit_w = self.compute_tab_width(&tab.title, font);
+                let fit_w = self.compute_tab_width(&tab.title, desc, font);
                 if self.wrap_tabs || group.tabs.is_empty() {
                     return fit_w;
                 }
                 let pinned_compact_w: f32 = group
                     .tabs
                     .iter()
-                    .filter(|t| t.is_pinned && self.pinned_tab_sizing != PinnedTabSizing::Normal)
-                    .map(|t| match self.pinned_tab_sizing {
-                        PinnedTabSizing::Compact => Self::COMPACT_PINNED_TAB_W,
-                        PinnedTabSizing::Shrink => {
-                            (self.compute_tab_width(&t.title, font) * 0.65).clamp(56.0, 110.0)
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        t.is_pinned && self.pinned_tab_sizing != PinnedTabSizing::Normal
+                    })
+                    .map(|(i, t)| {
+                        let d = descriptions.get(i).and_then(Option::as_deref);
+                        match self.pinned_tab_sizing {
+                            PinnedTabSizing::Compact => Self::COMPACT_PINNED_TAB_W,
+                            PinnedTabSizing::Shrink => {
+                                (self.compute_tab_width(&t.title, d, font) * 0.65)
+                                    .clamp(56.0, 110.0)
+                            }
+                            PinnedTabSizing::Normal => self.compute_tab_width(&t.title, d, font),
                         }
-                        PinnedTabSizing::Normal => self.compute_tab_width(&t.title, font),
                     })
                     .sum();
                 let normal_count = group
@@ -2488,8 +2954,14 @@ impl EditorAreaView {
                 let total_fit: f32 = group
                     .tabs
                     .iter()
-                    .filter(|t| !t.is_pinned || self.pinned_tab_sizing == PinnedTabSizing::Normal)
-                    .map(|t| self.compute_tab_width(&t.title, font))
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        !t.is_pinned || self.pinned_tab_sizing == PinnedTabSizing::Normal
+                    })
+                    .map(|(i, t)| {
+                        let d = descriptions.get(i).and_then(Option::as_deref);
+                        self.compute_tab_width(&t.title, d, font)
+                    })
                     .sum();
                 let avail_for_normal = (available_w - pinned_compact_w).max(0.0);
                 if total_fit <= avail_for_normal || avail_for_normal <= 0.0 {
@@ -2517,10 +2989,9 @@ impl EditorAreaView {
         available_w: f32,
         font: &FontMetrics,
     ) -> f32 {
-        group
-            .tabs
-            .iter()
-            .map(|tab| self.compute_tab_width_for_group(group, tab, available_w, font))
+        let descriptions = self.compute_group_tab_descriptions(group);
+        (0..group.tabs.len())
+            .map(|idx| self.compute_tab_width_for_group(group, idx, &descriptions, available_w, font))
             .sum()
     }
 
@@ -2592,7 +3063,12 @@ impl EditorAreaView {
         let Some(group) = self.model.group_by_id(group_id) else {
             return 0.0;
         };
-        let total_w = self.total_tabs_width_for_group(group, group_width, font);
+        let descriptions = self.compute_group_tab_descriptions(group);
+        let total_w: f32 = (0..group.tabs.len())
+            .map(|idx| {
+                self.compute_tab_width_for_group(group, idx, &descriptions, group_width, font)
+            })
+            .sum();
         let max_scroll = (total_w - group_width).max(0.0);
         if let Some(&manual) = self.group_tab_scroll.get(&group_id) {
             return manual.clamp(0.0, max_scroll);
@@ -2600,11 +3076,11 @@ impl EditorAreaView {
         let Some(active) = group.active_tab_index else {
             return 0.0;
         };
-        let active_end: f32 = group
-            .tabs
-            .iter()
+        let active_end: f32 = (0..group.tabs.len())
             .take(active + 1)
-            .map(|tab| self.compute_tab_width_for_group(group, tab, group_width, font))
+            .map(|idx| {
+                self.compute_tab_width_for_group(group, idx, &descriptions, group_width, font)
+            })
             .sum();
         (active_end - group_width).clamp(0.0, max_scroll)
     }
@@ -2652,12 +3128,14 @@ impl EditorAreaView {
         if group.tabs.is_empty() {
             return Self::TAB_ROW_HEIGHT;
         }
+        let descriptions = self.compute_group_tab_descriptions(group);
         let row0_limit = (group_width - self.title_actions_width_for_group(group)).max(60.0);
         let other_limit = group_width.max(60.0);
         let mut row = 0usize;
         let mut row_x = 0.0f32;
-        for tab in &group.tabs {
-            let tab_w = self.compute_tab_width_for_group(group, tab, row0_limit, font);
+        for idx in 0..group.tabs.len() {
+            let tab_w =
+                self.compute_tab_width_for_group(group, idx, &descriptions, row0_limit, font);
             let limit = if row == 0 { row0_limit } else { other_limit };
             if row_x > 0.0 && row_x + tab_w > limit {
                 row += 1;
@@ -2679,6 +3157,7 @@ impl EditorAreaView {
         let Some(group) = self.model.group_by_id(group_id) else {
             return Vec::new();
         };
+        let descriptions = self.compute_group_tab_descriptions(group);
         let reserved_w = self.title_actions_width_for_group(group);
         if self.wrap_tabs {
             let row0_limit = (group_rect.width() - reserved_w).max(60.0);
@@ -2687,7 +3166,8 @@ impl EditorAreaView {
             let mut row = 0usize;
             let mut row_x = 0.0f32;
             for (idx, tab) in group.tabs.iter().enumerate() {
-                let tab_w = self.compute_tab_width_for_group(group, tab, row0_limit, font);
+                let tab_w =
+                    self.compute_tab_width_for_group(group, idx, &descriptions, row0_limit, font);
                 let limit = if row == 0 { row0_limit } else { other_limit };
                 if row_x > 0.0 && row_x + tab_w > limit {
                     row += 1;
@@ -2711,7 +3191,7 @@ impl EditorAreaView {
         let mut cur_x = group_rect.min_x() - self.tab_scroll_offset(group_id, avail_w, font);
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
-            let tab_w = self.compute_tab_width_for_group(group, tab, avail_w, font);
+            let tab_w = self.compute_tab_width_for_group(group, idx, &descriptions, avail_w, font);
             let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, row_h);
             let close_x = if tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact {
                 cur_x + tab_w - 16.0
@@ -3437,7 +3917,7 @@ impl EditorAreaView {
 
     pub fn sync_breadcrumbs(&mut self, workspace: Option<&Workspace>) {
         if let Some(ws) = workspace {
-            self.known_workspace = Some(ws.clone());
+            self.set_workspace(Some(ws));
         }
         let ws_ref = self.known_workspace.as_ref();
         let active_gid = self.model.active_group_id();
@@ -5830,11 +6310,13 @@ impl EditorAreaView {
             );
 
             let multi_selected = group.selected_tabs.len() > 1;
+            let tab_descriptions = self.compute_group_tab_descriptions(group);
             let tab_rects = self.tab_rects_for_group(group_id, group_rect, font);
             for (idx, tab_rect, _close_x) in tab_rects {
                 let Some(tab) = group.tabs.get(idx) else {
                     continue;
                 };
+                let tab_description = tab_descriptions.get(idx).and_then(Option::as_deref);
                 let is_active = group.active_tab_index == Some(idx);
                 let is_multi_sel = multi_selected && group.selected_tabs.contains(&idx);
                 let is_hovered = self.hovered_tab == Some((group_id, idx));
@@ -5901,6 +6383,7 @@ impl EditorAreaView {
                 let title_y = tab_rect.min_y() + (tab_rect.height() - font.line_height) / 2.0;
                 let compact_pinned =
                     tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact;
+                let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
                 let icon_x = tab_rect.min_x() + if compact_pinned { 6.0 } else { 10.0 };
                 let icon_w = self.file_icons.push(
                     scene,
@@ -5912,26 +6395,76 @@ impl EditorAreaView {
                 );
                 if !compact_pinned {
                     let title_x = icon_x + icon_w;
-                    let title_max_w = (tab_rect.width() - 30.0 - icon_w).max(16.0);
-                    let display_title =
-                        truncate_label_to_width(&tab.title, title_max_w, font, font.font_size);
-                    let _ = push_label_glyph_runs(
-                        scene,
-                        &display_title,
-                        Point::new(title_x, title_y),
-                        Rect::from_xywh(title_x, title_y, title_max_w + 6.0, font.line_height),
-                        font,
-                        font.font_size,
-                        fg_color,
-                        false,
-                        tab.is_preview,
-                        false,
-                    );
+                    let content_right = (close_x - 4.0).max(title_x);
+                    let content_max_w = content_right - title_x;
+                    if content_max_w > 0.0 {
+                        let display_title = truncate_label_to_width(
+                            &tab.title,
+                            content_max_w,
+                            font,
+                            font.font_size,
+                        );
+                        let title_drawn_w = push_label_glyph_runs(
+                            scene,
+                            &display_title,
+                            Point::new(title_x, title_y),
+                            Rect::from_xywh(title_x, title_y, content_max_w, font.line_height),
+                            font,
+                            font.font_size,
+                            fg_color,
+                            false,
+                            tab.is_preview,
+                            false,
+                        );
+
+                        if let Some(desc) = tab_description
+                            .filter(|d| !d.is_empty() && display_title == tab.title)
+                        {
+                            let desc_x = title_x + title_drawn_w + Self::TAB_DESCRIPTION_GAP;
+                            let desc_avail_w = (content_right - desc_x).max(0.0);
+                            let desc_font_size = Self::tab_description_font_size(font);
+                            let display_desc = truncate_plain_text_to_width(
+                                desc,
+                                desc_avail_w,
+                                font,
+                                desc_font_size,
+                            );
+                            if !display_desc.is_empty() {
+                                let base_desc_fg = if is_active || is_multi_sel || is_hovered {
+                                    theme.chrome.description_fg
+                                } else {
+                                    theme
+                                        .chrome
+                                        .description_fg
+                                        .with_alpha(theme.chrome.description_fg.a * 0.7)
+                                };
+                                let desc_color = if base_desc_fg == fg_color {
+                                    fg_color.with_alpha(fg_color.a * 0.7)
+                                } else {
+                                    base_desc_fg
+                                };
+                                let desc_run = GlyphRun::new(
+                                    display_desc,
+                                    Point::new(desc_x, title_y),
+                                    Rect::from_xywh(
+                                        desc_x,
+                                        title_y,
+                                        desc_avail_w,
+                                        font.line_height,
+                                    ),
+                                    desc_color,
+                                    desc_font_size,
+                                )
+                                .with_font_metrics(font)
+                                .with_style(false, tab.is_preview, false);
+                                scene.push_finite_text(desc_run);
+                            }
+                        }
+                    }
                 }
 
                 // VS Code: close shows only on active/hovered tabs; dirty shows a dot until
                 // hovered; pinned shows pin/pinned-dirty and unpin when hovering the pin button.
-                let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
                 let trailing_icon = tab_trailing_icon(
                     is_active,
                     dirty,
@@ -9064,6 +9597,417 @@ mod tests {
         assert_eq!(r3, EventResult::Consumed);
         assert!(!view.has_hover());
         assert!(!view.clear_hover());
+    }
+
+    #[test]
+    fn test_tab_label_default_disambiguates_duplicate_filenames_and_clears_on_close() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let mut view = EditorAreaView::default();
+        assert_eq!(view.editor_label_format, EditorLabelFormat::Default);
+        view.workspace_root = Some(PathBuf::from("/repo"));
+
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/explorer/mod.rs",
+            "mod.rs",
+            "// explorer\n",
+            false,
+        );
+        // Unique filename has no description in default mode.
+        assert_eq!(view.tab_description(0, 0), None);
+
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/scm/mod.rs",
+            "mod.rs",
+            "// scm\n",
+            false,
+        );
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/lib.rs",
+            "lib.rs",
+            "// lib\n",
+            false,
+        );
+
+        assert_eq!(
+            view.tab_description(0, 0).as_deref(),
+            Some(format!("\u{2026}{sep}explorer").as_str())
+        );
+        assert_eq!(
+            view.tab_description(0, 1).as_deref(),
+            Some(format!("\u{2026}{sep}scm").as_str())
+        );
+        assert_eq!(view.tab_description(0, 2), None);
+
+        // Closing one duplicate tab removes the disambiguation description from the remaining tab.
+        assert!(view.close_tab_in_group(0, 1));
+        assert_eq!(view.tab_description(0, 0), None);
+        assert_eq!(view.tab_description(0, 1), None);
+
+        // Also disambiguates without an open workspace.
+        let mut no_ws_view = EditorAreaView::default();
+        no_ws_view.open_file(
+            "file:///crates/rustcode-workbench/src/explorer/mod.rs",
+            "mod.rs",
+            "",
+            false,
+        );
+        no_ws_view.open_file(
+            "file:///crates/rustcode-workbench/src/scm/mod.rs",
+            "mod.rs",
+            "",
+            false,
+        );
+        assert_eq!(
+            no_ws_view.tab_description(0, 0).as_deref(),
+            Some(format!("\u{2026}{sep}explorer").as_str())
+        );
+        assert_eq!(
+            no_ws_view.tab_description(0, 1).as_deref(),
+            Some(format!("\u{2026}{sep}scm").as_str())
+        );
+
+        // Workspace-root file colliding with nested file shows `.\` / `./` vs parent folder.
+        let mut root_view = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        root_view.open_file("file:///repo/mod.rs", "mod.rs", "", false);
+        root_view.open_file("file:///repo/src/mod.rs", "mod.rs", "", false);
+        assert_eq!(
+            root_view.tab_description(0, 0).as_deref(),
+            Some(format!(".{sep}").as_str())
+        );
+        assert_eq!(root_view.tab_description(0, 1).as_deref(), Some("src"));
+
+        // File-backed diff tabs with duplicate titles disambiguate too; untitled tabs stay clean.
+        let mut diff_view = EditorAreaView::default();
+        diff_view.open_diff(
+            "diff://crates/rustcode-workbench/src/explorer/mod.rs",
+            "mod.rs (Working Tree)",
+            "a\n",
+            "b\n",
+        );
+        diff_view.open_diff(
+            "diff://crates/rustcode-workbench/src/scm/mod.rs",
+            "mod.rs (Working Tree)",
+            "c\n",
+            "d\n",
+        );
+        diff_view.open_file("untitled:Untitled-1", "Untitled-1", "", false);
+        assert_eq!(
+            diff_view.tab_description(0, 0).as_deref(),
+            Some(format!("\u{2026}{sep}explorer").as_str())
+        );
+        assert_eq!(
+            diff_view.tab_description(0, 1).as_deref(),
+            Some(format!("\u{2026}{sep}scm").as_str())
+        );
+        assert_eq!(diff_view.tab_description(0, 2), None);
+    }
+
+    #[test]
+    fn test_tab_label_shorten_disambiguates_deeper_collisions_and_groups() {
+        let sep = std::path::MAIN_SEPARATOR;
+
+        // Same immediate parent folder name at deeper level (`pkg_a/src/mod.rs` vs `pkg_b/src/mod.rs`).
+        let mut view = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        view.open_file("file:///repo/pkg_a/src/mod.rs", "mod.rs", "", false);
+        view.open_file("file:///repo/pkg_b/src/mod.rs", "mod.rs", "", false);
+        assert_eq!(
+            view.tab_description(0, 0).as_deref(),
+            Some(format!("pkg_a{sep}\u{2026}").as_str())
+        );
+        assert_eq!(
+            view.tab_description(0, 1).as_deref(),
+            Some(format!("pkg_b{sep}\u{2026}").as_str())
+        );
+
+        // Shared prefix and shared immediate parent (`crates/pkg_a/src/mod.rs` vs `crates/pkg_b/src/mod.rs`).
+        let mut nested = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        nested.open_file("file:///repo/crates/pkg_a/src/mod.rs", "mod.rs", "", false);
+        nested.open_file("file:///repo/crates/pkg_b/src/mod.rs", "mod.rs", "", false);
+        assert_eq!(
+            nested.tab_description(0, 0).as_deref(),
+            Some(format!("\u{2026}{sep}pkg_a{sep}\u{2026}").as_str())
+        );
+        assert_eq!(
+            nested.tab_description(0, 1).as_deref(),
+            Some(format!("\u{2026}{sep}pkg_b{sep}\u{2026}").as_str())
+        );
+
+        // Direct parent vs nested folder with the same name (`src/mod.rs` vs `nested/src/mod.rs`).
+        let mut direct_vs_nested = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        direct_vs_nested.open_file("file:///repo/src/mod.rs", "mod.rs", "", false);
+        direct_vs_nested.open_file("file:///repo/nested/src/mod.rs", "mod.rs", "", false);
+        assert_eq!(direct_vs_nested.tab_description(0, 0).as_deref(), Some("src"));
+        assert_eq!(
+            direct_vs_nested.tab_description(0, 1).as_deref(),
+            Some(format!("nested{sep}\u{2026}").as_str())
+        );
+
+        // Multi-root workspace prepends workspace folder name to disambiguate identical subpaths.
+        let mut multi_ws_view = EditorAreaView::default();
+        let ws = Workspace::from_folders(vec![PathBuf::from("/ws/app"), PathBuf::from("/ws/lib")]);
+        multi_ws_view.set_workspace(Some(&ws));
+        multi_ws_view.open_file("file:///ws/app/src/mod.rs", "mod.rs", "", false);
+        multi_ws_view.open_file("file:///ws/lib/src/mod.rs", "mod.rs", "", false);
+        assert_eq!(
+            multi_ws_view.tab_description(0, 0).as_deref(),
+            Some(format!("app{sep}\u{2026}").as_str())
+        );
+        assert_eq!(
+            multi_ws_view.tab_description(0, 1).as_deref(),
+            Some(format!("lib{sep}\u{2026}").as_str())
+        );
+
+        // Duplicate file names across separate editor groups do not disambiguate each other.
+        let mut split_view = EditorAreaView::default();
+        split_view.open_file("file:///repo/a/mod.rs", "mod.rs", "", false);
+        assert!(split_view.focus_second_editor_group());
+        let right_gid = split_view.model.active_group_id();
+        split_view.open_file("file:///repo/b/mod.rs", "mod.rs", "", false);
+        assert_eq!(split_view.group_count(), 2);
+        assert_eq!(split_view.tab_description(0, 0), None);
+        assert_eq!(split_view.tab_description(right_gid, 0), None);
+    }
+
+    #[test]
+    fn test_tab_label_format_short_medium_long_modes() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(EditorLabelFormat::from_str_lossy("default"), EditorLabelFormat::Default);
+        assert_eq!(EditorLabelFormat::from_str_lossy("short"), EditorLabelFormat::Short);
+        assert_eq!(EditorLabelFormat::from_str_lossy("MEDIUM"), EditorLabelFormat::Medium);
+        assert_eq!(EditorLabelFormat::from_str_lossy(" long "), EditorLabelFormat::Long);
+        assert_eq!(EditorLabelFormat::from_str_lossy("unknown"), EditorLabelFormat::Default);
+
+        let mut view = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/explorer/mod.rs",
+            "mod.rs",
+            "",
+            false,
+        );
+        view.open_file("file:///repo/Cargo.toml", "Cargo.toml", "", false);
+        view.open_file("file:///external/tools/notes.txt", "notes.txt", "", false);
+        view.open_file("untitled:Untitled-1", "Untitled-1", "", false);
+        view.model.groups[0].open_tab("rustcode://settings", "Settings", false);
+
+        // Default: no duplicates -> all None.
+        assert_eq!(
+            view.compute_group_tab_descriptions(&view.model.groups[0]),
+            vec![None, None, None, None, None]
+        );
+
+        // Short: immediate parent folder name for file-backed tabs even without duplicates.
+        view.editor_label_format = EditorLabelFormat::Short;
+        assert_eq!(view.tab_description(0, 0).as_deref(), Some("explorer"));
+        assert_eq!(view.tab_description(0, 1).as_deref(), Some("repo"));
+        assert_eq!(view.tab_description(0, 2).as_deref(), Some("tools"));
+        assert_eq!(view.tab_description(0, 3), None);
+        assert_eq!(view.tab_description(0, 4), None);
+
+        // Medium: workspace-relative parent directory, empty for root-level file, full path outside workspace.
+        view.editor_label_format = EditorLabelFormat::Medium;
+        assert_eq!(
+            view.tab_description(0, 0).as_deref(),
+            Some(format!("crates{sep}rustcode-workbench{sep}src{sep}explorer").as_str())
+        );
+        assert_eq!(view.tab_description(0, 1), None);
+        assert_eq!(
+            view.tab_description(0, 2).as_deref(),
+            Some(format!("{sep}external{sep}tools").as_str())
+        );
+        assert_eq!(view.tab_description(0, 3), None);
+        assert_eq!(view.tab_description(0, 4), None);
+
+        // Long: full parent directory path regardless of workspace root.
+        view.editor_label_format = EditorLabelFormat::Long;
+        assert_eq!(
+            view.tab_description(0, 0).as_deref(),
+            Some(format!("{sep}repo{sep}crates{sep}rustcode-workbench{sep}src{sep}explorer").as_str())
+        );
+        assert_eq!(
+            view.tab_description(0, 1).as_deref(),
+            Some(format!("{sep}repo").as_str())
+        );
+        assert_eq!(
+            view.tab_description(0, 2).as_deref(),
+            Some(format!("{sep}external{sep}tools").as_str())
+        );
+        assert_eq!(view.tab_description(0, 3), None);
+        assert_eq!(view.tab_description(0, 4), None);
+    }
+
+    #[test]
+    fn test_tab_description_sizing_rendering_muted_color_and_close_button_bounds() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        let mut view = EditorAreaView {
+            workspace_root: Some(PathBuf::from("/repo")),
+            ..EditorAreaView::default()
+        };
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/explorer/mod.rs",
+            "mod.rs",
+            "// explorer\n",
+            false,
+        );
+        let single_rects = view.tab_rects_for_group(0, bounds, &font);
+        let single_tab_w = single_rects[0].1.width();
+
+        view.open_file(
+            "file:///repo/crates/rustcode-workbench/src/scm/mod.rs",
+            "mod.rs",
+            "// scm\n",
+            false,
+        );
+        let dup_rects = view.tab_rects_for_group(0, bounds, &font);
+        assert!(
+            dup_rects[0].1.width() > single_tab_w,
+            "duplicate tab width ({}) should grow to include folder description (single={})",
+            dup_rects[0].1.width(),
+            single_tab_w
+        );
+        assert!(
+            dup_rects[1].1.width() > single_tab_w,
+            "second duplicate tab width ({}) should grow to include folder description (single={})",
+            dup_rects[1].1.width(),
+            single_tab_w
+        );
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        let expected_desc_0 = format!("\u{2026}{sep}explorer");
+        let expected_desc_1 = format!("\u{2026}{sep}scm");
+        for (tab_idx, expected_desc) in [(0usize, expected_desc_0), (1usize, expected_desc_1)] {
+            let (_, tab_rect, hit_close_x) = dup_rects[tab_idx];
+            let close_glyph_x = tab_rect.max_x() - 20.0;
+            let tab_runs: Vec<_> = scene
+                .glyph_runs()
+                .into_iter()
+                .filter(|g| {
+                    g.origin.y >= tab_rect.min_y()
+                        && g.origin.y < tab_rect.max_y()
+                        && g.origin.x >= tab_rect.min_x()
+                        && g.origin.x < tab_rect.max_x()
+                })
+                .collect();
+
+            let title_run = tab_runs
+                .iter()
+                .find(|g| g.text == "mod.rs")
+                .expect("tab title glyph run should be rendered");
+            let desc_run = tab_runs
+                .iter()
+                .find(|g| g.text == expected_desc)
+                .expect("tab disambiguation description glyph run should be rendered");
+
+            assert_ne!(
+                desc_run.color, title_run.color,
+                "tab {tab_idx} description color must be muted and distinct from title color"
+            );
+            assert!(
+                desc_run.origin.x > title_run.origin.x,
+                "tab {tab_idx} description must render to the right of title"
+            );
+            assert!(
+                desc_run.bounds.max_x() < hit_close_x && desc_run.bounds.max_x() < close_glyph_x,
+                "tab {tab_idx} description bounds ({:?}) must not overlap close button (hit={hit_close_x}, glyph={close_glyph_x})",
+                desc_run.bounds
+            );
+            let measured_desc_w = font.text_width_sized(&desc_run.text, desc_run.font_size);
+            assert!(
+                desc_run.origin.x + measured_desc_w <= close_glyph_x - 3.5,
+                "tab {tab_idx} measured description right edge ({}) must stay clear of close button ({close_glyph_x})",
+                desc_run.origin.x + measured_desc_w
+            );
+        }
+
+        // Fixed narrow tab sizing: description truncates cleanly without colliding with close button.
+        view.tab_sizing = TabSizingMode::Fixed;
+        view.fixed_tab_width = 140.0;
+        let fixed_rects = view.tab_rects_for_group(0, bounds, &font);
+        let mut fixed_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut fixed_scene);
+        for (tab_idx, tab_rect, hit_close_x) in fixed_rects {
+            let close_glyph_x = tab_rect.max_x() - 20.0;
+            let text_runs: Vec<_> = fixed_scene
+                .glyph_runs()
+                .into_iter()
+                .filter(|g| {
+                    g.font_family == font.font_family
+                        && g.origin.y >= tab_rect.min_y()
+                        && g.origin.y < tab_rect.max_y()
+                        && g.origin.x >= tab_rect.min_x()
+                        && g.origin.x < hit_close_x
+                })
+                .collect();
+            let trunc_desc = text_runs
+                .iter()
+                .find(|g| g.text != "mod.rs")
+                .expect("narrow fixed tab should render a truncated description");
+            assert!(
+                trunc_desc.text.ends_with('\u{2026}'),
+                "fixed tab {tab_idx} description {:?} should be truncated with ellipsis",
+                trunc_desc.text
+            );
+            for run in text_runs {
+                assert!(
+                    run.bounds.max_x() < hit_close_x && run.bounds.max_x() < close_glyph_x,
+                    "fixed tab {tab_idx} run {:?} bounds ({:?}) overlapped close button",
+                    run.text,
+                    run.bounds
+                );
+                let measured_w = font.text_width_sized(&run.text, run.font_size);
+                assert!(
+                    run.origin.x + measured_w <= close_glyph_x - 3.5,
+                    "fixed tab {tab_idx} run {:?} right edge ({}) overlapped close button ({close_glyph_x})",
+                    run.text,
+                    run.origin.x + measured_w
+                );
+            }
+        }
+
+        // Very tight fixed tab width omits description so title stays readable without close overlap.
+        view.fixed_tab_width = 72.0;
+        let tight_rects = view.tab_rects_for_group(0, bounds, &font);
+        let mut tight_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut tight_scene);
+        for (tab_idx, tab_rect, hit_close_x) in tight_rects {
+            let label_runs: Vec<_> = tight_scene
+                .glyph_runs()
+                .into_iter()
+                .filter(|g| {
+                    g.font_family == font.font_family
+                        && g.origin.y >= tab_rect.min_y()
+                        && g.origin.y < tab_rect.max_y()
+                        && g.origin.x >= tab_rect.min_x()
+                        && g.origin.x < hit_close_x
+                })
+                .collect();
+            assert_eq!(
+                label_runs.len(),
+                1,
+                "tight fixed tab {tab_idx} should render only title without crowding description: {label_runs:?}"
+            );
+            assert!(label_runs[0].bounds.max_x() < hit_close_x);
+        }
     }
 }
 

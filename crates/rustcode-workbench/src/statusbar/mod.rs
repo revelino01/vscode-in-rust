@@ -152,6 +152,40 @@ impl StatusBar {
         }
     }
 
+    /// Formats the tooltip for the Git Sync status bar item, matching VS Code's
+    /// `syncTooltip` (`extensions/git/src/repository.ts:3373-3393`):
+    /// - When `behind > 0` and `ahead == 0` (or `read_only_remote` is `true`):
+    ///   `"Pull 1 commit from {upstream}"` / `"Pull {behind} commits from {upstream}"`
+    /// - When `behind == 0` and `ahead > 0` (and `!read_only_remote`):
+    ///   `"Push 1 commit to {upstream}"` / `"Push {ahead} commits to {upstream}"`
+    /// - When `behind > 0` and `ahead > 0` (and `!read_only_remote`):
+    ///   `"Pull {behind} and push {ahead} commits between {upstream}"`
+    /// - When `behind == 0` and (`ahead == 0` or `read_only_remote`), or when `upstream` is
+    ///   absent/empty: `"Synchronize Changes"`.
+    pub fn format_git_sync_tooltip(
+        ahead: usize,
+        behind: usize,
+        read_only_remote: bool,
+        upstream: Option<&str>,
+    ) -> String {
+        let effective_ahead = if read_only_remote { 0 } else { ahead };
+        let upstream = upstream
+            .map(str::trim)
+            .map(|s| s.strip_prefix("refs/remotes/").unwrap_or(s))
+            .filter(|s| !s.is_empty());
+        let Some(upstream) = upstream else {
+            return "Synchronize Changes".to_string();
+        };
+        match (behind, effective_ahead) {
+            (0, 0) => "Synchronize Changes".to_string(),
+            (1, 0) => format!("Pull 1 commit from {upstream}"),
+            (b, 0) => format!("Pull {b} commits from {upstream}"),
+            (0, 1) => format!("Push 1 commit to {upstream}"),
+            (0, a) => format!("Push {a} commits to {upstream}"),
+            (b, a) => format!("Pull {b} and push {a} commits between {upstream}"),
+        }
+    }
+
     /// Updates or removes the Git Sync / Publish Branch status bar item (`"workbench.status.gitSync"`).
     /// When `has_upstream` is `false`, renders `$(cloud-upload) Publish Branch` (`git.publish`);
     /// when `syncing` is `true`, renders `$(sync~spin)`; when up-to-date (`ahead == 0 && behind == 0`),
@@ -164,7 +198,15 @@ impl StatusBar {
         has_upstream: bool,
         syncing: bool,
     ) {
-        self.set_git_sync_with_remote(active_repo, ahead, behind, has_upstream, syncing, false);
+        self.set_git_sync_with_upstream(
+            active_repo,
+            ahead,
+            behind,
+            has_upstream,
+            syncing,
+            false,
+            None,
+        );
     }
 
     /// Updates or removes the Git Sync / Publish Branch status bar item with optional read-only
@@ -177,6 +219,31 @@ impl StatusBar {
         has_upstream: bool,
         syncing: bool,
         read_only_remote: bool,
+    ) {
+        self.set_git_sync_with_upstream(
+            active_repo,
+            ahead,
+            behind,
+            has_upstream,
+            syncing,
+            read_only_remote,
+            None,
+        );
+    }
+
+    /// Updates or removes the Git Sync / Publish Branch status bar item with read-only remote
+    /// handling and optional upstream tracking branch name (e.g. `"origin/main"`) for VS Code
+    /// parity sync tooltips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_git_sync_with_upstream(
+        &mut self,
+        active_repo: bool,
+        ahead: usize,
+        behind: usize,
+        has_upstream: bool,
+        syncing: bool,
+        read_only_remote: bool,
+        upstream: Option<&str>,
     ) {
         if !active_repo {
             self.remove_item(STATUS_GIT_SYNC_ID);
@@ -207,17 +274,8 @@ impl StatusBar {
             } else {
                 format!("$(sync) {sync_label}")
             };
-            let tooltip = if read_only_remote {
-                if behind > 0 {
-                    format!("Synchronize Changes ({behind} behind)")
-                } else {
-                    "Synchronize Changes".to_string()
-                }
-            } else if ahead == 0 && behind == 0 {
-                "Synchronize Changes".to_string()
-            } else {
-                format!("Synchronize Changes ({behind} behind, {ahead} ahead)")
-            };
+            let tooltip =
+                Self::format_git_sync_tooltip(ahead, behind, read_only_remote, upstream);
             self.set_item(StatusBarItem {
                 id: STATUS_GIT_SYNC_ID.to_string(),
                 text,
@@ -1344,5 +1402,119 @@ mod tests {
 
         bar.set_git_sync(false, 0, 0, true, false);
         assert!(bar.item(STATUS_GIT_SYNC_ID).is_none());
+    }
+
+    #[test]
+    fn test_status_bar_git_sync_tooltip_vscode_parity() {
+        let mut bar = StatusBar::new();
+
+        // 0 ahead, 0 behind -> "Synchronize Changes"
+        bar.set_git_sync_with_upstream(true, 0, 0, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync)");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
+
+        // Singular / plural pull only
+        bar.set_git_sync_with_upstream(true, 0, 1, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 1↓ 0↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 1 commit from origin/main")
+        );
+
+        bar.set_git_sync_with_upstream(true, 0, 5, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 5↓ 0↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 5 commits from origin/main")
+        );
+
+        // Singular / plural push only
+        bar.set_git_sync_with_upstream(true, 1, 0, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 0↓ 1↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Push 1 commit to origin/main")
+        );
+
+        bar.set_git_sync_with_upstream(true, 4, 0, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 0↓ 4↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Push 4 commits to origin/main")
+        );
+
+        // Pull and push combined (always plural "commits", matching VS Code repository.ts)
+        bar.set_git_sync_with_upstream(true, 1, 1, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 1↓ 1↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 1 and push 1 commits between origin/main")
+        );
+
+        bar.set_git_sync_with_upstream(true, 3, 2, true, false, false, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 2↓ 3↑");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 2 and push 3 commits between origin/main")
+        );
+
+        // Read-only remote omits push from both label and tooltip
+        bar.set_git_sync_with_upstream(true, 3, 0, true, false, true, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync)");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
+
+        bar.set_git_sync_with_upstream(true, 3, 1, true, false, true, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 1↓");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 1 commit from origin/main")
+        );
+
+        bar.set_git_sync_with_upstream(true, 3, 2, true, false, true, Some("origin/main"));
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 2↓");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 2 commits from origin/main")
+        );
+
+        // Upstream ref normalization (`refs/remotes/` prefix stripped, whitespace trimmed)
+        bar.set_git_sync_with_upstream(
+            true,
+            1,
+            2,
+            true,
+            false,
+            false,
+            Some("  refs/remotes/upstream/feature/sync  "),
+        );
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Pull 2 and push 1 commits between upstream/feature/sync")
+        );
+
+        // Missing or empty upstream falls back cleanly to "Synchronize Changes"
+        bar.set_git_sync_with_upstream(true, 2, 1, true, false, false, None);
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
+
+        bar.set_git_sync_with_upstream(true, 2, 1, true, false, false, Some("   "));
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
+
+        bar.set_git_sync_with_upstream(true, 2, 1, true, false, false, Some("refs/remotes/"));
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
     }
 }

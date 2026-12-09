@@ -295,7 +295,6 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.accessibleDiffViewer.prev" => {
             "Accessible Diff Viewer: Go to Previous Difference"
         }
-        "closeAccessibleDiffViewer" => "Close Accessible Diff Viewer",
         "editor.action.toggleTabFocusMode" => "Toggle Tab Key Moves Focus",
         "editor.toggleFold" => "Toggle Fold",
         "editor.toggleFoldRecursively" => "Toggle Fold Recursively",
@@ -481,7 +480,6 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.wordHighlight.prev",
     "editor.action.accessibleDiffViewer.next",
     "editor.action.accessibleDiffViewer.prev",
-    "closeAccessibleDiffViewer",
     "editor.action.toggleTabFocusMode",
     "editor.toggleFold",
     "editor.toggleFoldRecursively",
@@ -796,6 +794,7 @@ impl WorkbenchWindow {
                 (msg, kind, dv.hunk_count() > 0)
             })
         {
+            self.view.focused_region = FocusedRegion::Editor;
             if has_hunks {
                 let signal = match line_kind {
                     Some(rustcode_editor::diff::AccessibleDiffLineKind::Inserted) => {
@@ -1147,16 +1146,6 @@ impl WorkbenchWindow {
             }
             "editor.action.accessibleDiffViewer.prev" => {
                 self.navigate_accessible_diff_viewer(false);
-            }
-            "closeAccessibleDiffViewer" => {
-                if self
-                    .view
-                    .editor_area
-                    .active_diff_editor_mut()
-                    .is_some_and(rustcode_editor::DiffEditorView::close_accessible_diff_viewer)
-                {
-                    self.view.announce_live("Accessible Diff Viewer closed");
-                }
             }
             "editor.action.toggleTabFocusMode" => {
                 self.tab_focus_mode = !self.tab_focus_mode;
@@ -6172,7 +6161,7 @@ mod tests {
     #[test]
     fn accessible_diff_viewer_f7_escape_announcements_and_word_highlight_parity() {
         use rustcode_platform::keybindings::{KeyCombo, KeyDispatchResult, KeybindingPlatform};
-        use rustcode_platform::render::MockRenderSurface;
+        use rustcode_platform::render::{EventResult, MockRenderSurface};
 
         assert_eq!(
             parity_command_title("editor.action.accessibleDiffViewer.next"),
@@ -6182,10 +6171,8 @@ mod tests {
             parity_command_title("editor.action.accessibleDiffViewer.prev"),
             Some("Accessible Diff Viewer: Go to Previous Difference")
         );
-        assert_eq!(
-            parity_command_title("closeAccessibleDiffViewer"),
-            Some("Close Accessible Diff Viewer")
-        );
+        assert_eq!(parity_command_title("closeAccessibleDiffViewer"), None);
+        assert!(!PARITY_COMMAND_IDS.contains(&"closeAccessibleDiffViewer"));
 
         let kb = KeybindingService::new_for_platform(KeybindingPlatform::Windows);
         kb.load_keybindings_json(include_str!(
@@ -6322,15 +6309,15 @@ mod tests {
             0
         );
 
-        // Escape dispatches `closeAccessibleDiffViewer` immediately and clears the context key.
+        // VS Code has no `closeAccessibleDiffViewer` command or keybinding; Escape closes
+        // the viewer directly inside the diff widget, updates `accessibleDiffViewerVisible`,
+        // and emits the close announcement.
+        assert!(!win.handle_parity_command("closeAccessibleDiffViewer"));
         assert_eq!(
             win.resolve_keybinding_with_scan_code(&KeyCombo::parse("escape").unwrap()),
-            KeyDispatchResult::Command {
-                command: "closeAccessibleDiffViewer".to_string(),
-                args: None,
-            }
+            KeyDispatchResult::NoMatch
         );
-        win.dispatch_event(&esc, bounds);
+        assert_eq!(win.dispatch_event(&esc, bounds), EventResult::Consumed);
         assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
         assert_eq!(
             win.context_keys.get("accessibleDiffViewerVisible"),
@@ -6340,6 +6327,46 @@ mod tests {
             win.view.live_announcement.as_deref(),
             Some("Accessible Diff Viewer closed")
         );
+
+        // Even when an `escape` keybinding would otherwise match (e.g. a conflicting Escape
+        // binding or Zen Mode double-Esc), plain Escape still closes the visible viewer inside
+        // the diff widget rather than being intercepted.
+        win.keybindings
+            .load_user_keybindings_json(
+                r#"[{"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"isInDiffEditor"}]"#,
+            )
+            .unwrap();
+        win.view.focused_region = FocusedRegion::Sidebar;
+        assert!(win.handle_parity_command("editor.action.accessibleDiffViewer.next"));
+        win.sync_live_context_keys();
+        assert_eq!(win.view.focused_region, FocusedRegion::Editor);
+        assert!(win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(true))
+        );
+        assert_eq!(win.dispatch_event(&esc, bounds), EventResult::Consumed);
+        assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.view.live_announcement.as_deref(),
+            Some("Accessible Diff Viewer closed")
+        );
+        win.keybindings.load_user_keybindings_json("[]").unwrap();
+
+        // Zen Mode double-Esc does not exit Zen Mode when closing the Accessible Diff Viewer.
+        win.toggle_zen_mode();
+        assert!(win.view.layout.zen_mode);
+        win.dispatch_event(&esc, bounds);
+        win.dispatch_event(&f7, bounds);
+        assert!(win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(win.dispatch_event(&esc, bounds), EventResult::Consumed);
+        assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert!(win.view.layout.zen_mode);
+        win.toggle_zen_mode();
 
         // 3. Re-open with F7, press Down to focus `+ new_one`, check live announcement,
         //    then Enter jumps cursor and closes viewer while syncing `accessibleDiffViewerVisible`.

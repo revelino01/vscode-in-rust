@@ -704,8 +704,9 @@ fn split_lines_for_staging(text: &str) -> (Vec<&str>, bool) {
 /// - Pure insertions stage only the selected inserted lines (supporting line-level staging).
 /// - Equal-length modifications (`orig_len == mod_len`) map intersected lines 1-to-1, staging
 ///   only the selected modified lines while leaving unselected lines in the block original.
-/// - Unequal-length modifications (`orig_len != mod_len`) stage the entire modified hunk when
-///   any selected range intersects its modified lines.
+/// - Unequal-length modifications (`orig_len != mod_len`) replace the whole original range
+///   with only the intersected modified lines (leaving the original range untouched when no
+///   selected range intersects the hunk).
 /// - Pure deletions stage the deletion when any selected range touches an adjacent line
 ///   (`start - 1 <= anchor <= end`, where `anchor == 0` for top-of-file deletions).
 /// - Preserves line ending style (CRLF vs LF) and trailing newline semantics.
@@ -799,21 +800,32 @@ pub fn apply_selected_line_changes(
                         }
                     }
                 } else {
-                    // Unequal-length modification: stage the entire hunk when any selection
-                    // intersects its modified lines.
-                    let mod_start_1 = h.mod_start + 1;
-                    let mod_end_1 = h.mod_end;
-                    let intersects = selected_ranges
-                        .iter()
-                        .any(|&(s, e)| mod_start_1 <= e && mod_end_1 >= s);
-                    if intersects {
-                        out_lines.extend_from_slice(&mod_lines[h.mod_start..h.mod_end]);
-                        applied_any = true;
-                        if h.mod_end == mod_lines.len() {
+                    // Unequal-length modification (VS Code `intersectDiffWithRange` +
+                    // `applyLineChanges`): keep the whole original range and replace it with
+                    // only the intersected modified lines.
+                    let mut selected_mod: Vec<&str> = Vec::new();
+                    let mut selected_eof = false;
+                    for (offset, &mod_line) in mod_lines[h.mod_start..h.mod_end].iter().enumerate()
+                    {
+                        let mod_line_1based = h.mod_start + offset + 1;
+                        if is_line_selected(mod_line_1based) {
+                            selected_mod.push(mod_line);
+                            if mod_line_1based == mod_lines.len() {
+                                selected_eof = true;
+                            }
+                        }
+                    }
+                    let orig_slice = &orig_lines[h.orig_start..h.orig_end];
+                    if selected_mod.is_empty() {
+                        out_lines.extend_from_slice(orig_slice);
+                    } else {
+                        if selected_mod.as_slice() != orig_slice {
+                            applied_any = true;
+                        }
+                        if selected_eof {
                             touched_eof = true;
                         }
-                    } else {
-                        out_lines.extend_from_slice(&orig_lines[h.orig_start..h.orig_end]);
+                        out_lines.extend_from_slice(&selected_mod);
                     }
                 }
             }
@@ -1006,9 +1018,18 @@ mod tests {
             Some("hdr\nA\nb\nc\nftr\n")
         );
 
-        // Unequal-length modifications still stage the entire hunk when intersected.
+        // Unequal-length modifications replace the whole original range with only the
+        // intersected modified lines.
         assert_eq!(
             apply_selected_line_changes("a\nb\nc\n", "a\nB1\nB2\nc\n", &[(2, 2)]).as_deref(),
+            Some("a\nB1\nc\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb\nc\n", "a\nB1\nB2\nc\n", &[(3, 3)]).as_deref(),
+            Some("a\nB2\nc\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb\nc\n", "a\nB1\nB2\nc\n", &[(2, 3)]).as_deref(),
             Some("a\nB1\nB2\nc\n")
         );
         assert_eq!(
@@ -1038,6 +1059,178 @@ mod tests {
             )
             .as_deref(),
             Some("one\r\ntwo\r\nTHREE\r\n")
+        );
+    }
+
+    #[test]
+    fn apply_selected_line_changes_replaces_original_block_with_intersected_lines_on_unequal_length_modified_blocks() {
+        // Exact VS Code parity: replace 2 lines with 3 new lines; cursor on new line 2 stages
+        // the 2 old lines replaced by new line 2 only.
+        assert_eq!(
+            apply_selected_line_changes("old1\nold2\n", "new1\nnew2\nnew3\n", &[(2, 2)]).as_deref(),
+            Some("new2\n")
+        );
+
+        // Surrounded by context lines: single cursor, partial ranges, context-spanning ranges,
+        // non-intersecting cursor, and sequential staging.
+        let orig_grow = "hdr\nold1\nold2\nftr\n";
+        let mod_grow = "hdr\nnew1\nnew2\nnew3\nftr\n";
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(1, 1)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(5, 5)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(2, 2)]).as_deref(),
+            Some("hdr\nnew1\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(3, 3)]).as_deref(),
+            Some("hdr\nnew2\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(4, 4)]).as_deref(),
+            Some("hdr\nnew3\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(2, 3)]).as_deref(),
+            Some("hdr\nnew1\nnew2\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(3, 4)]).as_deref(),
+            Some("hdr\nnew2\nnew3\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(2, 4)]).as_deref(),
+            Some(mod_grow)
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(1, 2)]).as_deref(),
+            Some("hdr\nnew1\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(4, 5)]).as_deref(),
+            Some("hdr\nnew3\nftr\n")
+        );
+
+        // Sequential staging: after staging `new2`, re-staging `new2` is a no-op and staging
+        // `new1` then `new3` inserts them around `new2`.
+        let step1 = apply_selected_line_changes(orig_grow, mod_grow, &[(3, 3)]).unwrap();
+        assert_eq!(step1, "hdr\nnew2\nftr\n");
+        assert_eq!(apply_selected_line_changes(&step1, mod_grow, &[(3, 3)]), None);
+        let step2 = apply_selected_line_changes(&step1, mod_grow, &[(2, 2)]).unwrap();
+        assert_eq!(step2, "hdr\nnew1\nnew2\nftr\n");
+        let step3 = apply_selected_line_changes(&step2, mod_grow, &[(4, 4)]).unwrap();
+        assert_eq!(step3, mod_grow);
+
+        // Shrink case: 3 original lines replaced by 2 modified lines.
+        let orig_shrink = "hdr\nold1\nold2\nold3\nftr\n";
+        let mod_shrink = "hdr\nnew1\nnew2\nftr\n";
+        assert_eq!(
+            apply_selected_line_changes(orig_shrink, mod_shrink, &[(2, 2)]).as_deref(),
+            Some("hdr\nnew1\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_shrink, mod_shrink, &[(3, 3)]).as_deref(),
+            Some("hdr\nnew2\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_shrink, mod_shrink, &[(2, 3)]).as_deref(),
+            Some(mod_shrink)
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_shrink, mod_shrink, &[(1, 1)]),
+            None
+        );
+
+        // Multiple non-adjacent, unsorted, and overlapping selections inside the same
+        // unequal-length hunk replace the original block once without duplicating lines.
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(2, 2), (4, 4)]).as_deref(),
+            Some("hdr\nnew1\nnew3\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(4, 4), (2, 2)]).as_deref(),
+            Some("hdr\nnew1\nnew3\nftr\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_grow, mod_grow, &[(2, 3), (3, 4)]).as_deref(),
+            Some(mod_grow)
+        );
+
+        // Multiple unequal-length hunks in one file remain independent.
+        let orig_two = "a1\na2\nmid\nb1\nb2\n";
+        let mod_two = "A1\nA2\nA3\nmid\nB1\nB2\nB3\n";
+        assert_eq!(
+            apply_selected_line_changes(orig_two, mod_two, &[(6, 6)]).as_deref(),
+            Some("a1\na2\nmid\nB2\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_two, mod_two, &[(2, 2), (6, 6)]).as_deref(),
+            Some("A2\nmid\nB2\n")
+        );
+
+        // CRLF line endings preserved on unequal-length modified blocks.
+        assert_eq!(
+            apply_selected_line_changes(
+                "hdr\r\nold1\r\nold2\r\nftr\r\n",
+                "hdr\r\nnew1\r\nnew2\r\nnew3\r\nftr\r\n",
+                &[(3, 3)],
+            )
+            .as_deref(),
+            Some("hdr\r\nnew2\r\nftr\r\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(
+                "hdr\nold1\nold2\nftr\n",
+                "hdr\r\nnew1\r\nnew2\r\nnew3\r\nftr\r\n",
+                &[(3, 3)],
+            )
+            .as_deref(),
+            Some("hdr\nnew2\nftr\n")
+        );
+
+        // Missing trailing newline / EOF semantics on unequal-length modified blocks.
+        assert_eq!(
+            apply_selected_line_changes("a\nold1\nold2", "a\nnew1\nnew2\nnew3\n", &[(3, 3)])
+                .as_deref(),
+            Some("a\nnew2")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nold1\nold2", "a\nnew1\nnew2\nnew3\n", &[(4, 4)])
+                .as_deref(),
+            Some("a\nnew3\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nold1\nold2\n", "a\nnew1\nnew2\nnew3", &[(3, 3)])
+                .as_deref(),
+            Some("a\nnew2\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nold1\nold2\n", "a\nnew1\nnew2\nnew3", &[(4, 4)])
+                .as_deref(),
+            Some("a\nnew3")
+        );
+        assert_eq!(
+            apply_selected_line_changes(
+                "a\r\nold1\r\nold2",
+                "a\r\nnew1\r\nnew2\r\nnew3\r\n",
+                &[(3, 3)],
+            )
+            .as_deref(),
+            Some("a\r\nnew2")
+        );
+        assert_eq!(
+            apply_selected_line_changes(
+                "a\r\nold1\r\nold2",
+                "a\r\nnew1\r\nnew2\r\nnew3\r\n",
+                &[(4, 4)],
+            )
+            .as_deref(),
+            Some("a\r\nnew3\r\n")
         );
     }
 }

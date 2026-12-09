@@ -31,26 +31,18 @@ pub struct GitRemote {
     pub push_url: String,
 }
 
-/// Returns `true` when a Git remote push URL indicates a read-only remote:
+/// Returns `true` when a Git remote push URL indicates a read-only remote, matching
+/// VS Code's `Remote.isReadOnly` (`pushUrl === undefined || pushUrl === 'no_push'`):
 /// - empty / missing push URL
-/// - standard Git disabled-push sentinel (case-insensitive `"no_push"`, `"no-push"`,
-///   `"nopush"`, `"disabled"`, `"disable"`)
-/// - strictly read-only anonymous `git://` protocol scheme
+/// - exact case-sensitive `"no_push"` sentinel
 pub fn is_read_only_push_url(push_url: &str) -> bool {
     let trimmed = push_url.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "no_push" | "no-push" | "nopush" | "disabled" | "disable"
-    ) || lower.starts_with("git://")
+    trimmed.is_empty() || trimmed == "no_push"
 }
 
 impl GitRemote {
-    /// Returns `true` when this remote is read-only (no push URL, disabled push sentinel, or
-    /// strictly read-only `git://` scheme), matching VS Code's `Remote.isReadOnly`.
+    /// Returns `true` when this remote is read-only (missing/empty push URL or exact
+    /// `"no_push"`), matching VS Code's `Remote.isReadOnly`.
     pub fn is_read_only(&self) -> bool {
         is_read_only_push_url(&self.push_url)
     }
@@ -2041,13 +2033,14 @@ local_spaces\tC:\\My Repos\\origin.git (push)\n";
         assert!(remotes[1].is_read_only());
 
         assert_eq!(remotes[2].name, "disabled_upper");
-        assert!(remotes[2].is_read_only());
+        assert!(!remotes[2].is_read_only());
 
         assert_eq!(remotes[3].name, "disabled_full");
-        assert!(remotes[3].is_read_only());
+        assert!(!remotes[3].is_read_only());
 
         assert_eq!(remotes[4].name, "anon");
-        assert!(remotes[4].is_read_only());
+        assert_eq!(remotes[4].push_url, "git://example.invalid/repo.git");
+        assert!(!remotes[4].is_read_only());
 
         assert_eq!(remotes[5].name, "fetch_only");
         assert_eq!(remotes[5].fetch_url, "https://example.invalid/readonly.git");
@@ -2063,12 +2056,21 @@ local_spaces\tC:\\My Repos\\origin.git (push)\n";
         assert_eq!(remotes[7].push_url, "C:\\My Repos\\origin.git");
         assert!(!remotes[7].is_read_only());
 
-        // SSH / git+ssh URLs must remain writable (only anonymous `git://` is strictly read-only).
+        // VS Code parity (`git.ts:3312`): only missing/empty push URL or exact case-sensitive
+        // `"no_push"` is read-only. `git://`, other sentinels, and different casing are NOT.
+        assert!(is_read_only_push_url(""));
+        assert!(is_read_only_push_url("   "));
+        assert!(is_read_only_push_url("no_push"));
         assert!(!is_read_only_push_url("git@github.com:org/repo.git"));
         assert!(!is_read_only_push_url("git+ssh://git@github.com/org/repo.git"));
-        assert!(is_read_only_push_url("GIT://example.invalid/repo.git"));
-        assert!(is_read_only_push_url("No_Push"));
-        assert!(is_read_only_push_url("   "));
+        assert!(!is_read_only_push_url("git://example.invalid/repo.git"));
+        assert!(!is_read_only_push_url("GIT://example.invalid/repo.git"));
+        assert!(!is_read_only_push_url("NO_PUSH"));
+        assert!(!is_read_only_push_url("No_Push"));
+        assert!(!is_read_only_push_url("no-push"));
+        assert!(!is_read_only_push_url("nopush"));
+        assert!(!is_read_only_push_url("disabled"));
+        assert!(!is_read_only_push_url("disable"));
     }
 
     #[test]

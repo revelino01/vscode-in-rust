@@ -3507,7 +3507,8 @@ mod tests {
         assert_eq!(ro_origin.push_url, "no_push");
         assert!(ro_origin.is_read_only());
 
-        // Strictly read-only `git://` remote is detected as read-only.
+        // `git://` remote defaults its push URL to its fetch URL, so it is NOT read-only
+        // (matching VS Code `Remote.isReadOnly`: only missing/empty or exact `"no_push"`).
         backend
             .add_remote("mirror", "git://example.invalid/repo.git")
             .unwrap();
@@ -3516,7 +3517,8 @@ mod tests {
             .iter()
             .find(|r| r.name == "mirror")
             .expect("mirror remote");
-        assert!(mirror.is_read_only());
+        assert_eq!(mirror.push_url, "git://example.invalid/repo.git");
+        assert!(!mirror.is_read_only());
 
         // Branch with slashes resolves configured remote via `git config branch.<branch>.remote`.
         backend.create_branch("feature/sub/topic", true).unwrap();

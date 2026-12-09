@@ -222,8 +222,8 @@ pub struct ScmView {
     pub multi_repo: ScmMultiRepoState,
     pub ahead_behind: GitAheadBehind,
     pub remotes: Vec<GitRemote>,
-    /// Whether the active branch's upstream remote is read-only (no push URL, disabled push
-    /// sentinel such as `no_push`, or strictly read-only `git://` scheme).
+    /// Whether the active branch's upstream remote is read-only (missing/empty push URL or
+    /// exact `"no_push"`), matching VS Code's `Remote.isReadOnly`.
     pub upstream_remote_read_only: bool,
     pub incoming_commits: Vec<CommitInfo>,
     pub outgoing_commits: Vec<CommitInfo>,
@@ -5697,7 +5697,8 @@ mod tests {
 
     #[test]
     fn scm_tracks_upstream_remote_read_only_state_for_real_and_in_memory_backends() {
-        // 1. InMemoryGitBackend: fetch-only remote (empty push_url) and `git://` remote.
+        // 1. InMemoryGitBackend: fetch-only remote (empty push_url), `git://`, and non-`no_push`
+        // sentinels.
         let mem_backend = Arc::new(InMemoryGitBackend::new(ScmRepository::sample_repository()));
         mem_backend.set_remotes(vec![GitRemote {
             name: "origin".to_string(),
@@ -5724,11 +5725,33 @@ mod tests {
         assert!(!scm_mem.upstream_remote_read_only);
         assert!(!scm_mem.is_upstream_remote_read_only());
 
-        // Clearing backend resets read-only state.
+        // `git://` and non-exact-`no_push` sentinels are NOT read-only (VS Code parity).
+        for push_url in [
+            "git://example.invalid/repo.git",
+            "NO_PUSH",
+            "no-push",
+            "nopush",
+            "disabled",
+            "disable",
+        ] {
+            mem_backend.set_remotes(vec![GitRemote {
+                name: "origin".to_string(),
+                fetch_url: "git://example.invalid/repo.git".to_string(),
+                push_url: push_url.to_string(),
+            }]);
+            scm_mem.refresh_from_git().unwrap();
+            assert!(
+                !scm_mem.upstream_remote_read_only,
+                "expected push_url={push_url:?} to NOT be read-only"
+            );
+            assert!(!scm_mem.is_upstream_remote_read_only());
+        }
+
+        // Exact `"no_push"` sets read-only true, and clearing backend resets read-only state.
         mem_backend.set_remotes(vec![GitRemote {
             name: "origin".to_string(),
-            fetch_url: "git://example.invalid/repo.git".to_string(),
-            push_url: "git://example.invalid/repo.git".to_string(),
+            fetch_url: "https://example.invalid/repo.git".to_string(),
+            push_url: "no_push".to_string(),
         }]);
         scm_mem.refresh_from_git().unwrap();
         assert!(scm_mem.upstream_remote_read_only);

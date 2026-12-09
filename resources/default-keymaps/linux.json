@@ -231,7 +231,6 @@
   {"key":"ctrl+k ctrl+b","command":"editor.action.setSelectionAnchor","when":"editorTextFocus"},
   {"key":"ctrl+k ctrl+k","command":"editor.action.selectFromAnchorToCursor","when":"editorTextFocus && selectionAnchorSet"},
   {"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"editorTextFocus && selectionAnchorSet"},
-  {"key":"escape","command":"closeAccessibleDiffViewer","when":"accessibleDiffViewerVisible"},
   {"key":"ctrl+k f12","command":"editor.action.revealDefinitionAside","when":"editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor"},
   {"key":"ctrl+shift+j","command":"workbench.action.search.toggleQueryDetails","when":"inSearchEditor || searchViewletFocus"},
   {"key":"ctrl+k e","command":"workbench.files.action.focusOpenEditorsView"}

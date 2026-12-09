@@ -149,6 +149,7 @@ impl AccessibleDiffViewerState {
         hunk_idx: usize,
         reset_focus: bool,
     ) -> String {
+        self.pending_live_announcement = None;
         if hunks.is_empty() {
             self.current_diff_index = 0;
             self.lines.clear();
@@ -238,7 +239,9 @@ impl AccessibleDiffViewerState {
             return false;
         }
         self.visible = false;
-        self.pending_live_announcement = None;
+        let msg = "Accessible Diff Viewer closed".to_string();
+        self.last_announcement = Some(msg.clone());
+        self.pending_live_announcement = Some(msg);
         true
     }
 

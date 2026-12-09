@@ -273,7 +273,6 @@ impl WorkbenchWindow {
             ),
             ("f7", "editor.action.accessibleDiffViewer.next", Some("isInDiffEditor")),
             ("shift+f7", "editor.action.accessibleDiffViewer.prev", Some("isInDiffEditor")),
-            ("escape", "closeAccessibleDiffViewer", Some("accessibleDiffViewerVisible")),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
             ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
             ("ctrl+k ctrl+x", "editor.action.trimTrailingWhitespace", Some("editorTextFocus")),
@@ -2422,15 +2421,14 @@ mod tests {
             "shift+f7 accessibleDiffViewer.prev default fallback must match isInDiffEditor"
         );
         assert!(
-            active_before.iter().any(|(b, src)| {
-                *src == KeybindingSource::Default
-                    && b.command == "closeAccessibleDiffViewer"
-                    && b.chord == escape
-                    && b.when
-                        .as_ref()
-                        .is_some_and(|w| w.evaluate(&acc_diff_ctx) && !w.evaluate(&empty_ctx))
+            !active_before.iter().any(|(b, _)| {
+                b.command == "closeAccessibleDiffViewer"
+                    || (b.chord == escape
+                        && b.when
+                            .as_ref()
+                            .is_some_and(|w| w.evaluate(&acc_diff_ctx) && !w.evaluate(&empty_ctx)))
             }),
-            "escape closeAccessibleDiffViewer default fallback must match accessibleDiffViewerVisible"
+            "VS Code has no closeAccessibleDiffViewer default binding; Escape is handled inside the viewer widget"
         );
         assert!(
             active_before.iter().any(|(b, src)| {

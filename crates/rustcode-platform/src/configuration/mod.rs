@@ -217,7 +217,8 @@ impl ConfigurationService {
                 "iconTheme": "vs-seti",
                 "startupEditor": "welcomePage",
                 "editor": {
-                    "enablePreview": true
+                    "enablePreview": true,
+                    "labelFormat": "default"
                 },
                 "productIconTheme": "Default",
                 "sideBar": {
@@ -3116,6 +3117,44 @@ mod tests {
         let watcher_excl = cfg.get_value("files.watcherExclude").unwrap();
         assert_eq!(watcher_excl["**/.git/objects/**"], json!(true));
         assert_eq!(watcher_excl["**/node_modules/*/**"], json!(true));
+    }
+
+    #[test]
+    fn test_workbench_editor_label_format_default_and_schema() {
+        let cfg = ConfigurationService::new();
+        assert_eq!(
+            cfg.get::<String>("workbench.editor.labelFormat").as_deref(),
+            Some("default")
+        );
+
+        let schemas = ConfigurationSchemaRegistry::with_builtin_schemas();
+        let schema = schemas
+            .get("workbench.editor.labelFormat")
+            .expect("workbench.editor.labelFormat schema should be registered");
+        assert_eq!(schema.default, Some(json!("default")));
+        for valid in ["default", "short", "medium", "long"] {
+            assert!(
+                schemas
+                    .validate_setting("workbench.editor.labelFormat", &json!(valid))
+                    .is_empty(),
+                "expected '{valid}' to be valid"
+            );
+        }
+        assert!(schemas
+            .validate_setting("workbench.editor.labelFormat", &json!("compact"))
+            .iter()
+            .any(|d| d.code == SchemaDiagnosticCode::InvalidEnumValue));
+        assert!(schemas
+            .validate_setting("workbench.editor.labelFormat", &json!(42))
+            .iter()
+            .any(|d| d.code == SchemaDiagnosticCode::TypeMismatch));
+
+        cfg.load_user_settings(r#"{ "workbench.editor.labelFormat": "short" }"#)
+            .unwrap();
+        assert_eq!(
+            cfg.get::<String>("workbench.editor.labelFormat").as_deref(),
+            Some("short")
+        );
     }
 
     #[test]

@@ -3130,37 +3130,100 @@ impl WorkbenchWindow {
             }
             "git.stageSelectedRanges" | "git.unstageSelectedRanges" => {
                 let stage = command_id == "git.stageSelectedRanges";
-                if let (Some(tab), Some(ed)) = (
-                    self.view
-                        .editor_area
-                        .model
-                        .current_group_ref()
-                        .active_tab()
-                        .cloned(),
-                    self.view.editor_area.active_editor(),
-                ) {
-                    let sel = ed.cursor_state.primary();
-                    let s = sel.start().line + 1;
-                    let e = sel.end().line + 1;
-                    let lines: Vec<usize> = (s..=e).collect();
-                    let abs = rustcode_platform::file_uri_to_path(&tab.uri);
-                    let rel = self
-                        .view
-                        .scm_view
-                        .git_backend
-                        .as_ref()
-                        .and_then(|b| rustcode_platform::path_strip_prefix(&abs, b.root()))
-                        .unwrap_or(abs);
-                    let res = if stage {
-                        self.view.scm_view.stage_lines(&rel, &lines)
+                if let Some(tab) = self
+                    .view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .cloned()
+                {
+                    let res = if let Some(ed) = self.view.editor_area.active_editor() {
+                        if !rustcode_platform::is_file_uri(&tab.uri)
+                            && (tab.uri.contains("://") || tab.uri.starts_with("untitled:"))
+                        {
+                            None
+                        } else {
+                            let mut line_set = std::collections::BTreeSet::new();
+                            for sel in &ed.cursor_state.selections {
+                                let start = sel.start();
+                                let end = sel.end();
+                                let end_zero = if end.line > start.line && end.column == 0 {
+                                    end.line - 1
+                                } else {
+                                    end.line
+                                };
+                                for ln in (start.line + 1)..=(end_zero + 1) {
+                                    line_set.insert(ln);
+                                }
+                            }
+                            let lines: Vec<usize> = line_set.into_iter().collect();
+                            let abs = rustcode_platform::file_uri_to_path(&tab.uri);
+                            let rel = self
+                                .view
+                                .scm_view
+                                .git_backend
+                                .as_ref()
+                                .and_then(|b| rustcode_platform::path_strip_prefix(&abs, b.root()))
+                                .unwrap_or(abs);
+                            Some(if stage {
+                                self.view.scm_view.stage_lines(&rel, &lines)
+                            } else {
+                                self.view.scm_view.unstage_lines(&rel, &lines)
+                            })
+                        }
+                    } else if let Some(dv) = self.view.editor_area.diff_editors.get(&tab.uri) {
+                        let cursor_line = dv.modified_cursor_position().line + 1;
+                        let active_hunk = dv.active_hunk;
+                        let cursor_in_active_hunk = active_hunk
+                            .and_then(|idx| dv.model.hunks.get(idx))
+                            .is_some_and(|h| {
+                                let ln0 = cursor_line.saturating_sub(1);
+                                let end0 = h.mod_end.max(h.mod_start.saturating_add(1));
+                                ln0 >= h.mod_start && ln0 < end0
+                            });
+                        self.diff_backing_path(&tab.uri).map(|abs| {
+                            let rel = self
+                                .view
+                                .scm_view
+                                .git_backend
+                                .as_ref()
+                                .and_then(|b| rustcode_platform::path_strip_prefix(&abs, b.root()))
+                                .unwrap_or(abs);
+                            if let Some(hunk_idx) = active_hunk.filter(|_| !cursor_in_active_hunk) {
+                                if stage {
+                                    self.view.scm_view.stage_hunk(&rel, hunk_idx)
+                                } else {
+                                    self.view.scm_view.unstage_hunk(&rel, hunk_idx)
+                                }
+                            } else {
+                                let line_res = if stage {
+                                    self.view.scm_view.stage_lines(&rel, &[cursor_line])
+                                } else {
+                                    self.view.scm_view.unstage_lines(&rel, &[cursor_line])
+                                };
+                                match (line_res, active_hunk) {
+                                    (Err(_), Some(hunk_idx)) => {
+                                        if stage {
+                                            self.view.scm_view.stage_hunk(&rel, hunk_idx)
+                                        } else {
+                                            self.view.scm_view.unstage_hunk(&rel, hunk_idx)
+                                        }
+                                    }
+                                    (other, _) => other,
+                                }
+                            }
+                        })
                     } else {
-                        self.view.scm_view.unstage_lines(&rel, &lines)
+                        None
                     };
-                    if let Err(err) = res {
-                        self.view.scm_view.status_message = Some(err.to_string());
-                    } else {
-                        self.after_git_ref_mutation();
-                        self.sync_active_editor_git_gutter();
+                    if let Some(outcome) = res {
+                        if let Err(err) = outcome {
+                            self.view.scm_view.status_message = Some(err.to_string());
+                        } else {
+                            self.after_git_ref_mutation();
+                            self.sync_active_editor_git_gutter();
+                        }
                     }
                 }
             }

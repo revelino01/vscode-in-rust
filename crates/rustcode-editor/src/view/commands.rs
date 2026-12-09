@@ -2598,6 +2598,11 @@ impl EditorView {
             let buf = self.buffer.read();
             clamp_position_to_buffer(&buf, self.primary_position())
         };
+        let unfolded_anchor = self.folding_model.unfold_containing(anchor.line);
+        let unfolded_active = self.folding_model.unfold_containing(active.line);
+        if unfolded_anchor || unfolded_active {
+            self.bump_folding_layout_epoch();
+        }
         let before = self.cursor_state.selections.clone();
         self.push_selection_history(before);
         self.cursor_state.clear_secondary_cursors();
@@ -3465,6 +3470,40 @@ fn other() {
         assert_eq!(res, EventResult::Consumed);
         assert!(!view.has_selection_anchor());
         assert!(!view.cancel_selection_anchor());
+    }
+
+    #[test]
+    fn selection_anchor_unfolds_on_select_and_clears_on_document_swap() {
+        let mut view = editor("fn demo() {\n    let a = 1;\n    let b = 2;\n}\nlet after = 3;\n");
+        view.recompute_folding();
+        view.set_primary_position(Position::new(1, 4));
+        assert_eq!(view.set_selection_anchor(), Position::new(1, 4));
+        assert_eq!(view.folding_model.toggle_fold(0), Some(true));
+        assert!(view.folding_model.is_collapsed(0));
+
+        view.set_primary_position(Position::new(4, 3));
+        assert!(view.select_from_anchor_to_cursor());
+        assert!(!view.folding_model.is_collapsed(0));
+        assert_eq!(view.cursor_state.primary().anchor, Position::new(1, 4));
+        assert_eq!(view.cursor_state.primary().active, Position::new(4, 3));
+
+        let doc_a = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::document::TextDocument::new("alpha beta\n", None, Some("plaintext")),
+        ));
+        view.set_document(std::sync::Arc::clone(&doc_a));
+        assert!(!view.has_selection_anchor());
+
+        view.set_primary_position(Position::new(0, 6));
+        assert_eq!(view.set_selection_anchor(), Position::new(0, 6));
+        view.set_document(std::sync::Arc::clone(&doc_a));
+        assert_eq!(view.selection_anchor(), Some(Position::new(0, 6)));
+
+        let doc_b = std::sync::Arc::new(parking_lot::RwLock::new(
+            crate::document::TextDocument::new("gamma\n", None, Some("plaintext")),
+        ));
+        view.set_document(doc_b);
+        assert!(!view.has_selection_anchor());
+        assert_eq!(view.selection_anchor(), None);
     }
 
     #[test]

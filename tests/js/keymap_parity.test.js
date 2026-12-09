@@ -180,4 +180,135 @@ describe('default keymap parity with VS Code', () => {
       );
     }
   });
+
+  test('shared-key precedence matches VS Code later-wins dump order across all OS (including macOS layered over Linux)', () => {
+    const compile = (entries) => {
+      const active = [];
+      for (const e of entries) {
+        const nk = normalize(e.key);
+        if (e.command.startsWith('-')) {
+          const target = e.command.slice(1);
+          for (let i = active.length - 1; i >= 0; i--) {
+            if (active[i].nk === nk && active[i].command === target) active.splice(i, 1);
+          }
+        } else {
+          active.push({ ...e, nk });
+        }
+      }
+      return active;
+    };
+
+    // Map each normalized key with >=2 distinct active commands to those commands sorted by
+    // their final (winning) index ascending, matching KeybindingService's reverse lookup.
+    const sharedWinningOrder = (entries) => {
+      const lastIndexByKey = new Map();
+      compile(entries).forEach((e, idx) => {
+        if (!lastIndexByKey.has(e.nk)) lastIndexByKey.set(e.nk, new Map());
+        lastIndexByKey.get(e.nk).set(e.command, idx);
+      });
+      const result = {};
+      for (const nk of [...lastIndexByKey.keys()].sort()) {
+        const cmdMap = lastIndexByKey.get(nk);
+        if (cmdMap.size < 2) continue;
+        result[nk] = [...cmdMap.entries()]
+          .sort((a, b) => a[1] - b[1])
+          .map(([cmd]) => cmd);
+      }
+      return result;
+    };
+
+    // 1. Generic fixture check: every pair of distinct commands sharing a key in our keymap
+    //    that also both appear in vscode-keybindings-<os>.json (excluding neverMatch sentinels)
+    //    must preserve VS Code's dump order (later wins).
+    for (const os of ['windows', 'linux', 'macos']) {
+      const vscode = read(path.join(fixtures, `vscode-keybindings-${os}.json`));
+      const vsLastIdx = new Map();
+      vscode.forEach((e, idx) => {
+        if (e.when && e.when.includes('neverMatch')) return;
+        vsLastIdx.set(`${normalize(e.key)}\0${e.command}`, idx);
+      });
+
+      const variants = os === 'macos'
+        ? [['macos', keymap('macos')], ['macos (layered over linux)', [...keymap('linux'), ...keymap('macos')]]]
+        : [[os, keymap(os)]];
+
+      for (const [label, entries] of variants) {
+        const shared = sharedWinningOrder(entries);
+        for (const [nk, cmds] of Object.entries(shared)) {
+          for (let i = 0; i < cmds.length; i++) {
+            for (let j = i + 1; j < cmds.length; j++) {
+              const vsA = vsLastIdx.get(`${nk}\0${cmds[i]}`);
+              const vsB = vsLastIdx.get(`${nk}\0${cmds[j]}`);
+              if (vsA !== undefined && vsB !== undefined) {
+                assert.ok(
+                  vsA < vsB,
+                  `${label}: inverted shared-key precedence on '${nk}': '${cmds[i]}' (vs=${vsA}) precedes '${cmds[j]}' (vs=${vsB})`,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Complete audited shared-key precedence table (catches regressions on bindings outside
+    //    the compact vscode-keybindings-<os>.json fixture subset, and rejects unaudited additions).
+    const ctrlShared = {
+      'ctrl+k ctrl+r': ['workbench.action.keybindingsReference', 'git.revertSelectedRanges'],
+      'ctrl+k shift+enter': ['workbench.action.pinEditor', 'workbench.action.unpinEditor'],
+      'ctrl+shift+.': ['editor.action.inPlaceReplace.down', 'breadcrumbs.focusAndSelect'],
+      'ctrl+shift+tab': [
+        'workbench.action.quickOpenLeastRecentlyUsedEditorInGroup',
+        'workbench.action.quickOpenNavigatePreviousInEditorPicker',
+      ],
+      'ctrl+tab': [
+        'workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup',
+        'workbench.action.quickOpenNavigateNextInEditorPicker',
+      ],
+      f11: ['workbench.action.toggleFullScreen', 'workbench.action.debug.stepInto'],
+      f2: ['editor.action.rename', 'renameFile'],
+      f5: ['workbench.action.debug.start', 'workbench.action.debug.continue'],
+      f6: ['workbench.action.focusNextPart', 'workbench.action.debug.pause'],
+      f7: ['editor.action.wordHighlight.next', 'workbench.action.compareEditor.nextChange'],
+      'shift+f7': ['editor.action.wordHighlight.prev', 'workbench.action.compareEditor.previousChange'],
+    };
+
+    const macStandaloneShared = {
+      'cmd+\\': ['workbench.action.splitEditor', 'workbench.action.terminal.split'],
+      'cmd+k cmd+r': ['workbench.action.keybindingsReference', 'git.revertSelectedRanges'],
+      'cmd+k shift+enter': ['workbench.action.pinEditor', 'workbench.action.unpinEditor'],
+      'cmd+shift+.': ['editor.action.inPlaceReplace.down', 'breadcrumbs.focusAndSelect'],
+      'ctrl+shift+tab': ctrlShared['ctrl+shift+tab'],
+      'ctrl+tab': ctrlShared['ctrl+tab'],
+      f2: ctrlShared.f2,
+      f5: ctrlShared.f5,
+      f6: ctrlShared.f6,
+      f7: ctrlShared.f7,
+      'shift+f7': ctrlShared['shift+f7'],
+    };
+
+    const macLayeredShared = {
+      ...ctrlShared,
+      ...macStandaloneShared,
+      'ctrl+1': ['workbench.action.focusFirstEditorGroup', 'workbench.action.openEditorAtIndex1'],
+      'ctrl+2': ['workbench.action.focusSecondEditorGroup', 'workbench.action.openEditorAtIndex2'],
+      'ctrl+3': ['workbench.action.focusThirdEditorGroup', 'workbench.action.openEditorAtIndex3'],
+      'ctrl+4': ['workbench.action.focusFourthEditorGroup', 'workbench.action.openEditorAtIndex4'],
+      'ctrl+5': ['workbench.action.focusFifthEditorGroup', 'workbench.action.openEditorAtIndex5'],
+      'ctrl+6': ['workbench.action.focusSixthEditorGroup', 'workbench.action.openEditorAtIndex6'],
+      'ctrl+7': ['workbench.action.focusSeventhEditorGroup', 'workbench.action.openEditorAtIndex7'],
+      'ctrl+8': ['workbench.action.focusEighthEditorGroup', 'workbench.action.openEditorAtIndex8'],
+      'ctrl+9': ['workbench.action.lastEditorInGroup', 'workbench.action.openEditorAtIndex9'],
+      'ctrl+shift+m': ['workbench.actions.view.problems', 'editor.action.toggleTabFocusMode'],
+    };
+
+    assert.deepStrictEqual(sharedWinningOrder(keymap('windows')), ctrlShared, 'windows shared-key precedence');
+    assert.deepStrictEqual(sharedWinningOrder(keymap('linux')), ctrlShared, 'linux shared-key precedence');
+    assert.deepStrictEqual(sharedWinningOrder(keymap('macos')), macStandaloneShared, 'macos standalone shared-key precedence');
+    assert.deepStrictEqual(
+      sharedWinningOrder([...keymap('linux'), ...keymap('macos')]),
+      macLayeredShared,
+      'macos layered-over-linux shared-key precedence',
+    );
+  });
 });

@@ -10,11 +10,13 @@ use crate::editor_area::{EditorLayoutPreset, GroupDirection, MoveEditorTarget};
 use crate::layout::ViewLocation;
 use crate::navigation::NavLocation;
 use crate::quickinput::QuickInputMode;
+use rustcode_editor::diff::{compute_line_hunks, split_diff_lines};
 use rustcode_editor::EditorView;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::render::{KeyCode, KeyEvent, Point};
 use rustcode_platform::storage::MementoScope;
 use rustcode_protocols::dap::SourceBreakpoint;
+use rustcode_protocols::git::{GitGutterChange, GitGutterChangeKind};
 use rustcode_protocols::lsp::{expand_emmet_css, expand_emmet_html};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -35,6 +37,158 @@ const CLEARED_RECENT_KEY: &str = "clearedRecentWorkspaces";
 const PROCESS_EXPLORER_URI: &str = "rustcode://process-explorer";
 const DEVTOOLS_URI: &str = "rustcode://devtools";
 pub(super) const GIT_CLEAN_ALL_CONFIRM_ID: &str = "builtin:git.cleanAllConfirm";
+
+/// Return 1-based inclusive line ranges covering every selection in `editor`
+/// (excluding a trailing line when a multi-line selection ends at column 0).
+fn selected_line_ranges(editor: &EditorView) -> Vec<(usize, usize)> {
+    editor
+        .cursor_state
+        .selections
+        .iter()
+        .map(|sel| {
+            let start = sel.start();
+            let end = sel.end();
+            let end_zero = if end.line > start.line && end.column == 0 {
+                end.line - 1
+            } else {
+                end.line
+            };
+            (start.line + 1, end_zero + 1)
+        })
+        .collect()
+}
+
+/// Compute structured gutter changes between a base document (index/`HEAD`) and working text.
+fn gutter_changes_from_texts(base: &str, working: &str) -> Vec<GitGutterChange> {
+    let orig_lines: Vec<&str> = split_diff_lines(base)
+        .into_iter()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mod_lines: Vec<&str> = split_diff_lines(working)
+        .into_iter()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut changes = Vec::new();
+    for h in compute_line_hunks(&orig_lines, &mod_lines) {
+        let orig_len = h.orig_end.saturating_sub(h.orig_start);
+        let mod_len = h.mod_end.saturating_sub(h.mod_start);
+        let (kind, start_line, end_line) = match (orig_len > 0, mod_len > 0) {
+            (false, false) => continue,
+            (false, true) => (GitGutterChangeKind::Added, h.mod_start + 1, h.mod_end),
+            (true, false) => (GitGutterChangeKind::Deleted, h.mod_start, h.mod_start),
+            (true, true) => (GitGutterChangeKind::Modified, h.mod_start + 1, h.mod_end),
+        };
+        changes.push(GitGutterChange {
+            kind,
+            start_line,
+            end_line,
+            old_start_line: if orig_len > 0 {
+                h.orig_start + 1
+            } else {
+                h.orig_start.max(1)
+            },
+            old_lines: orig_lines[h.orig_start..h.orig_end]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            new_lines: mod_lines[h.mod_start..h.mod_end]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        });
+    }
+    changes
+}
+
+/// Revert only the gutter changes intersecting `selected_ranges` (1-based inclusive),
+/// splicing from bottom to top so earlier line indices remain valid.
+/// When `working_text` is empty (full-file deletion), `base_hint` preserves the original
+/// line ending style and trailing newline when provided.
+fn revert_selected_gutter_changes_in_text(
+    working_text: &str,
+    changes: &[GitGutterChange],
+    selected_ranges: &[(usize, usize)],
+    base_hint: Option<&str>,
+) -> Option<String> {
+    if changes.is_empty() || selected_ranges.is_empty() {
+        return None;
+    }
+    let mut matching: Vec<&GitGutterChange> = changes
+        .iter()
+        .filter(|c| {
+            selected_ranges.iter().any(|&(s, e)| match c.kind {
+                GitGutterChangeKind::Deleted => {
+                    (s.saturating_sub(1)..=e).contains(&c.start_line)
+                }
+                GitGutterChangeKind::Added | GitGutterChangeKind::Modified => {
+                    c.start_line <= e && c.end_line >= s
+                }
+            })
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    matching.sort_by(|a, b| {
+        (
+            b.start_line,
+            matches!(b.kind, GitGutterChangeKind::Deleted),
+            b.end_line,
+        )
+            .cmp(&(
+                a.start_line,
+                matches!(a.kind, GitGutterChangeKind::Deleted),
+                a.end_line,
+            ))
+    });
+
+    let eol = if working_text.contains("\r\n")
+        || (working_text.is_empty() && base_hint.is_some_and(|b| b.contains("\r\n")))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_nl = working_text.ends_with('\n')
+        || (working_text.is_empty() && base_hint.is_some_and(|b| b.ends_with('\n')));
+    let mut lines: Vec<String> = if working_text.is_empty() {
+        Vec::new()
+    } else {
+        let mut v: Vec<String> = working_text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect();
+        if trailing_nl && v.last().is_some_and(String::is_empty) {
+            v.pop();
+        }
+        v
+    };
+
+    for change in matching {
+        match change.kind {
+            GitGutterChangeKind::Deleted => {
+                let insert_at = change.start_line.min(lines.len());
+                lines.splice(insert_at..insert_at, change.old_lines.iter().cloned());
+            }
+            GitGutterChangeKind::Added => {
+                let s = change.start_line.saturating_sub(1).min(lines.len());
+                let e = change.end_line.min(lines.len()).max(s);
+                lines.drain(s..e);
+            }
+            GitGutterChangeKind::Modified => {
+                let s = change.start_line.saturating_sub(1).min(lines.len());
+                let e = change.end_line.min(lines.len()).max(s);
+                lines.splice(s..e, change.old_lines.iter().cloned());
+            }
+        }
+    }
+
+    let mut out = lines.join(eol);
+    if trailing_nl && !out.is_empty() {
+        out.push_str(eol);
+    }
+    (out != working_text).then_some(out)
+}
 
 /// Palette titles of all commands handled in this module.
 pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
@@ -127,6 +281,9 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.inPlaceReplace.up" => "Replace with Previous Value",
         "editor.action.inPlaceReplace.down" => "Replace with Next Value",
         "editor.action.setSelectionAnchor" => "Set Selection Anchor",
+        "editor.action.selectFromAnchorToCursor" => "Select from Anchor to Cursor",
+        "editor.action.cancelSelectionAnchor" => "Cancel Selection Anchor",
+        "editor.action.goToSelectionAnchor" => "Go to Selection Anchor",
         "editor.action.changeAll" => "Change All Occurrences",
         "editor.action.refactor" => "Refactor...",
         "editor.action.organizeImports" => "Organize Imports",
@@ -306,6 +463,9 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.inPlaceReplace.up",
     "editor.action.inPlaceReplace.down",
     "editor.action.setSelectionAnchor",
+    "editor.action.selectFromAnchorToCursor",
+    "editor.action.cancelSelectionAnchor",
+    "editor.action.goToSelectionAnchor",
     "editor.action.changeAll",
     "editor.action.refactor",
     "editor.action.organizeImports",
@@ -504,16 +664,10 @@ impl WorkbenchWindow {
     }
 
     /// Open the MRU editor picker for the active group (`least_recent = false` for `Ctrl+Tab`,
-    /// `least_recent = true` for `Ctrl+Shift+Tab`), using `EditorArea`'s per-group MRU order.
+    /// `least_recent = true` for `Ctrl+Shift+Tab`), listing every editor in the group in MRU
+    /// order with the active editor first (index 0), matching VS Code.
     pub(super) fn open_mru_editor_picker_in_group(&mut self, least_recent: bool) {
         self.observe_navigation();
-        let active_uri = self
-            .view
-            .editor_area
-            .model
-            .current_group_ref()
-            .active_tab()
-            .map(|t| t.uri.clone());
         let ordered: Vec<String> = self
             .view
             .editor_area
@@ -525,31 +679,24 @@ impl WorkbenchWindow {
         if ordered.is_empty() {
             return;
         }
-        let mut candidates: Vec<String> = if ordered.len() > 1 {
-            ordered
-                .into_iter()
-                .filter(|u| active_uri.as_deref() != Some(u.as_str()))
-                .collect()
-        } else {
-            ordered
-        };
-        if least_recent {
-            candidates.reverse();
-        }
-        let items: Vec<Value> = candidates
+        let item_count = ordered.len();
+        let items: Vec<Value> = ordered
             .iter()
             .map(|uri| {
                 let label = uri.rsplit('/').next().unwrap_or(uri);
                 json!({ "label": label, "description": uri, "uri": uri })
             })
             .collect();
-        if !items.is_empty() {
-            let title = if least_recent {
-                "Least Recently Used Editors"
-            } else {
-                "Recently Used Editors"
-            };
-            self.show_pick(super::commands::RECENT_EDITORS_PICK, title, items);
+        let title = if least_recent {
+            "Least Recently Used Editors"
+        } else {
+            "Recently Used Editors"
+        };
+        self.show_pick(super::commands::RECENT_EDITORS_PICK, title, items);
+        if item_count > 1 {
+            // Index 0 is the active editor; forward preselects index 1 (previous MRU)
+            // and backward wraps to `item_count - 1` (least recently used).
+            self.navigate_editor_picker(!least_recent);
         }
     }
 
@@ -873,6 +1020,48 @@ impl WorkbenchWindow {
                 {
                     self.view.announce_live(format!(
                         "Selection anchor set at Ln {}, Col {}",
+                        anchor.line + 1,
+                        anchor.column + 1
+                    ));
+                }
+            }
+            "editor.action.selectFromAnchorToCursor" => {
+                if let Some((anchor, active)) =
+                    self.view.editor_area.active_editor_mut().and_then(|ed| {
+                        ed.select_from_anchor_to_cursor().then(|| {
+                            let sel = ed.cursor_state.primary();
+                            (sel.anchor, sel.active)
+                        })
+                    })
+                {
+                    self.view.announce_live(format!(
+                        "Selected from Ln {}, Col {} to Ln {}, Col {}",
+                        anchor.line + 1,
+                        anchor.column + 1,
+                        active.line + 1,
+                        active.column + 1
+                    ));
+                }
+            }
+            "editor.action.cancelSelectionAnchor" => {
+                if self
+                    .view
+                    .editor_area
+                    .active_editor_mut()
+                    .is_some_and(EditorView::cancel_selection_anchor)
+                {
+                    self.view.announce_live("Selection anchor cancelled");
+                }
+            }
+            "editor.action.goToSelectionAnchor" => {
+                if let Some(anchor) = self
+                    .view
+                    .editor_area
+                    .active_editor_mut()
+                    .and_then(|ed| ed.go_to_selection_anchor().then(|| ed.primary_position()))
+                {
+                    self.view.announce_live(format!(
+                        "Moved to selection anchor at Ln {}, Col {}",
                         anchor.line + 1,
                         anchor.column + 1
                     ));
@@ -1285,6 +1474,7 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .sync_breadcrumbs(Some(&self.view.workspace));
+        self.sync_live_context_keys();
         true
     }
 
@@ -2146,6 +2336,12 @@ impl WorkbenchWindow {
             "editorTabMovesFocus",
             "activeEditorIsPinned",
             "activeEditorGroupEmpty",
+            "selectionAnchorSet",
+            "resourceScheme",
+            "operationInProgress",
+            "isInDiffEditor",
+            "isInDiffRightEditor",
+            "textCompareEditorVisible",
         ] {
             let val = self
                 .context_keys
@@ -2413,23 +2609,55 @@ impl WorkbenchWindow {
             let _ = self.handle_phase4_editor_command("workbench.action.compareEditor.revertHunk");
             return;
         }
-        let Some((line_1based, text)) = self
+        let Some(backend) = self.view.scm_view.git_backend.clone() else {
+            return;
+        };
+        let Some(uri) = self
             .view
             .editor_area
-            .active_editor()
-            .map(|ed| (ed.cursor_state.primary().start().line + 1, ed.text()))
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
         else {
             return;
         };
-        if !self.open_gutter_diff_peek_at_line(line_1based) {
+        if !rustcode_platform::is_file_uri(&uri)
+            && (uri.contains("://") || uri.starts_with("untitled:"))
+        {
             return;
         }
-        let reverted = self
+        let Some((selected_ranges, text)) = self
             .view
-            .gutter_diff_peek
-            .revert_active_hunk_in_text(&text);
-        self.view.gutter_diff_peek.close();
+            .editor_area
+            .active_editor()
+            .map(|ed| (selected_line_ranges(ed), ed.text()))
+        else {
+            return;
+        };
+        let abs = rustcode_platform::file_uri_to_path(&uri);
+        let rel = rustcode_platform::path_strip_prefix(&abs, backend.root()).unwrap_or(abs);
+        let base_text = backend
+            .show_stage(&rel, 0)
+            .ok()
+            .flatten()
+            .or_else(|| backend.show_head(&rel).ok().flatten());
+        let changes = if let Some(base) = base_text.as_deref() {
+            gutter_changes_from_texts(base, &text)
+        } else {
+            match backend.gutter_diff(&rel) {
+                Ok(c) => c,
+                Err(_) => return,
+            }
+        };
+        let reverted = revert_selected_gutter_changes_in_text(
+            &text,
+            &changes,
+            &selected_ranges,
+            base_text.as_deref(),
+        );
         if let Some(new_text) = reverted {
+            self.view.gutter_diff_peek.close();
             if let Some(ed) = self.view.editor_area.active_editor_mut() {
                 replace_editor_buffer_text(ed, &new_text);
             }
@@ -4165,7 +4393,12 @@ mod tests {
             },
         ));
 
-        // First chord pins the tab.
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+
+        // First chord pins the tab and updates live activeEditorIsPinned immediately.
         win.dispatch_event(&ctrl_k, bounds);
         win.dispatch_event(&shift_enter, bounds);
         assert!(
@@ -4177,8 +4410,12 @@ mod tests {
                 .unwrap()
                 .is_pinned
         );
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(true))
+        );
 
-        // Second chord toggles it back to unpinned via activeEditorIsPinned.
+        // Second chord toggles it back to unpinned via live activeEditorIsPinned.
         win.dispatch_event(&ctrl_k, bounds);
         win.dispatch_event(&shift_enter, bounds);
         assert!(
@@ -4189,6 +4426,10 @@ mod tests {
                 .active_tab()
                 .unwrap()
                 .is_pinned
+        );
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
         );
     }
 
@@ -4471,5 +4712,821 @@ mod tests {
             ),
             "expected sidebar command at top of 'sidebar' results, got '{top_cmd}'"
         );
+    }
+
+    #[test]
+    fn active_editor_is_pinned_tracks_standalone_toggle_tab_switch_and_close() {
+        let mut win = make_window();
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+
+        win.open_file("file:///first.rs", "first.rs", "fn a() {}", false);
+        win.open_file("file:///second.rs", "second.rs", "fn b() {}", false);
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let ctrl_k = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('k'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let shift_enter = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+
+        // Standalone default keybindings pin second.rs and publish activeEditorIsPinned = true.
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&shift_enter, bounds);
+        assert!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_pinned
+        );
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(true))
+        );
+
+        // Switching to the unpinned tab updates activeEditorIsPinned immediately to false.
+        win.handle_builtin_command_effects("workbench.action.nextEditorInGroup");
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///first.rs"
+        );
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+
+        // Switching back to the pinned tab restores true; second chord unpins without manual seeding.
+        win.handle_builtin_command_effects("workbench.action.previousEditorInGroup");
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(true))
+        );
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&shift_enter, bounds);
+        assert!(
+            !win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_pinned
+        );
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+
+        // Direct command pin + close resets activeEditorIsPinned immediately.
+        win.handle_builtin_command_effects("workbench.action.pinEditor");
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(true))
+        );
+        win.handle_builtin_command_effects("workbench.action.closeActiveEditor");
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+        win.handle_builtin_command_effects("workbench.action.closeActiveEditor");
+        assert_eq!(
+            win.context_keys.get("activeEditorIsPinned"),
+            Some(json!(false))
+        );
+    }
+
+    #[test]
+    fn resource_scheme_diff_pane_and_operation_in_progress_live_context_keys() {
+        let mut win = make_window();
+        assert_eq!(win.context_keys.get("resourceScheme"), None);
+        assert_eq!(
+            win.context_keys.get("operationInProgress"),
+            Some(json!(false))
+        );
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(false)));
+        assert_eq!(
+            win.context_keys.get("isInDiffRightEditor"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("textCompareEditorVisible"),
+            Some(json!(false))
+        );
+
+        win.open_file("file:///repo/main.rs", "main.rs", "fn main() {}\n", false);
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("file")));
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(false)));
+
+        win.open_file("untitled:Untitled-1", "Untitled-1", "scratch", false);
+        assert_eq!(
+            win.context_keys.get("resourceScheme"),
+            Some(json!("untitled"))
+        );
+
+        win.open_file("terminal-editor://1", "Terminal", "", false);
+        assert_eq!(
+            win.context_keys.get("resourceScheme"),
+            Some(json!("terminal-editor"))
+        );
+        assert_eq!(win.context_keys.get("terminalFocus"), Some(json!(true)));
+        assert_eq!(win.context_keys.get("editorTextFocus"), Some(json!(false)));
+
+        win.open_file("rustcode://settings", "Settings", "", false);
+        assert_eq!(
+            win.context_keys.get("resourceScheme"),
+            Some(json!("rustcode"))
+        );
+
+        // Unstaged working-tree diff: right (Modified) side is "file", left (Original) is "git".
+        win.view
+            .editor_area
+            .open_diff("diff://src/main.rs", "main.rs (Working Tree)", "a\n", "b\n");
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(true)));
+        assert_eq!(
+            win.context_keys.get("isInDiffRightEditor"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("textCompareEditorVisible"),
+            Some(json!(true))
+        );
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("file")));
+
+        win.view
+            .editor_area
+            .diff_editors
+            .get_mut("diff://src/main.rs")
+            .unwrap()
+            .active_pane = rustcode_editor::diff::DiffPane::Original;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("isInDiffRightEditor"),
+            Some(json!(false))
+        );
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("git")));
+
+        // Staged index diff: right (Modified) side is "git" with isInDiffRightEditor = true.
+        win.view.editor_area.open_diff(
+            "diff://staged/src/main.rs",
+            "main.rs (Index)",
+            "a\n",
+            "b\n",
+        );
+        win.sync_live_context_keys();
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(true)));
+        assert_eq!(
+            win.context_keys.get("isInDiffRightEditor"),
+            Some(json!(true))
+        );
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("git")));
+
+        // operationInProgress reflects pending git operations.
+        win.pending_git_clean_all_target = Some(None);
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("operationInProgress"),
+            Some(json!(true))
+        );
+        win.pending_git_clean_all_target = None;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("operationInProgress"),
+            Some(json!(false))
+        );
+    }
+
+    #[test]
+    fn git_revert_selected_ranges_filters_hunks_and_preserves_crlf() {
+        let base = "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n";
+        let working = "ONE\r\ntwo\r\nthree\r\nFOUR\r\nfive\r\n";
+        let changes = gutter_changes_from_texts(base, working);
+        assert_eq!(changes.len(), 2);
+
+        // Unchanged middle line leaves both hunks intact.
+        assert_eq!(
+            revert_selected_gutter_changes_in_text(working, &changes, &[(3, 3)], Some(base)),
+            None
+        );
+
+        // Selecting only hunk 2 reverts line 4 while keeping line 1 modified.
+        assert_eq!(
+            revert_selected_gutter_changes_in_text(working, &changes, &[(4, 4)], Some(base))
+                .as_deref(),
+            Some("ONE\r\ntwo\r\nthree\r\nfour\r\nfive\r\n")
+        );
+
+        // Selecting a range spanning both hunks reverts both cleanly.
+        assert_eq!(
+            revert_selected_gutter_changes_in_text(working, &changes, &[(1, 5)], Some(base))
+                .as_deref(),
+            Some(base)
+        );
+
+        // Top-of-file deletion (start_line == 0) reverts when line 1 is selected.
+        let del_top = gutter_changes_from_texts("header\nbody\n", "body\n");
+        assert_eq!(
+            revert_selected_gutter_changes_in_text(
+                "body\n",
+                &del_top,
+                &[(1, 1)],
+                Some("header\nbody\n")
+            )
+            .as_deref(),
+            Some("header\nbody\n")
+        );
+
+        // Full-file deletion preserves base CRLF line endings and trailing newline.
+        let del_all_base = "first\r\nsecond\r\n";
+        let del_all = gutter_changes_from_texts(del_all_base, "");
+        assert_eq!(
+            revert_selected_gutter_changes_in_text("", &del_all, &[(1, 1)], Some(del_all_base))
+                .as_deref(),
+            Some(del_all_base)
+        );
+
+        // Linewise selection ending at column 0 excludes the trailing untouched line.
+        let mut ed = EditorView::from_str("a\nb\nc\n");
+        *ed.cursor_state.primary_mut() =
+            rustcode_editor::Selection::new(Position::new(0, 0), Position::new(1, 0));
+        assert_eq!(selected_line_ranges(&ed), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn git_selected_range_commands_work_in_normal_file_and_staged_diff_editors() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| -> bool {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !run_git(&["init"]) {
+            return;
+        }
+        let tracked = dir.path().join("code.rs");
+        std::fs::write(&tracked, "line1\nline2\nline3\nline4\n").unwrap();
+        assert!(run_git(&["add", "."]));
+        if !run_git(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]) {
+            return;
+        }
+
+        std::fs::write(&tracked, "line1_mod\nline2\nline3\nline4_mod\n").unwrap();
+
+        let kb = KeybindingService::new();
+        kb.load_keybindings_json(
+            r#"[
+                {"key":"ctrl+k ctrl+r","command":"workbench.action.keybindingsReference"},
+                {"key":"ctrl+k ctrl+r","command":"git.revertSelectedRanges","when":"editorTextFocus && !operationInProgress && resourceScheme == 'file'"},
+                {"key":"ctrl+k ctrl+alt+s","command":"git.stageSelectedRanges","when":"editorTextFocus && !operationInProgress && resourceScheme == 'file'"},
+                {"key":"ctrl+k ctrl+n","command":"git.unstageSelectedRanges","when":"editorTextFocus && isInDiffEditor && isInDiffRightEditor && !operationInProgress && resourceScheme == 'git'"}
+            ]"#,
+        )
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        win.set_local_history_root(dir.path().join(".local-history"));
+        win.open_workspace(dir.path());
+        assert!(win.open_path(&tracked, false));
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("file")));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let ctrl_k = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('k'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let ctrl_r = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('r'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let ctrl_alt_s = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('s'),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Modifiers::none()
+            },
+        ));
+        let ctrl_n = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('n'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+
+        let cached_diff = || -> String {
+            let out = std::process::Command::new("git")
+                .args(["diff", "--cached", "--", "code.rs"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Stage only line 1 from the normal file editor via Ctrl+K Ctrl+Alt+S.
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 0));
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_alt_s, bounds);
+        let staged = cached_diff();
+        assert!(staged.contains("+line1_mod"), "expected line 1 staged: {staged}");
+        assert!(!staged.contains("+line4_mod"), "line 4 must stay unstaged: {staged}");
+
+        // Already-staged line 1 matches the index baseline, so Ctrl+K Ctrl+R is a no-op there.
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_r, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "line1_mod\nline2\nline3\nline4_mod\n"
+        );
+
+        // Unstage line 1 directly from the normal file editor command.
+        win.handle_builtin_command_effects("git.unstageSelectedRanges");
+        assert!(cached_diff().trim().is_empty());
+
+        // Re-stage line 1, open staged diff tab, and unstage via Ctrl+K Ctrl+N.
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_alt_s, bounds);
+        assert!(cached_diff().contains("+line1_mod"));
+        win.open_scm_diff(Path::new("code.rs"), true).unwrap();
+        assert_eq!(win.context_keys.get("resourceScheme"), Some(json!("git")));
+        assert_eq!(
+            win.context_keys.get("isInDiffRightEditor"),
+            Some(json!(true))
+        );
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_n, bounds);
+        assert!(cached_diff().trim().is_empty());
+
+        // Back in the normal file editor: Ctrl+K Ctrl+R reverts only selected saved hunk (line 4).
+        assert!(win.open_path(&tracked, false));
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(3, 0));
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_r, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "line1_mod\nline2\nline3\nline4\n"
+        );
+
+        // Dirty unsaved edit on line 3 (separated from modified line 1 by unchanged line 2)
+        // reverts only line 3 against index/HEAD via Ctrl+K Ctrl+R.
+        {
+            let ed = win.view.editor_area.active_editor_mut().unwrap();
+            replace_editor_buffer_text(ed, "line1_mod\nline2\nline3_unsaved\nline4\n");
+            ed.set_primary_position(Position::new(2, 0));
+        }
+        win.view.editor_area.sync_dirty_states();
+        assert!(win.view.editor_area.active_editor().unwrap().is_dirty());
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_r, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "line1_mod\nline2\nline3\nline4\n"
+        );
+
+        // On an untitled editor, Ctrl+K Ctrl+R leaves text untouched (resolves keybindingsReference).
+        win.open_file("untitled:Untitled-1", "Untitled-1", "keep me\n", false);
+        assert_eq!(
+            win.context_keys.get("resourceScheme"),
+            Some(json!("untitled"))
+        );
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_r, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "keep me\n"
+        );
+    }
+
+    #[test]
+    fn selection_anchor_commands_context_key_and_escape_widget_priority() {
+        assert_eq!(
+            parity_command_title("editor.action.setSelectionAnchor"),
+            Some("Set Selection Anchor")
+        );
+        assert_eq!(
+            parity_command_title("editor.action.selectFromAnchorToCursor"),
+            Some("Select from Anchor to Cursor")
+        );
+        assert_eq!(
+            parity_command_title("editor.action.cancelSelectionAnchor"),
+            Some("Cancel Selection Anchor")
+        );
+        assert_eq!(
+            parity_command_title("editor.action.goToSelectionAnchor"),
+            Some("Go to Selection Anchor")
+        );
+
+        let kb = KeybindingService::new();
+        kb.load_keybindings_json(
+            r#"[
+                {"key":"ctrl+k ctrl+b","command":"editor.action.setSelectionAnchor","when":"editorTextFocus"},
+                {"key":"ctrl+k ctrl+k","command":"editor.action.selectFromAnchorToCursor","when":"editorTextFocus && selectionAnchorSet"},
+                {"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"editorTextFocus && selectionAnchorSet"}
+            ]"#,
+        )
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        win.open_file("file:///anchor_a.rs", "anchor_a.rs", "alpha beta gamma\n", false);
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(false))
+        );
+
+        // No-ops safely when unset.
+        win.handle_builtin_command_effects("editor.action.selectFromAnchorToCursor");
+        win.handle_builtin_command_effects("editor.action.goToSelectionAnchor");
+        win.handle_builtin_command_effects("editor.action.cancelSelectionAnchor");
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(false))
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let ctrl_k = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('k'), ctrl));
+        let ctrl_b = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('b'), ctrl));
+        let esc = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+
+        // Set anchor at col 6 via Ctrl+K Ctrl+B.
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 6));
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_b, bounds);
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
+        );
+
+        // Select forward via Ctrl+K Ctrl+K.
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 10));
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_k, bounds);
+        let sel = win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .cursor_state
+            .primary();
+        assert_eq!(sel.anchor, Position::new(0, 6));
+        assert_eq!(sel.active, Position::new(0, 10));
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
+        );
+
+        // Go to anchor via command palette ID.
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 15));
+        win.handle_builtin_command_effects("editor.action.goToSelectionAnchor");
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(0, 6)
+        );
+
+        // Switching to a tab without an anchor sets selectionAnchorSet = false; switching back restores true.
+        win.open_file("file:///anchor_b.rs", "anchor_b.rs", "other\n", false);
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(false))
+        );
+        win.handle_builtin_command_effects("workbench.action.previousEditorInGroup");
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
+        );
+
+        // Escape dismisses active autocomplete and secondary cursors before cancelling the anchor.
+        {
+            let ed = win.view.editor_area.active_editor_mut().unwrap();
+            ed.autocomplete.is_visible = true;
+            ed.cursor_state
+                .add_selection(rustcode_editor::Selection::cursor(Position::new(0, 12)));
+        }
+        win.dispatch_event(&esc, bounds);
+        assert!(
+            !win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .autocomplete
+                .is_visible
+        );
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
+        );
+        win.dispatch_event(&esc, bounds);
+        assert!(
+            !win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .cursor_state
+                .has_multiple_cursors()
+        );
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
+        );
+
+        // Next Escape fires editor.action.cancelSelectionAnchor and clears selectionAnchorSet.
+        win.dispatch_event(&esc, bounds);
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(false))
+        );
+        assert!(
+            !win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .has_selection_anchor()
+        );
+    }
+
+    #[test]
+    fn compare_editor_change_navigation_handles_alt_f5_f7_and_preloaded_bindings() {
+        let mut win = make_window();
+        win.view.editor_area.open_diff(
+            "diff://src/demo.rs",
+            "demo.rs (Working Tree)",
+            "a\nb\nc\nd\ne\n",
+            "a\nB\nc\nd\nE\n",
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("textCompareEditorVisible"),
+            Some(json!(true))
+        );
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(true)));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        };
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        let active_hunk = |w: &WorkbenchWindow| {
+            w.view
+                .editor_area
+                .diff_editors
+                .get("diff://src/demo.rs")
+                .unwrap()
+                .active_hunk
+        };
+
+        assert_eq!(active_hunk(&win), Some(0));
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(active_hunk(&win), Some(1));
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(active_hunk(&win), Some(0));
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, shift_alt)),
+            bounds,
+        );
+        assert_eq!(active_hunk(&win), Some(1));
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(active_hunk(&win), Some(0));
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, shift)), bounds);
+        assert_eq!(active_hunk(&win), Some(1));
+
+        // Preloaded default bindings suppress duplicate runtime fallback registration.
+        let kb = KeybindingService::new();
+        kb.load_keybindings_json(
+            r#"[
+                {"key":"alt+f5","command":"workbench.action.compareEditor.nextChange","when":"textCompareEditorVisible"},
+                {"key":"shift+alt+f5","command":"workbench.action.compareEditor.previousChange","when":"textCompareEditorVisible"},
+                {"key":"f7","command":"workbench.action.compareEditor.nextChange","when":"isInDiffEditor"},
+                {"key":"shift+f7","command":"workbench.action.compareEditor.previousChange","when":"isInDiffEditor"}
+            ]"#,
+        )
+        .unwrap();
+        let preloaded = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let active = preloaded.keybindings.active_keybindings();
+        assert_eq!(
+            active
+                .iter()
+                .filter(|(b, _)| b.command == "workbench.action.compareEditor.nextChange")
+                .count(),
+            2
+        );
+        assert_eq!(
+            active
+                .iter()
+                .filter(|(b, _)| b.command == "workbench.action.compareEditor.previousChange")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn mru_editor_picker_lists_active_first_for_one_two_and_three_editors() {
+        let picker_state = |w: &WorkbenchWindow| -> (Vec<String>, usize) {
+            let prompt = w
+                .view
+                .prompt_overlay
+                .active_prompt()
+                .expect("MRU editor picker should be open");
+            match prompt.kind {
+                crate::notifications::ActivePromptKind::QuickPick {
+                    items,
+                    selected_index,
+                    ..
+                } => {
+                    let uris = items
+                        .iter()
+                        .filter_map(|it| it.get("uri").and_then(Value::as_str).map(String::from))
+                        .collect();
+                    (uris, selected_index)
+                }
+                _ => panic!("expected QuickPick prompt"),
+            }
+        };
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let enter = InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+
+        // 1 editor: active is at index 0 and stays selected on forward, backward, and wrap.
+        let mut win = make_window();
+        win.open_file("file:///one.rs", "one.rs", "1", false);
+        win.open_mru_editor_picker_in_group(false);
+        assert_eq!(picker_state(&win), (vec!["file:///one.rs".to_string()], 0));
+        win.navigate_editor_picker(true);
+        assert_eq!(picker_state(&win).1, 0);
+        win.dispatch_event(&enter, bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///one.rs"
+        );
+        let esc = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+        win.open_mru_editor_picker_in_group(true);
+        assert_eq!(picker_state(&win), (vec!["file:///one.rs".to_string()], 0));
+        win.dispatch_event(&esc, bounds);
+        assert!(!win.is_recent_editors_picker_open());
+
+        // 2 editors: [two.rs (active), one.rs]; both forward and backward preselect index 1.
+        win.open_file("file:///two.rs", "two.rs", "2", false);
+        win.open_mru_editor_picker_in_group(false);
+        assert_eq!(
+            picker_state(&win),
+            (
+                vec!["file:///two.rs".to_string(), "file:///one.rs".to_string()],
+                1
+            )
+        );
+        // Stepping forward once wraps to index 0 (active editor); accepting keeps it focused.
+        win.navigate_editor_picker(true);
+        assert_eq!(picker_state(&win).1, 0);
+        win.dispatch_event(&enter, bounds);
+        assert!(!win.is_recent_editors_picker_open());
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///two.rs"
+        );
+        assert_eq!(win.view.focused_region, FocusedRegion::Editor);
+
+        win.open_mru_editor_picker_in_group(true);
+        assert_eq!(
+            picker_state(&win),
+            (
+                vec!["file:///two.rs".to_string(), "file:///one.rs".to_string()],
+                1
+            )
+        );
+        win.dispatch_event(&esc, bounds);
+        assert!(!win.is_recent_editors_picker_open());
+
+        // 3 editors: [three.rs (active), two.rs, one.rs].
+        win.open_file("file:///three.rs", "three.rs", "3", false);
+        let expected_three = vec![
+            "file:///three.rs".to_string(),
+            "file:///two.rs".to_string(),
+            "file:///one.rs".to_string(),
+        ];
+        // Forward preselects index 1 (previous MRU) and wraps 1 -> 2 -> 0 -> 1.
+        win.open_mru_editor_picker_in_group(false);
+        assert_eq!(picker_state(&win), (expected_three.clone(), 1));
+        win.navigate_editor_picker(true);
+        assert_eq!(picker_state(&win).1, 2);
+        win.navigate_editor_picker(true);
+        assert_eq!(picker_state(&win).1, 0);
+        win.navigate_editor_picker(true);
+        assert_eq!(picker_state(&win).1, 1);
+
+        // Backward preselects last item (index 2, least recent) and wraps 2 -> 1 -> 0 -> 2.
+        win.open_mru_editor_picker_in_group(true);
+        assert_eq!(picker_state(&win), (expected_three, 2));
+        win.navigate_editor_picker(false);
+        assert_eq!(picker_state(&win).1, 1);
+        win.navigate_editor_picker(false);
+        assert_eq!(picker_state(&win).1, 0);
+        win.dispatch_event(&enter, bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///three.rs"
+        );
+        assert_eq!(win.view.focused_region, FocusedRegion::Editor);
     }
 }

@@ -156,13 +156,79 @@ pub(super) const PHASE5_COMMAND_IDS: &[&str] = &[
     "workbench.action.quickOpenView",
 ];
 
+/// Extract the lowercased RFC 3986 URI scheme (treating bare OS paths as `"file"`).
+fn extract_uri_scheme(uri: &str) -> Option<String> {
+    if let Some(colon) = uri.find(':') {
+        let bytes = uri.as_bytes();
+        if colon == 1
+            && bytes[0].is_ascii_alphabetic()
+            && bytes.get(2).is_some_and(|b| matches!(b, b'/' | b'\\'))
+        {
+            return Some("file".to_string());
+        }
+        if colon >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1..colon]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Some(uri[..colon].to_ascii_lowercase());
+        }
+    }
+    if uri.starts_with('/') || uri.starts_with('\\') {
+        return Some("file".to_string());
+    }
+    None
+}
+
+/// Derive VS Code's `resourceScheme` context key for an active editor or diff tab.
+fn resource_scheme_for_tab(
+    uri: &str,
+    diff_pane: Option<rustcode_editor::diff::DiffPane>,
+) -> Option<String> {
+    let Some(pane) = diff_pane else {
+        return extract_uri_scheme(uri);
+    };
+    if uri.starts_with("diff://staged/") {
+        return Some("git".to_string());
+    }
+    if let Some(rest) = uri
+        .strip_prefix("diff://saved/")
+        .or_else(|| uri.strip_prefix("compare-saved://"))
+    {
+        return extract_uri_scheme(rest).or_else(|| Some("file".to_string()));
+    }
+    if let Some(rest) = uri
+        .strip_prefix("diff://clipboard/")
+        .or_else(|| uri.strip_prefix("compare-clipboard://"))
+    {
+        return if pane == rustcode_editor::diff::DiffPane::Modified {
+            extract_uri_scheme(rest).or_else(|| Some("file".to_string()))
+        } else {
+            Some("untitled".to_string())
+        };
+    }
+    if uri.starts_with("diff://") {
+        return Some(if pane == rustcode_editor::diff::DiffPane::Modified {
+            "file".to_string()
+        } else {
+            "git".to_string()
+        });
+    }
+    if uri.starts_with("timeline://") || uri.starts_with("git://") {
+        return Some("git".to_string());
+    }
+    extract_uri_scheme(uri)
+}
+
 impl WorkbenchWindow {
     /// Register default Phase 5 keybindings when not already bound.
     pub(super) fn register_phase5_default_keybindings(&self) {
         const BINDINGS: &[(&str, &str, Option<&str>)] = &[
             ("ctrl+shift+.", "breadcrumbs.focusAndSelect", Some("editorIsOpen")),
             ("ctrl+k z", "workbench.action.toggleZenMode", None),
-            ("ctrl+k shift+enter", "workbench.action.pinEditor", Some("editorIsOpen")),
+            ("ctrl+k shift+enter", "workbench.action.pinEditor", Some("!activeEditorIsPinned")),
+            ("ctrl+k shift+enter", "workbench.action.unpinEditor", Some("activeEditorIsPinned")),
             ("ctrl+k ctrl+shift+\\", "workbench.action.splitEditorInGroup", Some("editorIsOpen")),
             ("ctrl+k o", "workbench.action.copyEditorToNewWindow", Some("editorIsOpen")),
             ("ctrl+f", "explorer.openFilter", Some("explorerViewletFocus")),
@@ -2111,9 +2177,12 @@ impl WorkbenchWindow {
         let active_uri = active_tab.as_ref().map(|t| t.uri.clone());
         let active_editor = self.view.editor_area.active_editor();
         let editor_open = active_editor.is_some();
-        let is_diff = active_uri
+        let active_diff_pane = active_uri
             .as_deref()
-            .is_some_and(|u| self.view.editor_area.diff_editors.contains_key(u));
+            .and_then(|u| self.view.editor_area.diff_editors.get(u))
+            .map(|dv| dv.active_pane);
+        let is_diff = active_diff_pane.is_some();
+        let is_diff_right = active_diff_pane == Some(rustcode_editor::diff::DiffPane::Modified);
         let is_merge = active_uri
             .as_deref()
             .is_some_and(|u| self.view.editor_area.merge_editors.contains_key(u));
@@ -2145,6 +2214,16 @@ impl WorkbenchWindow {
         keys.set_bool("findWidgetVisible", find_focused);
         keys.set_bool("editorIsOpen", editor_open || is_diff || is_merge || is_notebook);
         keys.set_bool("isInDiffEditor", is_diff);
+        keys.set_bool("isInDiffRightEditor", is_diff_right);
+        keys.set_bool("textCompareEditorVisible", is_diff);
+        if let Some(scheme) = active_uri
+            .as_deref()
+            .and_then(|u| resource_scheme_for_tab(u, active_diff_pane))
+        {
+            keys.set_string("resourceScheme", &scheme);
+        } else {
+            keys.remove("resourceScheme");
+        }
         keys.set_bool("isInMergeEditor", is_merge);
         keys.set_bool("inSearchEditor", is_search_editor);
         keys.set_bool("notebookEditorFocused", in_editor && is_notebook);
@@ -2173,6 +2252,10 @@ impl WorkbenchWindow {
         keys.set_string("activeEditorLangId", &lang_id);
         keys.set_string("editorLangId", &lang_id);
         keys.set_bool("suggestWidgetVisible", suggest_vis);
+        keys.set_bool(
+            "selectionAnchorSet",
+            active_editor.is_some_and(rustcode_editor::EditorView::has_selection_anchor),
+        );
 
         // Layout visibility & Zen Mode
         keys.set_bool("sideBarVisible", self.view.layout.sidebar_visible);
@@ -2224,7 +2307,7 @@ impl WorkbenchWindow {
             in_panel && self.view.layout.active_panel_tab == "debug_console",
         );
 
-        // SCM provider key
+        // SCM provider & operation state keys
         if self.view.scm_view.is_repo_active() {
             keys.set_string("scmProvider", "git");
             keys.set_bool("workbench.scm.active", true);
@@ -2232,6 +2315,11 @@ impl WorkbenchWindow {
             keys.remove("scmProvider");
             keys.set_bool("workbench.scm.active", false);
         }
+        keys.set_bool(
+            "operationInProgress",
+            self.pending_git_credential_op.is_some()
+                || self.pending_git_clean_all_target.is_some(),
+        );
 
         // Debug mode & state
         let session = &self.view.debug_sidebar.session;
@@ -2398,12 +2486,14 @@ impl WorkbenchWindow {
                 let target = self.context_tab_pair();
                 if self.active_tab_context_target.is_none() || target.is_some() {
                     self.view.editor_area.pin_editor(target);
+                    self.sync_live_context_keys();
                 }
             }
             "workbench.action.unpinEditor" => {
                 let target = self.context_tab_pair();
                 if self.active_tab_context_target.is_none() || target.is_some() {
                     self.view.editor_area.unpin_editor(target);
+                    self.sync_live_context_keys();
                 }
             }
             "workbench.action.lockEditorGroup" => {

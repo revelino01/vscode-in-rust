@@ -1724,6 +1724,9 @@ impl EditorView {
                 d.saved_alternative_version_id,
             )
         };
+        if !Arc::ptr_eq(&self.buffer, &buf_arc) {
+            self.selection_anchor_offset = None;
+        }
         self.buffer = buf_arc;
         self.document = Some(doc);
         self.language_id = Some(lang_id.clone());

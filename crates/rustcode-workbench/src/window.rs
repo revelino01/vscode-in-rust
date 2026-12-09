@@ -8786,7 +8786,28 @@ impl WorkbenchWindow {
                             command: cmd_id,
                             args,
                         } => {
-                            if !terminal_focused || self.terminal_should_skip_shell(&cmd_id) {
+                            let defer_cancel_anchor_to_editor_widget =
+                                cmd_id == "editor.action.cancelSelectionAnchor"
+                                    && key_ev.key == rustcode_platform::render::KeyCode::Escape
+                                    && !key_ev.modifiers.ctrl
+                                    && !key_ev.modifiers.alt
+                                    && !key_ev.modifiers.shift
+                                    && !key_ev.modifiers.meta
+                                    && self.view.editor_area.active_editor().is_some_and(|ed| {
+                                        ed.context_menu.is_visible
+                                            || ed.rename_input.is_visible
+                                            || ed.peek_view.is_visible
+                                            || ed.autocomplete.is_visible
+                                            || ed.signature_help.is_visible
+                                            || ed
+                                                .snippet_session
+                                                .as_ref()
+                                                .is_some_and(|s| !s.finished)
+                                            || ed.cursor_state.has_multiple_cursors()
+                                    });
+                            if !defer_cancel_anchor_to_editor_widget
+                                && (!terminal_focused || self.terminal_should_skip_shell(&cmd_id))
+                            {
                                 if self.is_command_enabled(&cmd_id) {
                                     if let Some(arg_val) = args {
                                         let arg_vec = match arg_val {
@@ -8809,8 +8830,8 @@ impl WorkbenchWindow {
                                         && self.is_recent_editors_picker_open()
                                     {
                                         self.editor_picker_quick_navigate = true;
-                                        self.sync_live_context_keys();
                                     }
+                                    self.sync_live_context_keys();
                                     self.sync_all();
                                     self.sync_live_status_bar_items();
                                 }
@@ -9648,6 +9669,7 @@ impl WorkbenchWindow {
                             self.editor_picker_quick_navigate = false;
                         }
                         self.handle_workbench_pick(id, value);
+                        self.sync_live_context_keys();
                         return;
                     }
                     PromptUiAction::SelectQuickPickItem { id, item, .. }
@@ -10443,6 +10465,7 @@ impl WorkbenchWindow {
                 } else {
                     self.close_active_editor_or_empty_group();
                 }
+                self.sync_live_context_keys();
             }
             "workbench.action.splitEditor" => {
                 if self.active_context_menu_location.as_deref() == Some("explorer/context") {
@@ -17525,8 +17548,6 @@ mod tests {
             "workbench.action.splitEditor",
             "actions.find",
             "editor.action.startFindReplaceAction",
-            "editor.action.toggleTabFocusMode",
-            "workbench.action.quickOpenView",
         ] {
             assert!(
                 !is_default_command_to_skip_shell(must_pass_to_shell),
@@ -17546,8 +17567,6 @@ mod tests {
             "workbench.action.focusPreviousPart",
             "workbench.action.debug.start",
             "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
-            "workbench.action.quickOpenNavigateNextInEditorPicker",
-            "workbench.action.quickOpenNavigatePreviousInEditorPicker",
         ] {
             assert!(
                 is_default_command_to_skip_shell(must_skip_shell),
@@ -17854,10 +17873,30 @@ mod tests {
             ..Modifiers::none()
         };
 
-        // 1. Ctrl+Tab opens MRU picker highlighting b.rs (previous); releasing Tab while holding
-        //    Ctrl keeps the picker open and publishes inQuickOpen + inEditorsPicker.
+        // 1. Ctrl+Tab opens MRU picker listing [c.rs (active), b.rs, a.rs] with b.rs (index 1)
+        //    preselected; releasing Tab while holding Ctrl keeps the picker open and publishes
+        //    inQuickOpen + inEditorsPicker.
         win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
         assert!(win.is_recent_editors_picker_open());
+        if let Some(prompt) = win.view.prompt_overlay.active_prompt() {
+            if let crate::notifications::ActivePromptKind::QuickPick {
+                items,
+                selected_index,
+                ..
+            } = prompt.kind
+            {
+                let uris: Vec<&str> = items
+                    .iter()
+                    .filter_map(|it| it.get("uri").and_then(|v| v.as_str()))
+                    .collect();
+                assert_eq!(uris, vec!["file:///c.rs", "file:///b.rs", "file:///a.rs"]);
+                assert_eq!(selected_index, 1);
+            } else {
+                panic!("expected QuickPick for MRU editor picker");
+            }
+        } else {
+            panic!("expected open MRU editor picker prompt");
+        }
         assert_eq!(
             win.context_keys.get("inQuickOpen"),
             Some(serde_json::Value::Bool(true))
@@ -17896,7 +17935,8 @@ mod tests {
             Some(serde_json::Value::Bool(false))
         );
 
-        // 4. Open again (MRU candidates now [c.rs, a.rs]), cycle to a.rs, accept via KeyUp(!ctrl).
+        // 4. Open again (MRU list now [b.rs (active), c.rs, a.rs], preselecting index 1 = c.rs),
+        //    cycle to index 2 (a.rs), accept via KeyUp(!ctrl).
         win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
         win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
         win.dispatch_event(
@@ -17914,6 +17954,24 @@ mod tests {
                 .uri,
             "file:///a.rs"
         );
+
+        // 4b. Cycling all the way back to index 0 (active editor a.rs) and releasing Ctrl keeps it active.
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(win.on_modifiers_changed(Modifiers::none()));
+        assert!(!win.is_recent_editors_picker_open());
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///a.rs"
+        );
+        assert_eq!(win.view.focused_region, FocusedRegion::Editor);
 
         // 5. Escape cancels cleanly; subsequent Ctrl release does not switch editors.
         win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);

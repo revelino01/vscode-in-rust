@@ -259,6 +259,8 @@ impl WorkbenchWindow {
             ("ctrl+k ctrl+9", "editor.unfoldAllMarkerRegions", Some("editorTextFocus")),
             ("ctrl+k ctrl+,", "editor.createFoldingRangeFromSelection", Some("editorTextFocus")),
             ("ctrl+k ctrl+.", "editor.removeManualFoldingRanges", Some("editorTextFocus")),
+            ("alt+f5", "workbench.action.compareEditor.nextChange", Some("textCompareEditorVisible")),
+            ("shift+alt+f5", "workbench.action.compareEditor.previousChange", Some("textCompareEditorVisible")),
             ("f7", "workbench.action.compareEditor.nextChange", Some("isInDiffEditor")),
             ("shift+f7", "workbench.action.compareEditor.previousChange", Some("isInDiffEditor")),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
@@ -2294,6 +2296,34 @@ mod tests {
                 .when_clause("workbench.action.compareEditor.nextChange")
                 .as_deref(),
             Some("isInDiffEditor")
+        );
+        let empty_ctx = ContextKeyService::new();
+        let compare_ctx = ContextKeyService::new();
+        compare_ctx.set_bool("textCompareEditorVisible", true);
+        let alt_f5 = rustcode_platform::keybindings::KeyChord::parse("alt+f5").unwrap();
+        let shift_alt_f5 =
+            rustcode_platform::keybindings::KeyChord::parse("shift+alt+f5").unwrap();
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "workbench.action.compareEditor.nextChange"
+                    && b.chord == alt_f5
+                    && b.when
+                        .as_ref()
+                        .is_some_and(|w| w.evaluate(&compare_ctx) && !w.evaluate(&empty_ctx))
+            }),
+            "alt+f5 compareEditor.nextChange default fallback must match textCompareEditorVisible"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "workbench.action.compareEditor.previousChange"
+                    && b.chord == shift_alt_f5
+                    && b.when
+                        .as_ref()
+                        .is_some_and(|w| w.evaluate(&compare_ctx) && !w.evaluate(&empty_ctx))
+            }),
+            "shift+alt+f5 compareEditor.previousChange default fallback must match textCompareEditorVisible"
         );
 
         // Reload empty user keybindings (as happens on keybindings.json load or ResetKeybinding)

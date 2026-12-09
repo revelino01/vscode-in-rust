@@ -411,10 +411,12 @@ const PUBLISHED_KEYS = [
   'sideBarFocus', 'filesExplorerFocus', 'foldersViewVisible', 'explorerResourceIsRoot',
   'explorerViewletFocus', 'searchViewletFocus', 'scmViewletFocus', 'debugViewletFocus',
   'extensionsViewletFocus', 'panelFocus', 'inCommandPalette', 'notebookEditorFocused',
-  'isWorkspaceTrusted', 'editorIsOpen', 'isInDiffEditor', 'isInMergeEditor', 'inSearchEditor',
+  'isWorkspaceTrusted', 'editorIsOpen', 'isInDiffEditor', 'isInDiffRightEditor',
+  'textCompareEditorVisible', 'isInMergeEditor', 'inSearchEditor',
   'findInputFocussed', 'findWidgetVisible', 'suggestWidgetVisible', 'foldingEnabled',
-  'editorReadonly', 'editorHasSelection', 'editorHasMultipleSelections', 'inSnippetMode',
-  'hasWordHighlights', 'editorTabMovesFocus', 'activeEditorIsPinned',
+  'editorReadonly', 'editorHasSelection', 'editorHasMultipleSelections', 'selectionAnchorSet',
+  'inSnippetMode', 'hasWordHighlights', 'editorTabMovesFocus', 'activeEditorIsPinned',
+  'resourceScheme', 'operationInProgress',
   'activeEditorLangId', 'editorLangId', 'sideBarVisible', 'secondarySideBarVisible',
   'auxiliaryBarVisible', 'panelVisible', 'panelMaximized', 'inZenMode', 'isCenteredLayout',
   'editorHasCompletionItemProvider', 'editorHasDefinitionProvider',
@@ -582,18 +584,53 @@ function carryWhen(entry, entries, dump) {
 
 /**
  * Ensure unconditional bindings never appear after conditional ones for the same normalized
- * key (KeybindingService resolves later entries first).
+ * key (KeybindingService resolves later entries first). When `dump` is provided, pairs of
+ * bindings that both appear on the same normalized key in the VS Code dump (ignoring
+ * `neverMatch` sentinels) also follow VS Code's dump order so later-wins precedence matches.
  */
-function orderEntries(entries) {
+function orderEntries(entries, dump = null) {
+  const dumpLastIdx = new Map();
+  if (Array.isArray(dump)) {
+    for (let i = 0; i < dump.length; i++) {
+      const d = dump[i];
+      if (!d || typeof d.key !== 'string' || typeof d.command !== 'string') continue;
+      if (d.when && d.when.includes('neverMatch')) continue;
+      dumpLastIdx.set(`${normalize(d.key)}\0${d.command}`, i);
+    }
+  }
   const byNorm = new Map();
-  for (const e of entries) {
+  entries.forEach((e, origIdx) => {
     const nk = normalize(e.key);
     if (!byNorm.has(nk)) byNorm.set(nk, []);
-    byNorm.get(nk).push(e);
-  }
-  for (const group of byNorm.values()) {
+    byNorm.get(nk).push({ entry: e, origIdx, nk });
+  });
+  const sortBucketByDump = (bucket) => {
+    if (dumpLastIdx.size === 0 || bucket.length < 2) return bucket;
+    const out = [...bucket];
+    const slots = [];
+    const inDump = [];
+    for (let i = 0; i < bucket.length; i++) {
+      const item = bucket[i];
+      if (item.entry.command.startsWith('-')) continue;
+      const dumpIdx = dumpLastIdx.get(`${item.nk}\0${item.entry.command}`);
+      if (dumpIdx !== undefined) {
+        slots.push(i);
+        inDump.push({ item, dumpIdx });
+      }
+    }
+    if (inDump.length > 1) {
+      inDump.sort((a, b) => (a.dumpIdx - b.dumpIdx) || (a.item.origIdx - b.item.origIdx));
+      for (let i = 0; i < slots.length; i++) {
+        out[slots[i]] = inDump[i].item;
+      }
+    }
+    return out;
+  };
+  for (const [nk, group] of byNorm.entries()) {
     if (group.length > 1) {
-      group.sort((a, b) => (a.when ? 1 : 0) - (b.when ? 1 : 0));
+      const uncond = sortBucketByDump(group.filter((x) => !x.entry.when));
+      const cond = sortBucketByDump(group.filter((x) => Boolean(x.entry.when)));
+      byNorm.set(nk, [...uncond, ...cond]);
     }
   }
   const ordered = [];
@@ -601,7 +638,7 @@ function orderEntries(entries) {
   for (const e of entries) {
     const nk = normalize(e.key);
     const idx = cursors.get(nk) || 0;
-    ordered.push(byNorm.get(nk)[idx]);
+    ordered.push(byNorm.get(nk)[idx].entry);
     cursors.set(nk, idx + 1);
   }
   return ordered;
@@ -686,8 +723,8 @@ function generateKeymaps({
       const reason = carryWhen(entry, layered, dump);
       if (reason) whenDifferences[os][`${entry.key} ${entry.command}`] = reason;
     }
-    // Order after carryWhen so any binding simplified to unconditional precedes conditional ones.
-    const ordered = orderEntries(entries);
+    // Order after carryWhen so unconditional bindings precede conditional ones and shared keys follow VS Code dump order.
+    const ordered = orderEntries(entries, dump);
 
     fs.writeFileSync(path.join(keymapDir, `${os}.json`), render(ordered));
     if (writeFixtures) {

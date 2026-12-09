@@ -289,6 +289,13 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.organizeImports" => "Organize Imports",
         "editor.action.wordHighlight.next" => "Go to Next Symbol Highlight",
         "editor.action.wordHighlight.prev" => "Go to Previous Symbol Highlight",
+        "editor.action.accessibleDiffViewer.next" => {
+            "Accessible Diff Viewer: Go to Next Difference"
+        }
+        "editor.action.accessibleDiffViewer.prev" => {
+            "Accessible Diff Viewer: Go to Previous Difference"
+        }
+        "closeAccessibleDiffViewer" => "Close Accessible Diff Viewer",
         "editor.action.toggleTabFocusMode" => "Toggle Tab Key Moves Focus",
         "editor.toggleFold" => "Toggle Fold",
         "editor.toggleFoldRecursively" => "Toggle Fold Recursively",
@@ -472,6 +479,9 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.organizeImports",
     "editor.action.wordHighlight.next",
     "editor.action.wordHighlight.prev",
+    "editor.action.accessibleDiffViewer.next",
+    "editor.action.accessibleDiffViewer.prev",
+    "closeAccessibleDiffViewer",
     "editor.action.toggleTabFocusMode",
     "editor.toggleFold",
     "editor.toggleFoldRecursively",
@@ -769,6 +779,37 @@ impl WorkbenchWindow {
             "Cleared recently opened folders and workspaces.",
             &[],
         );
+    }
+
+    fn navigate_accessible_diff_viewer(&mut self, forward: bool) {
+        if let Some((announcement, line_kind, has_hunks)) = self
+            .view
+            .editor_area
+            .active_diff_editor_mut()
+            .map(|dv| {
+                let msg = if forward {
+                    dv.open_accessible_diff_viewer_next()
+                } else {
+                    dv.open_accessible_diff_viewer_prev()
+                };
+                let kind = dv.accessible_diff_viewer_focused_line().map(|l| l.kind);
+                (msg, kind, dv.hunk_count() > 0)
+            })
+        {
+            if has_hunks {
+                let signal = match line_kind {
+                    Some(rustcode_editor::diff::AccessibleDiffLineKind::Inserted) => {
+                        AccessibilitySignal::DiffLineInserted
+                    }
+                    Some(rustcode_editor::diff::AccessibleDiffLineKind::Deleted) => {
+                        AccessibilitySignal::DiffLineDeleted
+                    }
+                    _ => AccessibilitySignal::DiffLineModified,
+                };
+                self.emit_accessibility_signal(signal, true, Some(&announcement));
+            }
+            self.view.announce_live(announcement);
+        }
     }
 
     /// Dispatch parity commands; returns `true` when handled here.
@@ -1099,6 +1140,22 @@ impl WorkbenchWindow {
             "editor.action.wordHighlight.prev" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.goto_word_highlight(false);
+                }
+            }
+            "editor.action.accessibleDiffViewer.next" => {
+                self.navigate_accessible_diff_viewer(true);
+            }
+            "editor.action.accessibleDiffViewer.prev" => {
+                self.navigate_accessible_diff_viewer(false);
+            }
+            "closeAccessibleDiffViewer" => {
+                if self
+                    .view
+                    .editor_area
+                    .active_diff_editor_mut()
+                    .is_some_and(rustcode_editor::DiffEditorView::close_accessible_diff_viewer)
+                {
+                    self.view.announce_live("Accessible Diff Viewer closed");
                 }
             }
             "editor.action.toggleTabFocusMode" => {
@@ -2397,6 +2454,7 @@ impl WorkbenchWindow {
             "isInDiffRightEditor",
             "textCompareEditorVisible",
             "textCompareEditorActive",
+            "accessibleDiffViewerVisible",
             "quickDiffDecorationCount",
             "breadcrumbsPossible",
             "breadcrumbsVisible",
@@ -5592,14 +5650,20 @@ mod tests {
         );
         assert_eq!(active_hunk(&win), Some(1));
 
-        // F7 / Shift+F7 must NOT resolve to compareEditor change navigation in diff editors.
+        // F7 / Shift+F7 resolve to Accessible Diff Viewer (NOT compareEditor change navigation).
         assert_eq!(
             win.resolve_keybinding_with_scan_code(&KeyCombo::parse("f7").unwrap()),
-            KeyDispatchResult::NoMatch
+            KeyDispatchResult::Command {
+                command: "editor.action.accessibleDiffViewer.next".to_string(),
+                args: None,
+            }
         );
         assert_eq!(
             win.resolve_keybinding_with_scan_code(&KeyCombo::parse("shift+f7").unwrap()),
-            KeyDispatchResult::NoMatch
+            KeyDispatchResult::Command {
+                command: "editor.action.accessibleDiffViewer.prev".to_string(),
+                args: None,
+            }
         );
 
         // Preloaded default bindings suppress duplicate runtime fallback registration and keep no F7 diff bindings.
@@ -6103,5 +6167,230 @@ mod tests {
             "file:///three.rs"
         );
         assert_eq!(win.view.focused_region, FocusedRegion::Editor);
+    }
+
+    #[test]
+    fn accessible_diff_viewer_f7_escape_announcements_and_word_highlight_parity() {
+        use rustcode_platform::keybindings::{KeyCombo, KeyDispatchResult, KeybindingPlatform};
+        use rustcode_platform::render::MockRenderSurface;
+
+        assert_eq!(
+            parity_command_title("editor.action.accessibleDiffViewer.next"),
+            Some("Accessible Diff Viewer: Go to Next Difference")
+        );
+        assert_eq!(
+            parity_command_title("editor.action.accessibleDiffViewer.prev"),
+            Some("Accessible Diff Viewer: Go to Previous Difference")
+        );
+        assert_eq!(
+            parity_command_title("closeAccessibleDiffViewer"),
+            Some("Close Accessible Diff Viewer")
+        );
+
+        let kb = KeybindingService::new_for_platform(KeybindingPlatform::Windows);
+        kb.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/windows.json"
+        ))
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 720.0);
+        let f7 = InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, Modifiers::none()));
+        let shift_f7 = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::F7,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+        let esc = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+        let down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none()));
+        let enter = InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+
+        // 1. Outside a diff editor, F7 / Shift+F7 still navigate word highlights.
+        win.open_file(
+            "file:///words.rs",
+            "words.rs",
+            "val x = val + value + val\n",
+            false,
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 0));
+        win.sync_live_context_keys();
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(false)));
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("hasWordHighlights"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("f7").unwrap()),
+            KeyDispatchResult::Command {
+                command: "editor.action.wordHighlight.next".to_string(),
+                args: None,
+            }
+        );
+        win.dispatch_event(&f7, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(0, 8)
+        );
+        win.dispatch_event(&shift_f7, bounds);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(0, 0)
+        );
+
+        // 2. Inside a diff editor, F7 opens the Accessible Diff Viewer, publishes
+        //    `accessibleDiffViewerVisible`, announces the difference, and renders the overlay.
+        win.view.editor_area.open_diff(
+            "diff://src/app.rs",
+            "app.rs (Working Tree)",
+            "ctx\nold_one\nmid1\nmid2\nmid3\nold_two\nend\n",
+            "ctx\nnew_one\nmid1\nmid2\nmid3\nnew_two\nend\n",
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(true)));
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("f7").unwrap()),
+            KeyDispatchResult::Command {
+                command: "editor.action.accessibleDiffViewer.next".to_string(),
+                args: None,
+            }
+        );
+
+        win.dispatch_event(&f7, bounds);
+        assert!(win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(true))
+        );
+        assert!(win
+            .view
+            .live_announcement
+            .as_deref()
+            .unwrap_or("")
+            .contains("Difference 1 of 2"));
+
+        let mut surface = MockRenderSurface::new(1024.0, 720.0);
+        let scene = win.render(&mut surface);
+        assert!(scene.contains_text("Difference 1 of 2"));
+        assert!(scene.contains_text("F7 / Shift+F7 / Esc"));
+
+        // Pressing F7 again advances to hunk 2; Shift+F7 returns to hunk 1.
+        win.dispatch_event(&f7, bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_diff_editor()
+                .unwrap()
+                .accessible_viewer
+                .current_diff_index,
+            1
+        );
+        assert!(win
+            .view
+            .live_announcement
+            .as_deref()
+            .unwrap_or("")
+            .contains("Difference 2 of 2"));
+
+        win.dispatch_event(&shift_f7, bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_diff_editor()
+                .unwrap()
+                .accessible_viewer
+                .current_diff_index,
+            0
+        );
+
+        // Escape dispatches `closeAccessibleDiffViewer` immediately and clears the context key.
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("escape").unwrap()),
+            KeyDispatchResult::Command {
+                command: "closeAccessibleDiffViewer".to_string(),
+                args: None,
+            }
+        );
+        win.dispatch_event(&esc, bounds);
+        assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.view.live_announcement.as_deref(),
+            Some("Accessible Diff Viewer closed")
+        );
+
+        // 3. Re-open with F7, press Down to focus `+ new_one`, check live announcement,
+        //    then Enter jumps cursor and closes viewer while syncing `accessibleDiffViewerVisible`.
+        win.dispatch_event(&f7, bounds);
+        assert!(win.view.editor_area.is_accessible_diff_viewer_visible());
+        win.dispatch_event(&down, bounds);
+        assert!(win
+            .view
+            .live_announcement
+            .as_deref()
+            .unwrap_or("")
+            .contains("+ new_one"));
+        win.dispatch_event(&enter, bounds);
+        assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_diff_editor()
+                .unwrap()
+                .modified_cursor_position(),
+            Position::new(1, 0)
+        );
+
+        // 4. Developer Tools snapshot includes `accessibleDiffViewerVisible`.
+        win.handle_builtin_command_effects("workbench.action.toggleDevTools");
+        let devtools_text = win.view.editor_area.editors[DEVTOOLS_URI].text();
+        assert!(
+            devtools_text.contains("accessibleDiffViewerVisible = "),
+            "DevTools snapshot missing accessibleDiffViewerVisible: {devtools_text}"
+        );
+
+        // 5. Diff editor with zero differences handles F7 gracefully without panicking.
+        win.view.editor_area.open_diff(
+            "diff://src/clean.rs",
+            "clean.rs (Working Tree)",
+            "same\nlines\n",
+            "same\nlines\n",
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        win.dispatch_event(&f7, bounds);
+        assert!(win.view.editor_area.is_accessible_diff_viewer_visible());
+        assert_eq!(
+            win.view.live_announcement.as_deref(),
+            Some("No differences")
+        );
+        win.dispatch_event(&esc, bounds);
+        assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
     }
 }

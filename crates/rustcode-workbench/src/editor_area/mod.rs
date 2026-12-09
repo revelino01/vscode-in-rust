@@ -5371,6 +5371,21 @@ impl EditorAreaView {
         self.editor_for_group(gid, &uri)
     }
 
+    pub fn active_diff_editor(&self) -> Option<&DiffEditorView> {
+        let uri = &self.model.current_group_ref().active_tab()?.uri;
+        self.diff_editors.get(uri)
+    }
+
+    pub fn active_diff_editor_mut(&mut self) -> Option<&mut DiffEditorView> {
+        let uri = self.model.current_group_ref().active_tab()?.uri.clone();
+        self.diff_editors.get_mut(&uri)
+    }
+
+    pub fn is_accessible_diff_viewer_visible(&self) -> bool {
+        self.active_diff_editor()
+            .is_some_and(DiffEditorView::is_accessible_diff_viewer_visible)
+    }
+
     pub fn apply_text_edits(&mut self, uri: &str, edits: &[RangeEdit]) -> bool {
         let active_gid = self.model.active_group_id();
         let changed = if let Some(editor) = self.editor_for_group_mut(active_gid, uri) {

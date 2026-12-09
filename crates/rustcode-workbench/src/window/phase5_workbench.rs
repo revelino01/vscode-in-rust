@@ -963,18 +963,20 @@ impl WorkbenchWindow {
         if repo_active {
             let ab = &self.view.scm_view.ahead_behind;
             let has_upstream = ab.upstream.is_some() || !self.view.scm_view.remotes.is_empty();
-            self.view.status_bar.model.set_git_sync(
+            let read_only_remote = self.view.scm_view.is_upstream_remote_read_only();
+            self.view.status_bar.model.set_git_sync_with_remote(
                 true,
                 ab.ahead as usize,
                 ab.behind as usize,
                 has_upstream,
                 self.git_sync_in_progress,
+                read_only_remote,
             );
         } else {
             self.view
                 .status_bar
                 .model
-                .set_git_sync(false, 0, 0, false, false);
+                .set_git_sync_with_remote(false, 0, 0, false, false, false);
         }
     }
 
@@ -2186,12 +2188,14 @@ impl WorkbenchWindow {
         let active_uri = active_tab.as_ref().map(|t| t.uri.clone());
         let active_editor = self.view.editor_area.active_editor();
         let editor_open = active_editor.is_some();
-        let active_diff_pane = active_uri
+        let active_diff_info = active_uri
             .as_deref()
             .and_then(|u| self.view.editor_area.diff_editors.get(u))
-            .map(|dv| dv.active_pane);
+            .map(|dv| (dv.active_pane, dv.is_accessible_diff_viewer_visible()));
+        let active_diff_pane = active_diff_info.map(|(pane, _)| pane);
         let is_diff = active_diff_pane.is_some();
         let is_diff_right = active_diff_pane == Some(rustcode_editor::diff::DiffPane::Modified);
+        let accessible_diff_visible = active_diff_info.is_some_and(|(_, vis)| vis);
         let is_merge = active_uri
             .as_deref()
             .is_some_and(|u| self.view.editor_area.merge_editors.contains_key(u));
@@ -2229,6 +2233,7 @@ impl WorkbenchWindow {
         keys.set_bool("isInDiffRightEditor", is_diff_right);
         keys.set_bool("textCompareEditorVisible", any_visible_diff);
         keys.set_bool("textCompareEditorActive", is_diff);
+        keys.set_bool("accessibleDiffViewerVisible", accessible_diff_visible);
         let quick_diff_count: usize = active_editor.map_or(0, |ed| {
             let mut hunks = 0usize;
             let mut prev_line: Option<usize> = None;
@@ -2455,6 +2460,17 @@ impl WorkbenchWindow {
         // Publish accurate input/explorer/word-highlight/tab-focus context keys last so
         // `filesExplorerFocus` (respecting secondary sidebar & inline inputs) is never clobbered.
         self.publish_input_and_explorer_context_keys();
+
+        // Drain any pending screen-reader line announcement emitted during interactive
+        // Accessible Diff Viewer keyboard/mouse navigation.
+        if let Some(msg) = self
+            .view
+            .editor_area
+            .active_diff_editor_mut()
+            .and_then(rustcode_editor::DiffEditorView::take_pending_accessible_announcement)
+        {
+            self.view.announce_live(msg);
+        }
     }
 
     // ── Phase 5 Command Dispatch ────────────────────────────────────────────
@@ -3405,5 +3421,265 @@ mod tests {
         assert!(ed_d.document.as_ref().unwrap().read().is_dirty);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_bar_git_sync_hides_ahead_count_for_read_only_upstream_remote() {
+        use rustcode_protocols::git::{
+            GitAheadBehind, GitRemote, InMemoryGitBackend, ScmRepository,
+        };
+
+        // 1. Fetch-only remote (no push URL) via deterministic InMemoryGitBackend.
+        let mem_backend = std::sync::Arc::new(InMemoryGitBackend::new(
+            ScmRepository::sample_repository(),
+        ));
+        mem_backend.set_remotes(vec![GitRemote {
+            name: "origin".to_string(),
+            fetch_url: "https://example.invalid/repo.git".to_string(),
+            push_url: String::new(),
+        }]);
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 3,
+            behind: 2,
+            upstream: Some("origin/main".to_string()),
+        });
+
+        let mut win_mem = WorkbenchWindow::default();
+        win_mem.view.scm_view.set_git_backend(mem_backend.clone());
+        win_mem.sync_live_status_bar_items();
+        assert!(win_mem.view.scm_view.upstream_remote_read_only);
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync) 2↓")
+        );
+
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 3,
+            behind: 0,
+            upstream: Some("origin/main".to_string()),
+        });
+        win_mem.view.scm_view.refresh_from_git().unwrap();
+        win_mem.sync_live_status_bar_items();
+        assert_eq!(
+            win_mem
+                .view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync)")
+        );
+
+        // 2. Real Git repository with `no_push` and `git://` push URLs.
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("origin.git");
+        let clone_a = temp.path().join("clone_a");
+        let clone_b = temp.path().join("clone_b");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&clone_a).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&clone_a, &["init", "-b", "main"]);
+        run_git(&clone_a, &["config", "user.name", "Alice"]);
+        run_git(&clone_a, &["config", "user.email", "alice@test.local"]);
+        run_git(&clone_a, &["config", "commit.gpgsign", "false"]);
+
+        let bare_url = bare.to_string_lossy().into_owned();
+        run_git(&clone_a, &["remote", "add", "origin", &bare_url]);
+        std::fs::write(clone_a.join("README.md"), "v1\n").unwrap();
+        run_git(&clone_a, &["add", "."]);
+        run_git(&clone_a, &["commit", "-m", "initial"]);
+        run_git(&clone_a, &["push", "-u", "origin", "main"]);
+
+        let clone_out = std::process::Command::new("git")
+            .arg("clone")
+            .arg(&bare)
+            .arg(&clone_b)
+            .output()
+            .expect("git clone");
+        assert!(
+            clone_out.status.success(),
+            "git clone failed: {}",
+            String::from_utf8_lossy(&clone_out.stderr)
+        );
+        run_git(&clone_b, &["config", "user.name", "Bob"]);
+        run_git(&clone_b, &["config", "user.email", "bob@test.local"]);
+        run_git(&clone_b, &["config", "commit.gpgsign", "false"]);
+
+        // 1 ahead, 0 behind, push disabled via `no_push` -> status bar shows `$(sync)`.
+        std::fs::write(clone_b.join("local.txt"), "local\n").unwrap();
+        run_git(&clone_b, &["add", "."]);
+        run_git(&clone_b, &["commit", "-m", "local commit"]);
+        run_git(&clone_b, &["remote", "set-url", "--push", "origin", "no_push"]);
+
+        let mut win = WorkbenchWindow::default();
+        win.open_workspace(&clone_b);
+        win.sync_live_status_bar_items();
+        assert!(win.view.scm_view.upstream_remote_read_only);
+        assert_eq!(win.view.scm_view.ahead_behind.ahead, 1);
+        assert_eq!(win.view.scm_view.ahead_behind.behind, 0);
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync)")
+        );
+
+        // Push a commit from clone_a and fetch in clone_b (1 ahead, 1 behind) -> shows `$(sync) 1↓`.
+        std::fs::write(clone_a.join("remote.txt"), "remote\n").unwrap();
+        run_git(&clone_a, &["add", "."]);
+        run_git(&clone_a, &["commit", "-m", "remote commit"]);
+        run_git(&clone_a, &["push"]);
+        run_git(&clone_b, &["fetch", "origin"]);
+
+        win.view.scm_view.refresh_graph_and_sync_status();
+        win.sync_live_status_bar_items();
+        assert!(win.view.scm_view.upstream_remote_read_only);
+        assert_eq!(win.view.scm_view.ahead_behind.ahead, 1);
+        assert_eq!(win.view.scm_view.ahead_behind.behind, 1);
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync) 1↓")
+        );
+
+        // Strictly read-only `git://` push URL also renders `$(sync) 1↓`.
+        run_git(
+            &clone_b,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "git://example.invalid/repo.git",
+            ],
+        );
+        win.view.scm_view.refresh_graph_and_sync_status();
+        win.sync_live_status_bar_items();
+        assert!(win.view.scm_view.upstream_remote_read_only);
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync) 1↓")
+        );
+
+        // Restoring writable push URL switches back to `$(sync) 1↓ 1↑`.
+        run_git(
+            &clone_b,
+            &["remote", "set-url", "--push", "origin", &bare_url],
+        );
+        win.view.scm_view.refresh_graph_and_sync_status();
+        win.sync_live_status_bar_items();
+        assert!(!win.view.scm_view.upstream_remote_read_only);
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_GIT_SYNC_ID)
+                .map(|i| i.text.as_str()),
+            Some("$(sync) 1↓ 1↑")
+        );
+    }
+
+    #[test]
+    fn accessible_diff_viewer_context_key_tracks_active_diff_tab() {
+        let mut win = WorkbenchWindow::default();
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        win.view.editor_area.open_diff(
+            "diff://src/sample.rs",
+            "sample.rs (Working Tree)",
+            "a\nb\nc\n",
+            "a\nB\nc\n",
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("isInDiffEditor"),
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        win.view
+            .editor_area
+            .active_diff_editor_mut()
+            .unwrap()
+            .open_accessible_diff_viewer_next();
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(true))
+        );
+
+        // Switching to a normal editor tab turns `accessibleDiffViewerVisible` false.
+        win.open_file("file:///normal.rs", "normal.rs", "fn main() {}\n", false);
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("isInDiffEditor"),
+            Some(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        // Switching back to the diff tab restores `accessibleDiffViewerVisible == true`.
+        win.handle_builtin_command_effects("workbench.action.previousEditorInGroup");
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(true))
+        );
+
+        // Closing the viewer clears `accessibleDiffViewerVisible`.
+        assert!(win
+            .view
+            .editor_area
+            .active_diff_editor_mut()
+            .unwrap()
+            .close_accessible_diff_viewer());
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("accessibleDiffViewerVisible"),
+            Some(serde_json::Value::Bool(false))
+        );
     }
 }

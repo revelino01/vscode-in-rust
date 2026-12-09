@@ -80,7 +80,8 @@ pub use theme::{
 };
 pub use trust::{
     normalize_trust_folder_identifier, StartupPromptMode, TrustChangeEvent, TrustSettings,
-    TrustUriKind, TrustedFolderEntry, UntrustedFilesMode, WorkspaceTrustService,
+    TrustUriKind, TrustedFolderEntry, UntrustedFilesMode, WorkspaceTrustBannerMode,
+    WorkspaceTrustService, BANNER_RESTRICTED_MODE_DISMISSED_KEY,
 };
 
 #[doc(hidden)]

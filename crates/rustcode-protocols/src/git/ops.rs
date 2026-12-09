@@ -31,6 +31,72 @@ pub struct GitRemote {
     pub push_url: String,
 }
 
+/// Returns `true` when a Git remote push URL indicates a read-only remote:
+/// - empty / missing push URL
+/// - standard Git disabled-push sentinel (case-insensitive `"no_push"`, `"no-push"`,
+///   `"nopush"`, `"disabled"`, `"disable"`)
+/// - strictly read-only anonymous `git://` protocol scheme
+pub fn is_read_only_push_url(push_url: &str) -> bool {
+    let trimmed = push_url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "no_push" | "no-push" | "nopush" | "disabled" | "disable"
+    ) || lower.starts_with("git://")
+}
+
+impl GitRemote {
+    /// Returns `true` when this remote is read-only (no push URL, disabled push sentinel, or
+    /// strictly read-only `git://` scheme), matching VS Code's `Remote.isReadOnly`.
+    pub fn is_read_only(&self) -> bool {
+        is_read_only_push_url(&self.push_url)
+    }
+}
+
+/// Resolves the [`GitRemote`] for the active branch's upstream or push remote.
+///
+/// Precedence:
+/// 1. Explicit `configured_remote` (e.g. from `git config branch.<branch>.pushRemote` or
+///    `branch.<branch>.remote`). A value of `"."` denotes local-branch tracking (no remote).
+/// 2. Longest `<remote.name>/` prefix match against `upstream` (e.g. `"origin/main"`,
+///    `"origin/feature/foo"`, or `"team/upstream/main"`), stripping an optional `"refs/remotes/"`
+///    prefix.
+pub fn resolve_upstream_remote<'a>(
+    configured_remote: Option<&str>,
+    upstream: Option<&str>,
+    remotes: &'a [GitRemote],
+) -> Option<&'a GitRemote> {
+    if let Some(name) = configured_remote.map(str::trim).filter(|s| !s.is_empty()) {
+        if name == "." {
+            return None;
+        }
+        if let Some(remote) = remotes.iter().find(|r| r.name == name) {
+            return Some(remote);
+        }
+    }
+
+    let raw_upstream = upstream.map(str::trim).filter(|s| !s.is_empty())?;
+    let normalized = raw_upstream
+        .strip_prefix("refs/remotes/")
+        .unwrap_or(raw_upstream);
+
+    let mut best: Option<&GitRemote> = None;
+    for remote in remotes {
+        if !remote.name.is_empty()
+            && normalized
+                .strip_prefix(remote.name.as_str())
+                .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+            && best.is_none_or(|b| remote.name.len() > b.name.len())
+        {
+            best = Some(remote);
+        }
+    }
+    best
+}
+
 /// Credentials supplied to Git via temporary `GIT_ASKPASS` helper (never placed on CLI).
 #[derive(Clone, PartialEq, Eq)]
 pub struct GitAskPassCredentials {
@@ -358,7 +424,17 @@ pub struct GitGraphCommit {
 // ============================================================================
 
 /// Parses `git remote -v` output into deduplicated [`GitRemote`] entries.
+///
+/// Preserves URLs containing spaces and leaves `push_url` empty when a remote has no `(push)`
+/// entry or an empty push URL so [`GitRemote::is_read_only`] detects fetch-only and
+/// push-disabled remotes accurately.
 pub fn parse_git_remotes(raw: &str) -> Vec<GitRemote> {
+    enum LineKind {
+        Fetch,
+        Push,
+        Unspecified,
+    }
+
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, (String, String)> = HashMap::new();
 
@@ -367,21 +443,48 @@ pub fn parse_git_remotes(raw: &str) -> Vec<GitRemote> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(url) = parts.next() else { continue };
-        let kind = parts.next().unwrap_or("");
+        let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let name = &trimmed[..ws_idx];
+        let rest = trimmed[ws_idx..].trim();
+        if rest.is_empty() {
+            continue;
+        }
+
+        let (url, kind) = if rest == "(fetch)" {
+            ("", LineKind::Fetch)
+        } else if let Some(u) = rest
+            .strip_suffix(" (fetch)")
+            .or_else(|| rest.strip_suffix("\t(fetch)"))
+        {
+            (u.trim(), LineKind::Fetch)
+        } else if rest == "(push)" {
+            ("", LineKind::Push)
+        } else if let Some(u) = rest
+            .strip_suffix(" (push)")
+            .or_else(|| rest.strip_suffix("\t(push)"))
+        {
+            (u.trim(), LineKind::Push)
+        } else {
+            (rest, LineKind::Unspecified)
+        };
 
         if !map.contains_key(name) {
             order.push(name.to_string());
         }
-        let entry = map
-            .entry(name.to_string())
-            .or_insert_with(|| (url.to_string(), url.to_string()));
-        if kind == "(fetch)" {
-            entry.0 = url.to_string();
-        } else if kind == "(push)" {
-            entry.1 = url.to_string();
+        let entry = map.entry(name.to_string()).or_default();
+        match kind {
+            LineKind::Fetch => entry.0 = url.to_string(),
+            LineKind::Push => entry.1 = url.to_string(),
+            LineKind::Unspecified => {
+                if entry.0.is_empty() {
+                    entry.0 = url.to_string();
+                }
+                if entry.1.is_empty() {
+                    entry.1 = url.to_string();
+                }
+            }
         }
     }
 
@@ -851,6 +954,39 @@ impl GitCliBackend {
     pub fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
         let stdout = self.run_git_checked(&["remote", "-v"])?;
         Ok(parse_git_remotes(&String::from_utf8_lossy(&stdout)))
+    }
+
+    /// Returns the configured remote name for `branch`, preferring `branch.<branch>.pushRemote`
+    /// when configured and otherwise falling back to `branch.<branch>.remote`.
+    pub fn branch_remote(&self, branch: &str) -> Result<Option<String>, GitError> {
+        let trimmed = branch.trim();
+        if trimmed.is_empty()
+            || trimmed == "(detached)"
+            || trimmed.contains('\0')
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+        {
+            return Ok(None);
+        }
+
+        for key in [
+            format!("branch.{trimmed}.pushRemote"),
+            format!("branch.{trimmed}.remote"),
+        ] {
+            let out = self.run_git(&["config", "--get", "--", &key])?;
+            if out.status.success() {
+                let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !value.is_empty() {
+                    return Ok(Some(value));
+                }
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if is_not_a_git_repo_stderr(&stderr) {
+                    return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
@@ -1868,5 +2004,121 @@ fn parse_ls_files_stage_info(stdout: &[u8], expected_rel: &str) -> IndexStageLoo
         IndexStageLookup::Unmerged
     } else {
         IndexStageLookup::NotTracked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_git_remotes_detects_read_only_push_urls_and_fetch_only_remotes() {
+        let raw = "\
+origin\thttps://github.com/org/repo.git (fetch)\n\
+origin\thttps://github.com/org/repo.git (push)\n\
+upstream\thttps://github.com/upstream/repo.git (fetch)\n\
+upstream\tno_push (push)\n\
+disabled_upper\thttps://example.invalid/a.git (fetch)\n\
+disabled_upper\tDISABLE (push)\n\
+disabled_full\thttps://example.invalid/b.git (fetch)\n\
+disabled_full\tdisabled (push)\n\
+anon\tgit://example.invalid/repo.git (fetch)\n\
+anon\tgit://example.invalid/repo.git (push)\n\
+fetch_only\thttps://example.invalid/readonly.git (fetch)\n\
+empty_push\thttps://example.invalid/empty.git (fetch)\n\
+empty_push\t (push)\n\
+local_spaces\tC:\\My Repos\\origin.git (fetch)\n\
+local_spaces\tC:\\My Repos\\origin.git (push)\n";
+
+        let remotes = parse_git_remotes(raw);
+        assert_eq!(remotes.len(), 8);
+
+        assert_eq!(remotes[0].name, "origin");
+        assert!(!remotes[0].is_read_only());
+
+        assert_eq!(remotes[1].name, "upstream");
+        assert_eq!(remotes[1].push_url, "no_push");
+        assert!(remotes[1].is_read_only());
+
+        assert_eq!(remotes[2].name, "disabled_upper");
+        assert!(remotes[2].is_read_only());
+
+        assert_eq!(remotes[3].name, "disabled_full");
+        assert!(remotes[3].is_read_only());
+
+        assert_eq!(remotes[4].name, "anon");
+        assert!(remotes[4].is_read_only());
+
+        assert_eq!(remotes[5].name, "fetch_only");
+        assert_eq!(remotes[5].fetch_url, "https://example.invalid/readonly.git");
+        assert!(remotes[5].push_url.is_empty());
+        assert!(remotes[5].is_read_only());
+
+        assert_eq!(remotes[6].name, "empty_push");
+        assert!(remotes[6].push_url.is_empty());
+        assert!(remotes[6].is_read_only());
+
+        assert_eq!(remotes[7].name, "local_spaces");
+        assert_eq!(remotes[7].fetch_url, "C:\\My Repos\\origin.git");
+        assert_eq!(remotes[7].push_url, "C:\\My Repos\\origin.git");
+        assert!(!remotes[7].is_read_only());
+
+        // SSH / git+ssh URLs must remain writable (only anonymous `git://` is strictly read-only).
+        assert!(!is_read_only_push_url("git@github.com:org/repo.git"));
+        assert!(!is_read_only_push_url("git+ssh://git@github.com/org/repo.git"));
+        assert!(is_read_only_push_url("GIT://example.invalid/repo.git"));
+        assert!(is_read_only_push_url("No_Push"));
+        assert!(is_read_only_push_url("   "));
+    }
+
+    #[test]
+    fn resolve_upstream_remote_handles_configured_remote_and_slashed_names() {
+        let remotes = vec![
+            GitRemote {
+                name: "origin".to_string(),
+                fetch_url: "https://example.invalid/origin.git".to_string(),
+                push_url: "https://example.invalid/origin.git".to_string(),
+            },
+            GitRemote {
+                name: "team".to_string(),
+                fetch_url: "https://example.invalid/team.git".to_string(),
+                push_url: "https://example.invalid/team.git".to_string(),
+            },
+            GitRemote {
+                name: "team/upstream".to_string(),
+                fetch_url: "https://example.invalid/upstream.git".to_string(),
+                push_url: "no_push".to_string(),
+            },
+        ];
+
+        // Standard upstream with slashed branch name.
+        let r1 = resolve_upstream_remote(None, Some("origin/feature/auth/login"), &remotes)
+            .expect("origin remote");
+        assert_eq!(r1.name, "origin");
+        assert!(!r1.is_read_only());
+
+        // Slashed remote name matches longest prefix when configured_remote is absent.
+        let r2 = resolve_upstream_remote(None, Some("team/upstream/feature/x"), &remotes)
+            .expect("team/upstream remote");
+        assert_eq!(r2.name, "team/upstream");
+        assert!(r2.is_read_only());
+
+        // Explicit configured_remote disambiguates `team` tracking branch `upstream/main`.
+        let r3 = resolve_upstream_remote(Some("team"), Some("team/upstream/main"), &remotes)
+            .expect("configured team remote");
+        assert_eq!(r3.name, "team");
+        assert!(!r3.is_read_only());
+
+        // Local-branch tracking (`"."`) resolves to None.
+        assert!(resolve_upstream_remote(Some("."), Some("main"), &remotes).is_none());
+
+        // Full `refs/remotes/...` upstream ref is normalized cleanly.
+        let r4 = resolve_upstream_remote(None, Some("refs/remotes/team/upstream/main"), &remotes)
+            .expect("refs/remotes normalized");
+        assert_eq!(r4.name, "team/upstream");
+        assert!(r4.is_read_only());
+
+        // No upstream and no configured remote returns None.
+        assert!(resolve_upstream_remote(None, None, &remotes).is_none());
     }
 }

@@ -511,6 +511,14 @@ impl ConfigurationSchemaRegistry {
             SettingSchema::new("window.zoomLevel", SettingType::Number)
                 .with_range(Some(-8.0), Some(8.0)),
             SettingSchema::new("breadcrumbs.enabled", SettingType::Boolean),
+            SettingSchema::new("security.workspace.trust.banner", SettingType::String)
+                .with_default(json!("untilDismissed"))
+                .with_enum(vec![
+                    json!("always"),
+                    json!("untilDismissed"),
+                    json!("never"),
+                ])
+                .with_restricted(true),
         ];
 
         for schema in builtins {

@@ -56,6 +56,7 @@ use rustcode_platform::render::{
     GlyphRun, InputEvent, KeyCode, MouseButton, MouseMoveEvent, Point, Quad, Rect, Rgba, Scene,
     View, WorkbenchThemeStyles,
 };
+use rustcode_platform::trust::WorkspaceTrustBannerMode;
 use rustcode_platform::Localizer;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -127,6 +128,7 @@ pub enum WorkbenchAction {
     RefactorPreviewAction(RefactorPreviewAction),
     MergeEditor(MergeEditorAction),
     TrustAction(TrustManagerAction),
+    DismissTrustBanner,
     SidebarToggled(bool),
     SecondarySidebarToggled(bool),
     PanelToggled(bool),
@@ -194,6 +196,7 @@ pub struct WorkbenchView {
     pub(crate) cached_config: Option<ConfigurationService>,
     pub(crate) pending_ext_status_bar: RwLock<Option<Vec<StatusBarItem>>>,
     pub is_restricted_mode: bool,
+    pub trust_banner_mode: WorkspaceTrustBannerMode,
     pub trust_banner_dismissed: bool,
     pub trust_banner_rects: RwLock<Option<TrustBannerRects>>,
     pub ui_font_metrics: Option<FontMetrics>,
@@ -277,6 +280,7 @@ impl WorkbenchView {
             cached_config: None,
             pending_ext_status_bar: RwLock::new(None),
             is_restricted_mode: false,
+            trust_banner_mode: WorkspaceTrustBannerMode::UntilDismissed,
             trust_banner_dismissed: false,
             trust_banner_rects: RwLock::new(None),
             ui_font_metrics: None,
@@ -1011,10 +1015,18 @@ impl WorkbenchView {
         self.focused_region = FocusedRegion::Editor;
     }
 
-    /// Returns `true` when the Restricted Mode banner is active and has not been dismissed for
-    /// the current session.
+    /// Returns `true` when the Restricted Mode banner should be displayed according to
+    /// `is_restricted_mode`, `security.workspace.trust.banner`, and dismissal state.
     pub fn is_trust_banner_visible(&self) -> bool {
-        self.is_restricted_mode && !self.trust_banner_dismissed
+        if !self.is_restricted_mode {
+            return false;
+        }
+        match self.trust_banner_mode {
+            WorkspaceTrustBannerMode::Never => false,
+            WorkspaceTrustBannerMode::UntilDismissed | WorkspaceTrustBannerMode::Always => {
+                !self.trust_banner_dismissed
+            }
+        }
     }
 
     fn active_banner_height(&self) -> f32 {
@@ -4665,6 +4677,7 @@ impl View for WorkbenchView {
                         } else if rects.close.contains(mouse.position) {
                             self.trust_banner_dismissed = true;
                             *self.trust_banner_rects.write() = None;
+                            self.last_action = Some(WorkbenchAction::DismissTrustBanner);
                         }
                     }
                     return EventResult::Consumed;
@@ -7615,6 +7628,7 @@ mod tests {
             EventResult::Consumed
         );
         assert!(wb.trust_banner_dismissed);
+        assert_eq!(wb.last_action, Some(WorkbenchAction::DismissTrustBanner));
         assert!(!wb.is_trust_banner_visible());
         let reg_after = wb.compute_regions(bounds);
         assert_eq!(reg_after.trust_banner, Rect::zero());
@@ -7625,5 +7639,64 @@ mod tests {
             reg_after.secondary_sidebar.min_y(),
             reg_after.title_bar.max_y()
         );
+    }
+
+    #[test]
+    fn test_restricted_mode_banner_honors_banner_mode_and_notifies_on_close() {
+        use rustcode_platform::render::MouseEvent;
+
+        let mut wb = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Default mode is UntilDismissed.
+        assert_eq!(wb.trust_banner_mode, WorkspaceTrustBannerMode::UntilDismissed);
+
+        // Trusted window hides banner in every mode.
+        wb.is_restricted_mode = false;
+        for mode in [
+            WorkspaceTrustBannerMode::Always,
+            WorkspaceTrustBannerMode::UntilDismissed,
+            WorkspaceTrustBannerMode::Never,
+        ] {
+            wb.trust_banner_mode = mode;
+            assert!(!wb.is_trust_banner_visible());
+            assert_eq!(wb.compute_regions(bounds).trust_banner, Rect::zero());
+        }
+
+        // Untrusted + Never mode hides banner and reserves zero banner height.
+        wb.is_restricted_mode = true;
+        wb.trust_banner_dismissed = false;
+        wb.trust_banner_mode = WorkspaceTrustBannerMode::Never;
+        assert!(!wb.is_trust_banner_visible());
+        assert_eq!(wb.compute_regions(bounds).trust_banner, Rect::zero());
+        let mut scene_never = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_never);
+        assert!(!scene_never.contains_text("Restricted Mode is intended for safe code browsing."));
+
+        // Untrusted + Always mode displays banner; clicking close hides it and emits DismissTrustBanner.
+        wb.trust_banner_mode = WorkspaceTrustBannerMode::Always;
+        assert!(wb.is_trust_banner_visible());
+        let mut scene_always = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_always);
+        assert!(scene_always.contains_text("Restricted Mode is intended for safe code browsing."));
+        let rects = (*wb.trust_banner_rects.read()).expect("banner rects cached in always mode");
+        let close_pt = Point::new(
+            rects.close.min_x() + rects.close.width() * 0.5,
+            rects.close.min_y() + rects.close.height() * 0.5,
+        );
+        wb.last_action = None;
+        assert_eq!(
+            wb.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(wb.trust_banner_dismissed);
+        assert!(!wb.is_trust_banner_visible());
+        assert_eq!(wb.last_action, Some(WorkbenchAction::DismissTrustBanner));
+        assert!(wb.trust_banner_rects.read().is_none());
     }
 }

@@ -37,12 +37,12 @@ use rustcode_platform::render::{
 };
 use rustcode_platform::Localizer;
 use rustcode_protocols::git::{
-    clone_repo_with_git_binary, BlameLine, CommitInfo, GitAheadBehind, GitAskPassCredentials,
-    GitBackend, GitBranchEntry, GitCliBackend, GitCloneOptions, GitCommitOptions, GitDiffHunk,
-    GitError, GitFetchOptions, GitGraphCommit, GitGutterChange, GitMergeOptions, GitPullOptions,
-    GitPushOptions, GitRebaseOptions, GitRemote, GitResetMode, GitStashEntry, GitStatusEntry,
-    GitStatusKind, GitSubmoduleEntry, GitSubmoduleStatus, GitTagEntry, GitWorktreeEntry,
-    ScmRepository,
+    clone_repo_with_git_binary, resolve_upstream_remote, BlameLine, CommitInfo, GitAheadBehind,
+    GitAskPassCredentials, GitBackend, GitBranchEntry, GitCliBackend, GitCloneOptions,
+    GitCommitOptions, GitDiffHunk, GitError, GitFetchOptions, GitGraphCommit, GitGutterChange,
+    GitMergeOptions, GitPullOptions, GitPushOptions, GitRebaseOptions, GitRemote, GitResetMode,
+    GitStashEntry, GitStatusEntry, GitStatusKind, GitSubmoduleEntry, GitSubmoduleStatus,
+    GitTagEntry, GitWorktreeEntry, ScmRepository,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -222,6 +222,9 @@ pub struct ScmView {
     pub multi_repo: ScmMultiRepoState,
     pub ahead_behind: GitAheadBehind,
     pub remotes: Vec<GitRemote>,
+    /// Whether the active branch's upstream remote is read-only (no push URL, disabled push
+    /// sentinel such as `no_push`, or strictly read-only `git://` scheme).
+    pub upstream_remote_read_only: bool,
     pub incoming_commits: Vec<CommitInfo>,
     pub outgoing_commits: Vec<CommitInfo>,
     pub commit_graph: Vec<GitGraphCommit>,
@@ -245,6 +248,7 @@ pub struct ScmView {
     repo_state: ScmRepoState,
     workspace_root: Option<PathBuf>,
     git_binary: String,
+    upstream_remote_name: Option<String>,
     input_state: RwLock<CommitInputState>,
     click_targets: RwLock<Vec<(Rect, ScmClickTarget)>>,
     /// The file row, group header, or folder last right-clicked for SCM context-menu commands.
@@ -292,6 +296,7 @@ impl ScmView {
             multi_repo: ScmMultiRepoState::new(),
             ahead_behind: GitAheadBehind::default(),
             remotes: Vec::new(),
+            upstream_remote_read_only: false,
             incoming_commits: Vec::new(),
             outgoing_commits: Vec::new(),
             commit_graph: Vec::new(),
@@ -315,6 +320,7 @@ impl ScmView {
             repo_state,
             workspace_root: None,
             git_binary: "git".to_string(),
+            upstream_remote_name: None,
             input_state: RwLock::new(CommitInputState::default()),
             click_targets: RwLock::new(Vec::new()),
             context_target: None,
@@ -367,7 +373,7 @@ impl ScmView {
             let root = entry.root.clone();
             let backend = Arc::clone(&entry.backend);
             self.workspace_root = Some(root.clone());
-            self.git_backend = Some(backend);
+            self.git_backend = Some(Arc::clone(&backend));
             self.repo = entry.repo.clone();
             self.ahead_behind = entry.ahead_behind.clone();
             self.remotes = entry.remotes.clone();
@@ -378,6 +384,8 @@ impl ScmView {
             self.commit_graph = entry.commit_graph.clone();
             self.graph_rows = compute_commit_graph_lanes(&self.commit_graph);
             self.repo_state = ScmRepoState::Repository;
+            self.upstream_remote_name = self.query_upstream_remote_name(backend.as_ref());
+            self.recompute_upstream_remote_read_only();
             self.pending_discard_confirm = None;
             self.last_extended_action = Some(ScmExtendedAction::RepositorySelected(root));
             return true;
@@ -450,6 +458,8 @@ impl ScmView {
         self.workspace_root = Some(root);
         self.git_backend = Some(backend);
         self.repo_state = ScmRepoState::Repository;
+        self.upstream_remote_name = None;
+        self.upstream_remote_read_only = false;
         self.status_message = None;
         self.pending_discard_confirm = None;
         self.context_target = None;
@@ -469,6 +479,8 @@ impl ScmView {
         self.context_target = None;
         self.ahead_behind = GitAheadBehind::default();
         self.remotes.clear();
+        self.upstream_remote_name = None;
+        self.upstream_remote_read_only = false;
         self.incoming_commits.clear();
         self.outgoing_commits.clear();
         self.commit_graph.clear();
@@ -485,6 +497,10 @@ impl ScmView {
         self.commit_input_focused = false;
         self.pending_discard_confirm = None;
         self.context_target = None;
+        self.ahead_behind = GitAheadBehind::default();
+        self.remotes.clear();
+        self.upstream_remote_name = None;
+        self.upstream_remote_read_only = false;
         self.scroll_top = 0.0;
         if let Some(root) = workspace_root.or_else(|| self.workspace_root.clone()) {
             self.workspace_root = Some(root.clone());
@@ -569,6 +585,8 @@ impl ScmView {
             Ok(Some(backend)) => {
                 self.git_backend = Some(Arc::new(backend));
                 self.repo_state = ScmRepoState::Repository;
+                self.upstream_remote_name = None;
+                self.upstream_remote_read_only = false;
                 self.status_message = None;
                 self.refresh_from_git()?;
                 Ok(true)
@@ -577,6 +595,10 @@ impl ScmView {
                 self.git_backend = None;
                 self.repo = ScmRepository::empty(workspace_root);
                 self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
+                self.ahead_behind = GitAheadBehind::default();
+                self.remotes.clear();
+                self.upstream_remote_name = None;
+                self.upstream_remote_read_only = false;
                 self.commit_input_focused = false;
                 self.status_message = None;
                 Ok(false)
@@ -585,6 +607,10 @@ impl ScmView {
                 self.git_backend = None;
                 self.repo = ScmRepository::empty(workspace_root);
                 self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
+                self.ahead_behind = GitAheadBehind::default();
+                self.remotes.clear();
+                self.upstream_remote_name = None;
+                self.upstream_remote_read_only = false;
                 self.commit_input_focused = false;
                 self.status_message = Some(err.to_string());
                 Err(err)
@@ -641,8 +667,14 @@ impl ScmView {
             let mut refreshed = ScmRepository::empty(backend.root());
             match refreshed.refresh_from_backend(backend.as_ref()) {
                 Ok(()) => {
+                    let branch_changed =
+                        self.repo.current_branch.name != refreshed.current_branch.name;
                     self.repo = refreshed;
                     self.repo_state = ScmRepoState::Repository;
+                    if branch_changed {
+                        self.upstream_remote_name = None;
+                        self.ahead_behind.upstream = self.repo.current_branch.upstream.clone();
+                    }
                     self.refresh_extended_metadata(backend.as_ref());
                     Ok(())
                 }
@@ -662,6 +694,8 @@ impl ScmView {
                     let mut refreshed = ScmRepository::empty(arc_backend.root());
                     refreshed.refresh_from_backend(arc_backend.as_ref())?;
                     self.repo = refreshed;
+                    self.upstream_remote_name = None;
+                    self.ahead_behind.upstream = self.repo.current_branch.upstream.clone();
                     self.refresh_extended_metadata(arc_backend.as_ref());
                     Ok(())
                 }
@@ -674,12 +708,50 @@ impl ScmView {
         }
     }
 
+    fn query_upstream_remote_name(&self, backend: &dyn GitBackend) -> Option<String> {
+        let branch = self.branch_name()?;
+        backend.branch_remote(branch).ok().flatten()
+    }
+
+    /// Computes whether the active branch's upstream remote is read-only from the
+    /// configured branch remote, upstream tracking ref, and known [`Self::remotes`].
+    pub fn compute_upstream_remote_read_only(&self) -> bool {
+        let upstream = self
+            .ahead_behind
+            .upstream
+            .as_deref()
+            .or(self.repo.current_branch.upstream.as_deref());
+        resolve_upstream_remote(
+            self.upstream_remote_name.as_deref(),
+            upstream,
+            &self.remotes,
+        )
+        .is_some_and(GitRemote::is_read_only)
+    }
+
+    /// Recomputes and caches [`Self::upstream_remote_read_only`].
+    pub fn recompute_upstream_remote_read_only(&mut self) {
+        self.upstream_remote_read_only = self.compute_upstream_remote_read_only();
+    }
+
+    /// Returns `true` when the active branch's upstream remote is read-only.
+    pub fn is_upstream_remote_read_only(&self) -> bool {
+        if self.remotes.is_empty() {
+            self.upstream_remote_read_only
+        } else {
+            self.compute_upstream_remote_read_only()
+        }
+    }
+
     fn refresh_extended_metadata(&mut self, backend: &dyn GitBackend) {
         if backend.is_slow() {
+            self.recompute_upstream_remote_read_only();
             return;
         }
         self.ahead_behind = backend.ahead_behind(None, None).unwrap_or_default();
         self.remotes = backend.list_remotes().unwrap_or_default();
+        self.upstream_remote_name = self.query_upstream_remote_name(backend);
+        self.recompute_upstream_remote_read_only();
         self.incoming_commits = backend.incoming_commits(20).unwrap_or_default();
         self.outgoing_commits = backend.outgoing_commits(20).unwrap_or_default();
         self.commit_graph = backend.commit_graph(40, true).unwrap_or_default();
@@ -693,6 +765,8 @@ impl ScmView {
         if let Some(backend) = self.git_backend.as_ref().cloned() {
             self.ahead_behind = backend.ahead_behind(None, None).unwrap_or_default();
             self.remotes = backend.list_remotes().unwrap_or_default();
+            self.upstream_remote_name = self.query_upstream_remote_name(backend.as_ref());
+            self.recompute_upstream_remote_read_only();
             self.incoming_commits = backend.incoming_commits(20).unwrap_or_default();
             self.outgoing_commits = backend.outgoing_commits(20).unwrap_or_default();
             self.commit_graph = backend.commit_graph(40, true).unwrap_or_default();
@@ -5619,5 +5693,98 @@ mod tests {
         assert!(!hash.is_empty());
         assert!(scm.repo.staged.is_empty());
         assert!(scm.commit_message.is_empty());
+    }
+
+    #[test]
+    fn scm_tracks_upstream_remote_read_only_state_for_real_and_in_memory_backends() {
+        // 1. InMemoryGitBackend: fetch-only remote (empty push_url) and `git://` remote.
+        let mem_backend = Arc::new(InMemoryGitBackend::new(ScmRepository::sample_repository()));
+        mem_backend.set_remotes(vec![GitRemote {
+            name: "origin".to_string(),
+            fetch_url: "https://example.invalid/repo.git".to_string(),
+            push_url: String::new(),
+        }]);
+        mem_backend.set_ahead_behind(GitAheadBehind {
+            ahead: 2,
+            behind: 1,
+            upstream: Some("origin/main".to_string()),
+        });
+        let mut scm_mem = ScmView::default();
+        scm_mem.set_git_backend(mem_backend.clone());
+        assert!(scm_mem.upstream_remote_read_only);
+        assert!(scm_mem.is_upstream_remote_read_only());
+
+        // Switching to a writable push URL flips read-only off on refresh.
+        mem_backend.set_remotes(vec![GitRemote {
+            name: "origin".to_string(),
+            fetch_url: "https://example.invalid/repo.git".to_string(),
+            push_url: "https://example.invalid/repo.git".to_string(),
+        }]);
+        scm_mem.refresh_from_git().unwrap();
+        assert!(!scm_mem.upstream_remote_read_only);
+        assert!(!scm_mem.is_upstream_remote_read_only());
+
+        // Clearing backend resets read-only state.
+        mem_backend.set_remotes(vec![GitRemote {
+            name: "origin".to_string(),
+            fetch_url: "git://example.invalid/repo.git".to_string(),
+            push_url: "git://example.invalid/repo.git".to_string(),
+        }]);
+        scm_mem.refresh_from_git().unwrap();
+        assert!(scm_mem.upstream_remote_read_only);
+        scm_mem.clear_git_backend();
+        assert!(!scm_mem.upstream_remote_read_only);
+
+        // 2. Real git repository with `git remote set-url --push origin no_push`.
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("origin.git");
+        let work = temp.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["config", "user.name", "Tester"]);
+        run_git(&work, &["config", "user.email", "t@test.local"]);
+        run_git(&work, &["config", "commit.gpgsign", "false"]);
+
+        let bare_url = bare.to_string_lossy().into_owned();
+        run_git(&work, &["remote", "add", "origin", &bare_url]);
+        std::fs::write(work.join("README.md"), "hi\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "init"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+
+        let mut scm = ScmView::default();
+        assert!(scm.open_workspace_git(&work).unwrap());
+        scm.refresh_graph_and_sync_status();
+        assert!(!scm.upstream_remote_read_only);
+
+        run_git(&work, &["remote", "set-url", "--push", "origin", "no_push"]);
+        scm.refresh_graph_and_sync_status();
+        assert!(scm.upstream_remote_read_only);
+        assert!(scm.is_upstream_remote_read_only());
+
+        // Restoring writable push URL via ScmView::set_remote_url clears read-only immediately.
+        scm.set_remote_url("origin", &bare_url, true).unwrap();
+        assert!(!scm.upstream_remote_read_only);
+        assert!(!scm.is_upstream_remote_read_only());
     }
 }

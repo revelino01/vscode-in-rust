@@ -271,6 +271,9 @@ impl WorkbenchWindow {
                 "workbench.action.editor.previousChange",
                 Some("editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'"),
             ),
+            ("f7", "editor.action.accessibleDiffViewer.next", Some("isInDiffEditor")),
+            ("shift+f7", "editor.action.accessibleDiffViewer.prev", Some("isInDiffEditor")),
+            ("escape", "closeAccessibleDiffViewer", Some("accessibleDiffViewerVisible")),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
             ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
             ("ctrl+k ctrl+x", "editor.action.trimTrailingWhitespace", Some("editorTextFocus")),
@@ -928,7 +931,8 @@ impl WorkbenchWindow {
         None
     }
 
-    /// Drain hunk actions emitted by the active `DiffEditorView` (inline Stage Hunk / Revert Hunk).
+    /// Drain hunk actions, Accessible Diff Viewer announcements, and visibility state
+    /// emitted by the active `DiffEditorView`.
     pub(super) fn sync_active_diff_editor_actions(&mut self) {
         let Some(active_uri) = self
             .view
@@ -940,12 +944,34 @@ impl WorkbenchWindow {
         else {
             return;
         };
-        let action_and_text = self
+        let Some((action_and_text, pending_announcement, accessible_visible)) = self
             .view
             .editor_area
             .diff_editors
             .get_mut(&active_uri)
-            .and_then(|dv| dv.last_action.take().map(|act| (act, dv.modified_text.clone())));
+            .map(|dv| {
+                let action_and_text = dv
+                    .last_action
+                    .take()
+                    .map(|act| (act, dv.modified_text.clone()));
+                let announcement = dv.take_pending_accessible_announcement();
+                let visible = dv.is_accessible_diff_viewer_visible();
+                (action_and_text, announcement, visible)
+            })
+        else {
+            return;
+        };
+        if let Some(msg) = pending_announcement {
+            self.view.announce_live(msg);
+        }
+        if self.context_keys.get("accessibleDiffViewerVisible")
+            != Some(serde_json::Value::Bool(accessible_visible))
+        {
+            self.context_keys
+                .set_bool("accessibleDiffViewerVisible", accessible_visible);
+            self.view.cached_context_keys = Some(self.context_keys.clone());
+            self.view.explorer.context_keys = self.context_keys.clone();
+        }
         let Some((act, modified_text)) = action_and_text else {
             return;
         };
@@ -2335,6 +2361,11 @@ mod tests {
             rustcode_platform::keybindings::KeyChord::parse("shift+alt+f5").unwrap();
         let f7 = rustcode_platform::keybindings::KeyChord::parse("f7").unwrap();
         let shift_f7 = rustcode_platform::keybindings::KeyChord::parse("shift+f7").unwrap();
+        let escape = rustcode_platform::keybindings::KeyChord::parse("escape").unwrap();
+        let diff_ctx = ContextKeyService::new();
+        diff_ctx.set_bool("isInDiffEditor", true);
+        let acc_diff_ctx = ContextKeyService::new();
+        acc_diff_ctx.set_bool("accessibleDiffViewerVisible", true);
         assert!(
             active_before.iter().any(|(b, src)| {
                 *src == KeybindingSource::Default
@@ -2367,6 +2398,39 @@ mod tests {
                     )
             }),
             "f7/shift+f7 must not bind compareEditor change navigation"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "editor.action.accessibleDiffViewer.next"
+                    && b.chord == f7
+                    && b.when
+                        .as_ref()
+                        .is_some_and(|w| w.evaluate(&diff_ctx) && !w.evaluate(&empty_ctx))
+            }),
+            "f7 accessibleDiffViewer.next default fallback must match isInDiffEditor"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "editor.action.accessibleDiffViewer.prev"
+                    && b.chord == shift_f7
+                    && b.when
+                        .as_ref()
+                        .is_some_and(|w| w.evaluate(&diff_ctx) && !w.evaluate(&empty_ctx))
+            }),
+            "shift+f7 accessibleDiffViewer.prev default fallback must match isInDiffEditor"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "closeAccessibleDiffViewer"
+                    && b.chord == escape
+                    && b.when
+                        .as_ref()
+                        .is_some_and(|w| w.evaluate(&acc_diff_ctx) && !w.evaluate(&empty_ctx))
+            }),
+            "escape closeAccessibleDiffViewer default fallback must match accessibleDiffViewerVisible"
         );
         assert!(
             active_before.iter().any(|(b, src)| {

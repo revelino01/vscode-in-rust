@@ -76,6 +76,9 @@ describe('generate-keymaps command discovery and helpers', () => {
       'workbench.action.debug.stepOut',
       'workbench.action.editor.nextChange',
       'workbench.action.editor.previousChange',
+      'editor.action.accessibleDiffViewer.next',
+      'editor.action.accessibleDiffViewer.prev',
+      'closeAccessibleDiffViewer',
       'breadcrumbs.toggleToOn',
     ]) {
       assert.ok(ids.has(id), `expected window command '${id}'`);
@@ -298,6 +301,20 @@ describe('generate-keymaps command discovery and helpers', () => {
       null,
     );
     assert.equal(focusBc.when, 'breadcrumbsPossible && breadcrumbsVisible');
+
+    const closeAccDiff = { key: 'escape', command: 'closeAccessibleDiffViewer' };
+    assert.equal(
+      gen.carryWhen(closeAccDiff, [closeAccDiff], [{ key: 'escape', command: 'closeAccessibleDiffViewer', when: 'accessibleDiffViewerVisible' }]),
+      null,
+    );
+    assert.equal(closeAccDiff.when, 'accessibleDiffViewerVisible');
+
+    const nextAccDiff = { key: 'f7', command: 'editor.action.accessibleDiffViewer.next' };
+    assert.equal(
+      gen.carryWhen(nextAccDiff, [nextAccDiff], [{ key: 'f7', command: 'editor.action.accessibleDiffViewer.next', when: 'isInDiffEditor' }]),
+      null,
+    );
+    assert.equal(nextAccDiff.when, 'isInDiffEditor');
 
     // orderEntries puts unconditional bindings before conditional ones for the same chord
     const ordered = gen.orderEntries([
@@ -844,6 +861,9 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
         [`${m}+k ${m}+b`, 'editor.action.setSelectionAnchor', 'editorTextFocus'],
         [`${m}+k ${m}+k`, 'editor.action.selectFromAnchorToCursor', anchorSetWhen],
         ['escape', 'editor.action.cancelSelectionAnchor', anchorSetWhen],
+        ['escape', 'closeAccessibleDiffViewer', 'accessibleDiffViewerVisible'],
+        ['f7', 'editor.action.accessibleDiffViewer.next', 'isInDiffEditor'],
+        ['shift+f7', 'editor.action.accessibleDiffViewer.prev', 'isInDiffEditor'],
         ['alt+f5', 'workbench.action.compareEditor.nextChange', 'textCompareEditorVisible'],
         ['shift+alt+f5', 'workbench.action.compareEditor.previousChange', 'textCompareEditorVisible'],
         ['alt+f5', 'workbench.action.editor.nextChange', editorChangeWhen],
@@ -881,9 +901,19 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
       assert.ok(replaceDownIdx !== -1 && bcIdx !== -1 && replaceDownIdx < bcIdx, `${osName}: inPlaceReplace.down/breadcrumbs.focusAndSelect ordering`);
       assert.ok(toggleToOnIdx !== -1 && replaceDownIdx < toggleToOnIdx, `${osName}: inPlaceReplace.down/breadcrumbs.toggleToOn ordering`);
 
-      // f7/shift+f7 must NOT be bound to compareEditor.{next,previous}Change (VS Code reserves F7 in diffs for Accessible Diff Viewer)
+      // f7/shift+f7 must NOT be bound to compareEditor.{next,previous}Change; instead accessibleDiffViewer.{next,prev}
+      // follow wordHighlight.{next,prev}, and closeAccessibleDiffViewer follows cancelSelectionAnchor on escape.
       assert.equal(findBinding(entries, 'f7', 'workbench.action.compareEditor.nextChange'), undefined, `${osName}: f7 must not bind compareEditor.nextChange`);
       assert.equal(findBinding(entries, 'shift+f7', 'workbench.action.compareEditor.previousChange'), undefined, `${osName}: shift+f7 must not bind compareEditor.previousChange`);
+      const whNextIdx = findIndex(entries, 'f7', 'editor.action.wordHighlight.next');
+      const accNextIdx = findIndex(entries, 'f7', 'editor.action.accessibleDiffViewer.next');
+      assert.ok(whNextIdx !== -1 && accNextIdx !== -1 && whNextIdx < accNextIdx, `${osName}: f7 wordHighlight/accessibleDiffViewer ordering`);
+      const whPrevIdx = findIndex(entries, 'shift+f7', 'editor.action.wordHighlight.prev');
+      const accPrevIdx = findIndex(entries, 'shift+f7', 'editor.action.accessibleDiffViewer.prev');
+      assert.ok(whPrevIdx !== -1 && accPrevIdx !== -1 && whPrevIdx < accPrevIdx, `${osName}: shift+f7 wordHighlight/accessibleDiffViewer ordering`);
+      const cancelAnchorIdx = findIndex(entries, 'escape', 'editor.action.cancelSelectionAnchor');
+      const closeAccIdx = findIndex(entries, 'escape', 'closeAccessibleDiffViewer');
+      assert.ok(cancelAnchorIdx !== -1 && closeAccIdx !== -1 && cancelAnchorIdx < closeAccIdx, `${osName}: escape cancelSelectionAnchor/closeAccessibleDiffViewer ordering`);
 
       // compareEditor.{next,previous}Change must precede editor.{next,previous}Change on alt+f5/shift+alt+f5
       const cmpNextIdx = findIndex(entries, 'alt+f5', 'workbench.action.compareEditor.nextChange');
@@ -1013,8 +1043,11 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: false }), null);
     assert.equal(resolve(win, 'escape', { editorTextFocus: false, selectionAnchorSet: true }), null);
     assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
+    assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: true, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
+    assert.equal(resolve(win, 'escape', { editorTextFocus: false, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
 
-    // Change navigation: alt+f5/shift+alt+f5 in diff editors and normal modified editors; f7/shift+f7 only for word highlights
+    // Change navigation: alt+f5/shift+alt+f5 in diff editors and normal modified editors;
+    // f7/shift+f7 open Accessible Diff Viewer in diff editors and keep word highlights outside diff editors
     assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 0 }), null);
     assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: '0' }), null);
     assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 2 }), 'workbench.action.editor.nextChange');
@@ -1024,11 +1057,12 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: false, editorTextFocus: true, quickDiffDecorationCount: 2 }), 'workbench.action.editor.nextChange');
     assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: false, editorTextFocus: false, quickDiffDecorationCount: 0 }), 'workbench.action.compareEditor.nextChange');
     assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.next');
-    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.next');
-    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
+    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: false }), null);
+    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.next');
+    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.next');
     assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.prev');
-    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.prev');
-    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
+    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.prev');
+    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.prev');
 
     // Close folder, permanent delete, and search query details context gating
     assert.equal(resolve(win, 'ctrl+k f', { workspaceFolderCount: 0 }), null);
@@ -1076,14 +1110,17 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(macLayered, 'cmd+k cmd+n', { editorTextFocus: true, isInDiffEditor: true, isInDiffRightEditor: true, resourceScheme: 'git' }), 'git.unstageSelectedRanges');
     assert.equal(resolve(macLayered, 'cmd+k cmd+k', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.selectFromAnchorToCursor');
     assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
+    assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: true, accessibleDiffViewerVisible: true }), 'closeAccessibleDiffViewer');
     assert.equal(resolve(macLayered, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.nextChange');
     assert.equal(resolve(macLayered, 'shift+alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.previousChange');
     assert.equal(resolve(macLayered, 'alt+f5', { editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 1 }), 'workbench.action.editor.nextChange');
     assert.equal(resolve(macLayered, 'shift+alt+f5', { editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 1 }), 'workbench.action.editor.previousChange');
-    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.next');
-    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
-    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.prev');
-    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
+    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.next');
+    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.next');
+    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.next');
+    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.prev');
+    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.prev');
+    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), 'editor.action.accessibleDiffViewer.prev');
     assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
     assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': false, breadcrumbsPossible: true, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.toggleToOn');
     assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: false, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'editor.action.inPlaceReplace.down');

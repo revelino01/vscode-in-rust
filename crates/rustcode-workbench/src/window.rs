@@ -79,9 +79,13 @@ use rustcode_platform::render::{
     RenderSurface, Scene, SharedTextMeasurer, Size, View, WorkbenchThemeStyles,
     EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
 };
-use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
+use rustcode_platform::storage::{
+    InMemoryStorageBackend, MementoScope, StorageBackend, WORKBENCH_LAYOUT_MEMENTO_EXT,
+};
 use rustcode_platform::theme::ThemeService;
-use rustcode_platform::trust::WorkspaceTrustService;
+use rustcode_platform::trust::{
+    WorkspaceTrustBannerMode, WorkspaceTrustService, BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+};
 use rustcode_platform::{write_argv_locale, Localizer};
 use rustcode_protocols::dap::{
     DapClient, DapError, DapMessage, InitializeRequestArguments, LaunchRequestKind,
@@ -244,6 +248,9 @@ use git_jobs::{
 
 /// The button of the startup trust prompt that grants trust.
 const TRUST_YES: &str = "Yes, I trust the authors";
+
+/// Default workspace storage key for folderless (empty) windows, matching `rustcode-app`.
+const DEFAULT_EMPTY_WORKSPACE_STORAGE_KEY: &str = "__default_empty_workspace__";
 
 /// Print UI-thread steps long enough to be felt, so a stall can be traced from the console.
 pub fn report_slow(step: &str, started: std::time::Instant) {
@@ -519,6 +526,16 @@ pub struct WorkbenchWindow {
     /// Keep an empty (folderless) window in Restricted Mode even when `security.workspace.trust.emptyWindow` is `true`
     /// (used for windows spawned via `untrustedFiles == "newWindow"` so opening the untrusted file does not loop).
     pub force_restricted_empty_window: bool,
+    /// Normalized workspace key last synced for Restricted Mode banner visibility/dismissal.
+    trust_banner_workspace_key: Option<String>,
+    /// Whether the Restricted Mode banner was dismissed during the current session for the active workspace.
+    trust_banner_session_dismissed: bool,
+    /// Last synced `security.workspace.trust.banner` mode (detects runtime setting changes).
+    trust_banner_prev_mode: WorkspaceTrustBannerMode,
+    /// Last known workspace trust state while `trust_service.is_enforcing()` was true on the same workspace.
+    trust_banner_last_enforcing_trusted: Option<bool>,
+    /// Last value of `view.trust_banner_dismissed` written by `recompute_trust_banner_state`.
+    last_synced_view_banner_dismissed: bool,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -930,6 +947,11 @@ impl WorkbenchWindow {
             )),
             pending_restricted_file_opens: Vec::new(),
             force_restricted_empty_window: false,
+            trust_banner_workspace_key: None,
+            trust_banner_session_dismissed: false,
+            trust_banner_prev_mode: WorkspaceTrustBannerMode::UntilDismissed,
+            trust_banner_last_enforcing_trusted: None,
+            last_synced_view_banner_dismissed: false,
         };
         let sink_dyn: Arc<dyn rustcode_platform::accessibility::SignalSink> =
             win.accessibility_signal_sink.clone();
@@ -1716,6 +1738,7 @@ impl WorkbenchWindow {
     pub fn revoke_workspace_trust(&mut self) -> Result<(), String> {
         let _ = self.trust_service.revoke_active_workspace_trust()?;
         self.pending_trust_action = None;
+        self.clear_trust_banner_dismissed_for_active_workspace();
         self.sync_workspace_trust();
         Ok(())
     }
@@ -1784,6 +1807,167 @@ impl WorkbenchWindow {
         folders
     }
 
+    fn workspace_banner_storage_key(&self) -> String {
+        if let Some(cfg_file) = &self.view.workspace.configuration_file {
+            if let Ok(norm) = rustcode_platform::trust::normalize_trust_folder_identifier(
+                &cfg_file.to_string_lossy(),
+            ) {
+                return norm;
+            }
+        }
+        let active = self.active_trust_identifiers();
+        if !active.is_empty() {
+            let mut normalized: Vec<String> = active
+                .iter()
+                .map(|id| {
+                    rustcode_platform::trust::normalize_trust_folder_identifier(id)
+                        .unwrap_or_else(|_| id.clone())
+                })
+                .collect();
+            if normalized.len() == 1 {
+                return normalized.pop().unwrap_or_default();
+            }
+            return normalized.join("|");
+        }
+        DEFAULT_EMPTY_WORKSPACE_STORAGE_KEY.to_string()
+    }
+
+    fn is_trust_banner_persisted_dismissed(&self, ws_key: &str) -> bool {
+        self.storage_backend
+            .memento_get(
+                MementoScope::Workspace(ws_key.to_string()),
+                WORKBENCH_LAYOUT_MEMENTO_EXT,
+                BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+            )
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn set_trust_banner_persisted_dismissed(&self, ws_key: &str, dismissed: bool) {
+        let val = dismissed.then_some(serde_json::Value::Bool(true));
+        let _ = self.storage_backend.memento_update(
+            MementoScope::Workspace(ws_key.to_string()),
+            WORKBENCH_LAYOUT_MEMENTO_EXT,
+            BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+            val,
+        );
+    }
+
+    fn clear_trust_banner_dismissed_for_active_workspace(&mut self) {
+        let ws_key = self.workspace_banner_storage_key();
+        self.set_trust_banner_persisted_dismissed(&ws_key, false);
+        self.trust_banner_session_dismissed = false;
+        self.view.trust_banner_dismissed = false;
+        self.last_synced_view_banner_dismissed = false;
+    }
+
+    /// Dismiss the Restricted Mode banner for the current session and persist
+    /// `workbench.banner.restrictedMode.dismissed = true` in per-workspace storage
+    /// (matching VS Code `workspace.contribution.ts:644`).
+    pub fn dismiss_trust_banner(&mut self) {
+        let ws_key = self.workspace_banner_storage_key();
+        self.trust_banner_workspace_key = Some(ws_key.clone());
+        self.trust_banner_session_dismissed = true;
+        self.set_trust_banner_persisted_dismissed(&ws_key, true);
+        self.view.trust_banner_dismissed = true;
+        self.last_synced_view_banner_dismissed = true;
+        *self.view.trust_banner_rects.write() = None;
+    }
+
+    fn recompute_trust_banner_state(&mut self) {
+        let ws_key = self.workspace_banner_storage_key();
+        let workspace_changed = self.trust_banner_workspace_key.as_deref() != Some(ws_key.as_str());
+        if workspace_changed {
+            self.trust_banner_workspace_key = Some(ws_key.clone());
+            self.trust_banner_session_dismissed = false;
+            self.trust_banner_last_enforcing_trusted = None;
+        }
+
+        let trusted = self.trust_service.is_workspace_trusted();
+        let enforcing = self.trust_service.is_enforcing();
+        let banner_mode = self
+            .config
+            .get::<String>("security.workspace.trust.banner")
+            .map(|s| WorkspaceTrustBannerMode::from_str_lossy(&s))
+            .unwrap_or(WorkspaceTrustBannerMode::UntilDismissed);
+
+        let mode_changed = banner_mode != self.trust_banner_prev_mode;
+        self.trust_banner_prev_mode = banner_mode;
+        self.view.trust_banner_mode = banner_mode;
+
+        // Genuine trusted -> untrusted transition on the same workspace clears persisted dismissal.
+        let revoked_same_workspace = !workspace_changed
+            && enforcing
+            && self.trust_banner_last_enforcing_trusted == Some(true)
+            && !trusted;
+
+        if revoked_same_workspace {
+            self.set_trust_banner_persisted_dismissed(&ws_key, false);
+            self.trust_banner_session_dismissed = false;
+            self.view.trust_banner_dismissed = false;
+            self.last_synced_view_banner_dismissed = false;
+        }
+
+        self.trust_banner_last_enforcing_trusted = enforcing.then_some(trusted);
+
+        self.view.is_restricted_mode = !trusted;
+
+        if trusted {
+            self.trust_banner_session_dismissed = false;
+            self.view.trust_banner_dismissed = false;
+            self.last_synced_view_banner_dismissed = false;
+            *self.view.trust_banner_rects.write() = None;
+            return;
+        }
+
+        // Switching `security.workspace.trust.banner` to `always` immediately re-shows the banner.
+        if mode_changed && banner_mode == WorkspaceTrustBannerMode::Always {
+            self.trust_banner_session_dismissed = false;
+            self.view.trust_banner_dismissed = false;
+            self.last_synced_view_banner_dismissed = false;
+        }
+
+        // Preserve direct session dismissal if a caller set `view.trust_banner_dismissed = true`
+        // while staying on the same untrusted workspace.
+        if !workspace_changed
+            && !revoked_same_workspace
+            && self.view.trust_banner_dismissed
+            && !self.last_synced_view_banner_dismissed
+        {
+            self.trust_banner_session_dismissed = true;
+        }
+
+        let persisted_dismissed = self.is_trust_banner_persisted_dismissed(&ws_key);
+        let dismissed = match banner_mode {
+            WorkspaceTrustBannerMode::Never => false,
+            WorkspaceTrustBannerMode::Always => self.trust_banner_session_dismissed,
+            WorkspaceTrustBannerMode::UntilDismissed => {
+                persisted_dismissed || self.trust_banner_session_dismissed
+            }
+        };
+        self.view.trust_banner_dismissed = dismissed;
+        self.last_synced_view_banner_dismissed = dismissed;
+        if !self.view.is_trust_banner_visible() {
+            *self.view.trust_banner_rects.write() = None;
+        }
+    }
+
+    fn sync_trust_banner_from_config(&mut self) {
+        let next_banner = self
+            .config
+            .get::<String>("security.workspace.trust.banner")
+            .map(|s| WorkspaceTrustBannerMode::from_str_lossy(&s))
+            .unwrap_or(WorkspaceTrustBannerMode::UntilDismissed);
+        let mut settings = self.trust_service.settings();
+        if settings.banner != next_banner {
+            settings.banner = next_banner;
+            let _ = self.trust_service.update_settings(settings);
+        }
+        self.recompute_trust_banner_state();
+    }
+
     pub fn sync_workspace_trust(&mut self) -> bool {
         let prev_trusted = self.trust_service.is_workspace_trusted();
         self.trust_service.sync_from_config(&self.config);
@@ -1803,10 +1987,7 @@ impl WorkbenchWindow {
         }
         self.context_keys.set_bool("isWorkspaceTrusted", trusted);
         self.view.cached_context_keys = Some(self.context_keys.clone());
-        self.view.is_restricted_mode = !trusted;
-        if trusted || prev_trusted != trusted {
-            self.view.trust_banner_dismissed = false;
-        }
+        self.recompute_trust_banner_state();
 
         if trusted {
             self.view
@@ -1955,6 +2136,7 @@ impl WorkbenchWindow {
 
     pub fn set_storage_backend(&mut self, backend: Arc<dyn StorageBackend>) {
         self.storage_backend = backend;
+        self.recompute_trust_banner_state();
     }
 
     pub fn with_dap_client(mut self, client: Arc<DapClient>) -> Self {
@@ -2954,6 +3136,7 @@ impl WorkbenchWindow {
         self.apply_theme_to_all_webviews();
         self.sync_window_title();
         self.sync_live_status_bar_items();
+        self.sync_trust_banner_from_config();
         if self.config.revision() != self.synced_config_revision {
             self.notify_lsp_configuration_changed();
         }
@@ -5506,6 +5689,9 @@ impl WorkbenchWindow {
         self.sync_extensions_workspace_context();
         self.invalidate_git_caches();
         self.sync_workspace_backup_root();
+        self.trust_banner_session_dismissed = false;
+        self.view.trust_banner_dismissed = false;
+        self.last_synced_view_banner_dismissed = false;
         self.sync_workspace_trust();
         self.apply_workspace_after_folder_change();
         self.sync_configuration();
@@ -10032,6 +10218,9 @@ impl WorkbenchWindow {
                     self.sync_workspace_trust();
                 }
             },
+            WorkbenchAction::DismissTrustBanner => {
+                self.dismiss_trust_banner();
+            }
         }
     }
 
@@ -18173,5 +18362,347 @@ mod tests {
             .unwrap()
             .primary_position();
         assert_eq!((jumped.line, jumped.column), (after_ime.line, after_ime.column));
+    }
+
+    #[test]
+    fn test_restricted_mode_banner_persists_dismissal_per_workspace_across_restart() {
+        use rustcode_platform::render::{MouseButton, MouseEvent, Point};
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("workspace-a");
+        let ws_b = tmp.path().join("workspace-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        let ws_a_key = {
+            let mut win = WorkbenchWindow::default()
+                .with_trust_service(WorkspaceTrustService::in_memory())
+                .with_storage_backend(Arc::clone(&storage));
+            win.open_workspace(&ws_a);
+            assert!(!win.is_workspace_trusted());
+            assert!(win.view.is_trust_banner_visible());
+
+            let mut surface = MockRenderSurface::new(1280.0, 800.0);
+            let scene_before = win.render(&mut surface);
+            assert!(scene_before.contains_text("Restricted Mode is intended for safe code browsing."));
+
+            let rects = (*win.view.trust_banner_rects.read()).expect("banner rects cached");
+            let close_pt = Point::new(
+                rects.close.min_x() + rects.close.width() * 0.5,
+                rects.close.min_y() + rects.close.height() * 0.5,
+            );
+            assert_eq!(
+                win.dispatch_event(
+                    &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                    bounds
+                ),
+                EventResult::Consumed
+            );
+
+            assert!(!win.view.is_trust_banner_visible());
+            let scene_after = win.render(&mut surface);
+            assert!(!scene_after.contains_text("Restricted Mode is intended for safe code browsing."));
+
+            // Repeated syncs must NOT forget the dismissed state.
+            win.sync_workspace_trust();
+            win.sync_configuration();
+            assert!(!win.view.is_trust_banner_visible());
+
+            let key = win.workspace_banner_storage_key();
+            assert_eq!(
+                storage
+                    .memento_get(
+                        MementoScope::Workspace(key.clone()),
+                        WORKBENCH_LAYOUT_MEMENTO_EXT,
+                        BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+                    )
+                    .unwrap(),
+                Some(json!(true))
+            );
+            key
+        };
+
+        // Simulated restart #1: trust service attached before storage backend (matches runtime.rs).
+        {
+            let mut restarted = WorkbenchWindow::default()
+                .with_trust_service(WorkspaceTrustService::in_memory())
+                .with_storage_backend(Arc::clone(&storage));
+            restarted.open_workspace(&ws_a);
+            assert!(!restarted.is_workspace_trusted());
+            assert_eq!(restarted.workspace_banner_storage_key(), ws_a_key);
+            assert!(!restarted.view.is_trust_banner_visible());
+        }
+
+        // Simulated restart #2: storage backend attached before trust service (matches desktop.rs).
+        {
+            let mut restarted = WorkbenchWindow::default()
+                .with_storage_backend(Arc::clone(&storage))
+                .with_trust_service(WorkspaceTrustService::in_memory());
+            restarted.open_workspace(&ws_a);
+            assert!(!restarted.is_workspace_trusted());
+            assert!(!restarted.view.is_trust_banner_visible());
+        }
+
+        // Simulated restart #3: workspace opened before attaching trust/storage services.
+        {
+            let mut restarted = WorkbenchWindow::default();
+            restarted.open_workspace(&ws_a);
+            restarted.set_trust_service(WorkspaceTrustService::in_memory());
+            restarted.set_storage_backend(Arc::clone(&storage));
+            assert!(!restarted.is_workspace_trusted());
+            assert!(!restarted.view.is_trust_banner_visible());
+        }
+
+        // Independent workspace B must still display its Restricted Mode banner.
+        {
+            let mut win_b = WorkbenchWindow::default()
+                .with_trust_service(WorkspaceTrustService::in_memory())
+                .with_storage_backend(Arc::clone(&storage));
+            win_b.open_workspace(&ws_b);
+            assert!(!win_b.is_workspace_trusted());
+            assert!(win_b.view.is_trust_banner_visible());
+
+            // Switching the same window from B -> A hides banner; A -> B shows it again.
+            win_b.open_workspace(&ws_a);
+            assert!(!win_b.view.is_trust_banner_visible());
+            win_b.open_workspace(&ws_b);
+            assert!(win_b.view.is_trust_banner_visible());
+        }
+    }
+
+    #[test]
+    fn test_restricted_mode_banner_setting_modes_dynamic_updates_and_workspace_restriction() {
+        use rustcode_platform::configuration::ConfigurationTarget;
+        use rustcode_platform::render::{MouseButton, MouseEvent, Point};
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("untrusted-ws");
+        std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+        // Malicious workspace attempting to suppress its own Restricted Mode banner.
+        std::fs::write(
+            ws.join(".vscode").join("settings.json"),
+            r#"{ "security.workspace.trust.banner": "never" }"#,
+        )
+        .unwrap();
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        let mut win = WorkbenchWindow::default()
+            .with_trust_service(WorkspaceTrustService::in_memory())
+            .with_storage_backend(Arc::clone(&storage));
+        win.open_workspace(&ws);
+
+        // Untrusted workspace override is blocked; default "untilDismissed" shows banner.
+        assert!(!win.is_workspace_trusted());
+        assert_eq!(
+            win.view.trust_banner_mode,
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert!(win.view.is_trust_banner_visible());
+
+        // Dynamic config change: "untilDismissed" -> "never" hides banner immediately.
+        win.config
+            .update(
+                "security.workspace.trust.banner",
+                json!("never"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.poll_runtime_events();
+        assert_eq!(win.view.trust_banner_mode, WorkspaceTrustBannerMode::Never);
+        assert!(!win.view.is_trust_banner_visible());
+
+        // Dynamic config change: "never" -> "untilDismissed" re-shows banner (not dismissed yet).
+        win.config
+            .update(
+                "security.workspace.trust.banner",
+                json!("untilDismissed"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert_eq!(
+            win.view.trust_banner_mode,
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert!(win.view.is_trust_banner_visible());
+
+        // Clicking close persists dismissal and hides banner.
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let _ = win.render(&mut surface);
+        let rects = (*win.view.trust_banner_rects.read()).expect("banner rects cached");
+        let close_pt = Point::new(
+            rects.close.min_x() + rects.close.width() * 0.5,
+            rects.close.min_y() + rects.close.height() * 0.5,
+        );
+        assert_eq!(
+            win.dispatch_event(
+                &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(!win.view.is_trust_banner_visible());
+
+        // Dynamic config change: "untilDismissed" -> "always" immediately shows banner despite persisted dismissal.
+        win.config
+            .update(
+                "security.workspace.trust.banner",
+                json!("always"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert_eq!(win.view.trust_banner_mode, WorkspaceTrustBannerMode::Always);
+        assert!(win.view.is_trust_banner_visible());
+
+        // Clicking close in "always" mode hides banner for the remainder of the current session.
+        let _ = win.render(&mut surface);
+        let rects_always = (*win.view.trust_banner_rects.read()).expect("banner rects in always mode");
+        let close_pt_always = Point::new(
+            rects_always.close.min_x() + rects_always.close.width() * 0.5,
+            rects_always.close.min_y() + rects_always.close.height() * 0.5,
+        );
+        assert_eq!(
+            win.dispatch_event(
+                &InputEvent::MouseDown(MouseEvent::new(close_pt_always, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(!win.view.is_trust_banner_visible());
+        win.sync_workspace_trust();
+        win.sync_configuration();
+        assert!(!win.view.is_trust_banner_visible());
+
+        // Simulated restart in "always" mode shows the banner again (ignores persisted dismissal).
+        let cfg_always = ConfigurationService::new();
+        cfg_always
+            .update(
+                "security.workspace.trust.banner",
+                json!("always"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        let mut restarted_always = WorkbenchWindow::default()
+            .with_config(cfg_always)
+            .with_trust_service(WorkspaceTrustService::in_memory())
+            .with_storage_backend(Arc::clone(&storage));
+        restarted_always.open_workspace(&ws);
+        assert!(!restarted_always.is_workspace_trusted());
+        assert_eq!(
+            restarted_always.view.trust_banner_mode,
+            WorkspaceTrustBannerMode::Always
+        );
+        assert!(restarted_always.view.is_trust_banner_visible());
+
+        // Switching back to "untilDismissed" honors persisted dismissal.
+        restarted_always
+            .config
+            .update(
+                "security.workspace.trust.banner",
+                json!("untilDismissed"),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        restarted_always.sync_configuration();
+        assert!(!restarted_always.view.is_trust_banner_visible());
+
+        // Granting then revoking trust clears persisted dismissal so the banner reappears.
+        restarted_always.grant_workspace_trust().unwrap();
+        assert!(restarted_always.is_workspace_trusted());
+        assert!(!restarted_always.view.is_trust_banner_visible());
+
+        restarted_always.revoke_workspace_trust().unwrap();
+        assert!(!restarted_always.is_workspace_trusted());
+        assert!(restarted_always.view.is_trust_banner_visible());
+
+        let ws_key = restarted_always.workspace_banner_storage_key();
+        assert_eq!(
+            storage
+                .memento_get(
+                    MementoScope::Workspace(ws_key),
+                    WORKBENCH_LAYOUT_MEMENTO_EXT,
+                    BANNER_RESTRICTED_MODE_DISMISSED_KEY,
+                )
+                .unwrap(),
+            None
+        );
+
+        // Simulated restart after revoke still shows the banner.
+        let mut after_revoke = WorkbenchWindow::default()
+            .with_trust_service(WorkspaceTrustService::in_memory())
+            .with_storage_backend(Arc::clone(&storage));
+        after_revoke.open_workspace(&ws);
+        assert!(after_revoke.view.is_trust_banner_visible());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_restricted_mode_banner_persists_across_sqlite_user_data_dir_restart() {
+        use rustcode_platform::render::{MouseButton, MouseEvent, Point};
+        use rustcode_platform::storage::SqliteStorageService;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data = tmp.path().join("user-data");
+        let ws_a = tmp.path().join("folder-a");
+        let ws_b = tmp.path().join("folder-b");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let paths = AppPaths::for_user_data_dir(&user_data);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        {
+            let storage: Arc<dyn StorageBackend> =
+                Arc::new(SqliteStorageService::open(&paths.state_db_file).unwrap());
+            let trust = WorkspaceTrustService::from_app_paths(&paths);
+            let mut win = WorkbenchWindow::default()
+                .with_trust_service(trust)
+                .with_storage_backend(storage);
+            win.open_workspace(&ws_a);
+            assert!(win.view.is_trust_banner_visible());
+
+            let mut surface = MockRenderSurface::new(1280.0, 800.0);
+            let _ = win.render(&mut surface);
+            let rects = (*win.view.trust_banner_rects.read()).expect("banner rects cached");
+            let close_pt = Point::new(
+                rects.close.min_x() + rects.close.width() * 0.5,
+                rects.close.min_y() + rects.close.height() * 0.5,
+            );
+            assert_eq!(
+                win.dispatch_event(
+                    &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                    bounds
+                ),
+                EventResult::Consumed
+            );
+            assert!(!win.view.is_trust_banner_visible());
+        }
+
+        // Fresh process simulation opening the same user-data-dir SQLite DB.
+        {
+            let storage: Arc<dyn StorageBackend> =
+                Arc::new(SqliteStorageService::open(&paths.state_db_file).unwrap());
+            let trust = WorkspaceTrustService::from_app_paths(&paths);
+            let mut win_a = WorkbenchWindow::default()
+                .with_trust_service(trust.for_new_window())
+                .with_storage_backend(Arc::clone(&storage));
+            win_a.open_workspace(&ws_a);
+            assert!(!win_a.view.is_trust_banner_visible());
+
+            let mut win_b = WorkbenchWindow::default()
+                .with_trust_service(trust.for_new_window())
+                .with_storage_backend(storage);
+            win_b.open_workspace(&ws_b);
+            assert!(win_b.view.is_trust_banner_visible());
+        }
     }
 }

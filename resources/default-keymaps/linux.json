@@ -117,6 +117,8 @@
   {"key":"ctrl+k ctrl+x","command":"editor.action.trimTrailingWhitespace","when":"editorTextFocus && !editorReadonly"},
   {"key":"f7","command":"editor.action.wordHighlight.next","when":"editorTextFocus && hasWordHighlights"},
   {"key":"shift+f7","command":"editor.action.wordHighlight.prev","when":"editorTextFocus && hasWordHighlights"},
+  {"key":"f7","command":"editor.action.accessibleDiffViewer.next","when":"isInDiffEditor"},
+  {"key":"shift+f7","command":"editor.action.accessibleDiffViewer.prev","when":"isInDiffEditor"},
   {"key":"alt+f5","command":"workbench.action.compareEditor.nextChange","when":"textCompareEditorVisible"},
   {"key":"shift+alt+f5","command":"workbench.action.compareEditor.previousChange","when":"textCompareEditorVisible"},
   {"key":"alt+f5","command":"workbench.action.editor.nextChange","when":"editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'"},
@@ -229,6 +231,7 @@
   {"key":"ctrl+k ctrl+b","command":"editor.action.setSelectionAnchor","when":"editorTextFocus"},
   {"key":"ctrl+k ctrl+k","command":"editor.action.selectFromAnchorToCursor","when":"editorTextFocus && selectionAnchorSet"},
   {"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"editorTextFocus && selectionAnchorSet"},
+  {"key":"escape","command":"closeAccessibleDiffViewer","when":"accessibleDiffViewerVisible"},
   {"key":"ctrl+k f12","command":"editor.action.revealDefinitionAside","when":"editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor"},
   {"key":"ctrl+shift+j","command":"workbench.action.search.toggleQueryDetails","when":"inSearchEditor || searchViewletFocus"},
   {"key":"ctrl+k e","command":"workbench.files.action.focusOpenEditorsView"}

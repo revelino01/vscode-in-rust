@@ -12,6 +12,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::accessible_viewer::{
+    render_accessible_diff_viewer, AccessibleDiffHitRegions, AccessibleDiffLine,
+    AccessibleDiffViewerState,
+};
 use super::engine::{HiddenRegion, LineHunk, MovedBlock, WordSpan};
 use super::myers::{DiffModel, DiffOpKind, DiffViewMode, InlineDiffRow, SideBySideDiffRow};
 use crate::cursor::{CursorState, Position, Selection};
@@ -96,6 +100,7 @@ struct DiffHitRegions {
     content_rect: Option<Rect>,
     last_line_height: f32,
     last_char_width: f32,
+    accessible: AccessibleDiffHitRegions,
 }
 
 pub struct DiffEditorView {
@@ -129,6 +134,8 @@ pub struct DiffEditorView {
     pub last_action: Option<DiffHunkAction>,
     /// Optional language ID override for syntax highlighting.
     pub language_id: Option<String>,
+    /// Accessible Diff Viewer (`F7` / `Shift+F7` / `Escape`) overlay state.
+    pub accessible_viewer: AccessibleDiffViewerState,
 
     original_buffer: PieceTable,
     original_cursor: CursorState,
@@ -174,6 +181,7 @@ impl DiffEditorView {
             staged_hunks: BTreeSet::new(),
             last_action: None,
             language_id: lang,
+            accessible_viewer: AccessibleDiffViewerState::new(),
             original_buffer: PieceTable::from_str(original),
             original_cursor: CursorState::new(),
             original_undo: UndoRedoStack::new(),
@@ -341,6 +349,183 @@ impl DiffEditorView {
         self.active_hunk = Some(prev);
         self.scroll_to_hunk(prev);
         Some(prev)
+    }
+
+    /// Returns `true` when the Accessible Diff Viewer overlay is currently visible.
+    pub fn is_accessible_diff_viewer_visible(&self) -> bool {
+        self.accessible_viewer.visible
+    }
+
+    /// Returns the currently focused line inside the Accessible Diff Viewer, if any.
+    pub fn accessible_diff_viewer_focused_line(&self) -> Option<&AccessibleDiffLine> {
+        self.accessible_viewer.focused_line()
+    }
+
+    /// Drain any queued interactive announcement from keyboard/mouse navigation in the
+    /// Accessible Diff Viewer.
+    pub fn take_pending_accessible_announcement(&mut self) -> Option<String> {
+        self.accessible_viewer.take_pending_live_announcement()
+    }
+
+    fn hunk_span_for_pane(hunk: &LineHunk, pane: DiffPane) -> (usize, usize) {
+        match pane {
+            DiffPane::Original => (hunk.orig_start, hunk.orig_end),
+            DiffPane::Modified => (hunk.mod_start, hunk.mod_end),
+        }
+    }
+
+    fn next_hunk_index_from_cursor(&self) -> usize {
+        if self.model.hunks.is_empty() {
+            return 0;
+        }
+        let cursor_line = match self.active_pane {
+            DiffPane::Original => self.original_cursor.primary().active.line,
+            DiffPane::Modified => self.modified_cursor.primary().active.line,
+        };
+        self.model
+            .hunks
+            .iter()
+            .position(|h| {
+                let (start, end) = Self::hunk_span_for_pane(h, self.active_pane);
+                end > cursor_line || start >= cursor_line
+            })
+            .unwrap_or(0)
+    }
+
+    fn prev_hunk_index_from_cursor(&self) -> usize {
+        let total = self.model.hunks.len();
+        if total == 0 {
+            return 0;
+        }
+        let cursor_line = match self.active_pane {
+            DiffPane::Original => self.original_cursor.primary().active.line,
+            DiffPane::Modified => self.modified_cursor.primary().active.line,
+        };
+        self.model
+            .hunks
+            .iter()
+            .rposition(|h| {
+                let (start, _) = Self::hunk_span_for_pane(h, self.active_pane);
+                start <= cursor_line
+            })
+            .unwrap_or(total - 1)
+    }
+
+    /// Open the Accessible Diff Viewer (or advance to the next difference when already open),
+    /// syncing the underlying diff viewport and returning an accessible summary announcement.
+    pub fn open_accessible_diff_viewer_next(&mut self) -> String {
+        let was_visible = self.accessible_viewer.visible;
+        self.accessible_viewer.visible = true;
+        let total = self.model.hunks.len();
+        if total == 0 {
+            self.active_hunk = None;
+            return self.accessible_viewer.rebuild_for_hunk(
+                &self.original_text,
+                &self.modified_text,
+                &self.model.hunks,
+                0,
+                true,
+            );
+        }
+        let target = if was_visible {
+            (self.accessible_viewer.current_diff_index + 1) % total
+        } else {
+            self.next_hunk_index_from_cursor()
+        };
+        self.active_hunk = Some(target);
+        self.scroll_to_hunk(target);
+        self.accessible_viewer.rebuild_for_hunk(
+            &self.original_text,
+            &self.modified_text,
+            &self.model.hunks,
+            target,
+            true,
+        )
+    }
+
+    /// Open the Accessible Diff Viewer (or move to the previous difference when already open),
+    /// syncing the underlying diff viewport and returning an accessible summary announcement.
+    pub fn open_accessible_diff_viewer_prev(&mut self) -> String {
+        let was_visible = self.accessible_viewer.visible;
+        self.accessible_viewer.visible = true;
+        let total = self.model.hunks.len();
+        if total == 0 {
+            self.active_hunk = None;
+            return self.accessible_viewer.rebuild_for_hunk(
+                &self.original_text,
+                &self.modified_text,
+                &self.model.hunks,
+                0,
+                true,
+            );
+        }
+        let target = if was_visible {
+            if self.accessible_viewer.current_diff_index == 0 {
+                total - 1
+            } else {
+                self.accessible_viewer.current_diff_index - 1
+            }
+        } else {
+            self.prev_hunk_index_from_cursor()
+        };
+        self.active_hunk = Some(target);
+        self.scroll_to_hunk(target);
+        self.accessible_viewer.rebuild_for_hunk(
+            &self.original_text,
+            &self.modified_text,
+            &self.model.hunks,
+            target,
+            true,
+        )
+    }
+
+    /// Hide the Accessible Diff Viewer overlay. Returns `true` if it was open.
+    pub fn close_accessible_diff_viewer(&mut self) -> bool {
+        self.accessible_viewer.close()
+    }
+
+    /// Move the diff editor cursor to the line currently focused in the Accessible Diff Viewer
+    /// and close the overlay.
+    pub fn jump_to_focused_accessible_diff_line(&mut self) -> bool {
+        if !self.accessible_viewer.visible {
+            return false;
+        }
+        let focused = self.accessible_viewer.focused_line().cloned();
+        let hunk_idx = self.accessible_viewer.current_diff_index;
+        let mut moved_desc: Option<String> = None;
+
+        if let Some(line) = focused {
+            if let Some(m1) = line.mod_line {
+                let target_line = m1.saturating_sub(1);
+                self.set_cursor_position(DiffPane::Modified, Position::new(target_line, 0));
+                moved_desc = Some(format!("modified line {m1}"));
+            } else if let Some(o1) = line.orig_line {
+                if let Some(hunk) = self.model.hunks.get(hunk_idx).copied() {
+                    let mod_target = hunk
+                        .mod_start
+                        .min(self.modified_buffer.line_count().saturating_sub(1));
+                    self.set_cursor_position(DiffPane::Modified, Position::new(mod_target, 0));
+                }
+                self.set_cursor_position(
+                    DiffPane::Original,
+                    Position::new(o1.saturating_sub(1), 0),
+                );
+                moved_desc = Some(format!("original line {o1}"));
+            }
+            if hunk_idx < self.model.hunks.len() {
+                self.active_hunk = Some(hunk_idx);
+                self.scroll_to_hunk(hunk_idx);
+            }
+        }
+
+        self.accessible_viewer.visible = false;
+        let msg = match moved_desc {
+            Some(loc) => format!("Closed Accessible Diff Viewer, moved to {loc}"),
+            None => "Accessible Diff Viewer closed".to_string(),
+        };
+        self.accessible_viewer.last_announcement = Some(msg.clone());
+        self.accessible_viewer.pending_live_announcement = Some(msg);
+        true
     }
 
     fn scroll_to_hunk(&mut self, hunk_idx: usize) {
@@ -696,6 +881,19 @@ impl DiffEditorView {
                 .min(self.model.hunks.len() - 1);
             self.active_hunk = Some(clamped);
         }
+        if self.accessible_viewer.visible {
+            let target_idx = self
+                .accessible_viewer
+                .current_diff_index
+                .min(self.model.hunks.len().saturating_sub(1));
+            let _ = self.accessible_viewer.rebuild_for_hunk(
+                &self.original_text,
+                &self.modified_text,
+                &self.model.hunks,
+                target_idx,
+                false,
+            );
+        }
     }
 
     fn hunk_index_for_row(&self, orig_1based: Option<usize>, mod_1based: Option<usize>) -> Option<usize> {
@@ -838,6 +1036,62 @@ impl DiffEditorView {
     }
 
     fn handle_key_event(&mut self, key: &KeyEvent) -> EventResult {
+        if self.accessible_viewer.visible {
+            if key.modifiers.alt && key.key == KeyCode::F5 {
+                if key.modifiers.shift {
+                    self.open_accessible_diff_viewer_prev();
+                } else {
+                    self.open_accessible_diff_viewer_next();
+                }
+                return EventResult::Consumed;
+            }
+            match &key.key {
+                KeyCode::ArrowUp => {
+                    self.accessible_viewer.move_focus(-1);
+                    return EventResult::Consumed;
+                }
+                KeyCode::ArrowDown => {
+                    self.accessible_viewer.move_focus(1);
+                    return EventResult::Consumed;
+                }
+                KeyCode::Home => {
+                    self.accessible_viewer.set_focus_line(0);
+                    return EventResult::Consumed;
+                }
+                KeyCode::End => {
+                    let last = self.accessible_viewer.lines.len().saturating_sub(1);
+                    self.accessible_viewer.set_focus_line(last);
+                    return EventResult::Consumed;
+                }
+                KeyCode::PageUp => {
+                    let step = self.hit_regions.read().accessible.visible_rows.max(1) as isize;
+                    self.accessible_viewer.move_focus(-step);
+                    return EventResult::Consumed;
+                }
+                KeyCode::PageDown => {
+                    let step = self.hit_regions.read().accessible.visible_rows.max(1) as isize;
+                    self.accessible_viewer.move_focus(step);
+                    return EventResult::Consumed;
+                }
+                KeyCode::Enter => {
+                    self.jump_to_focused_accessible_diff_line();
+                    return EventResult::Consumed;
+                }
+                KeyCode::Escape => {
+                    self.close_accessible_diff_viewer();
+                    return EventResult::Consumed;
+                }
+                KeyCode::Char(_)
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Tab
+                | KeyCode::Space => {
+                    return EventResult::Consumed;
+                }
+                _ => return EventResult::Ignored,
+            }
+        }
+
         // Hunk navigation: Alt+F5 / Shift+Alt+F5
         if key.modifiers.alt && key.key == KeyCode::F5 {
             if key.modifiers.shift {
@@ -1261,6 +1515,17 @@ impl View for DiffEditorView {
             }
         }
 
+        if self.accessible_viewer.visible {
+            hit.accessible = render_accessible_diff_viewer(
+                &self.accessible_viewer,
+                self.model.hunks.len(),
+                content_rect,
+                theme,
+                font,
+                scene,
+            );
+        }
+
         *self.hit_regions.write() = hit;
     }
 
@@ -1279,6 +1544,25 @@ impl View for DiffEditorView {
                 }
                 if mouse.button != MouseButton::Left {
                     return EventResult::Ignored;
+                }
+                if self.accessible_viewer.visible {
+                    let acc_hr = self.hit_regions.read().accessible.clone();
+                    if acc_hr.close_btn.is_some_and(|r| r.contains(mouse.position)) {
+                        self.close_accessible_diff_viewer();
+                        return EventResult::Consumed;
+                    }
+                    for (line_idx, rect) in &acc_hr.line_rects {
+                        if rect.contains(mouse.position) {
+                            self.accessible_viewer.set_focus_line(*line_idx);
+                            return EventResult::Consumed;
+                        }
+                    }
+                    if acc_hr
+                        .overlay_rect
+                        .is_some_and(|r| r.contains(mouse.position))
+                    {
+                        return EventResult::Consumed;
+                    }
                 }
                 let clicked_mode = self
                     .header_button_bounds
@@ -1353,6 +1637,22 @@ impl View for DiffEditorView {
                     || !bounds.contains(scroll.position)
                 {
                     return EventResult::Ignored;
+                }
+                let over_accessible_overlay = self.accessible_viewer.visible
+                    && self
+                        .hit_regions
+                        .read()
+                        .accessible
+                        .overlay_rect
+                        .is_some_and(|r| r.contains(scroll.position));
+                if over_accessible_overlay {
+                    if scroll.delta_y.is_finite() {
+                        let delta = scroll.delta_y.round() as isize;
+                        if delta != 0 {
+                            self.accessible_viewer.scroll_by(delta);
+                        }
+                    }
+                    return EventResult::Consumed;
                 }
                 let total_rows = self.visible_display_row_count();
                 let max_scroll = (total_rows as f32 - 5.0).max(0.0);
@@ -1984,7 +2284,7 @@ fn build_highlighters(
     )
 }
 
-fn render_line_number(
+pub(super) fn render_line_number(
     scene: &mut Scene,
     num: usize,
     right_edge_x: f32,
@@ -2107,7 +2407,7 @@ fn render_highlighted_line(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_toolbar_button(
+pub(super) fn draw_toolbar_button(
     scene: &mut Scene,
     rect: Rect,
     label: &str,
@@ -2513,5 +2813,238 @@ fn alpha() {
         assert_eq!(diff.active_hunk, Some(1));
         assert_eq!(diff.handle_event(&shift_alt_f5, bounds), EventResult::Consumed);
         assert_eq!(diff.active_hunk, Some(0));
+    }
+
+    #[test]
+    fn accessible_diff_viewer_navigation_wrapping_keyboard_mouse_and_rendering() {
+        use crate::diff::AccessibleDiffLineKind;
+        use rustcode_platform::render::MouseEvent;
+
+        let orig = "line1\nold_a\nold_b\nmid1\nmid2\nmid3\nmid4\nold_tail\nend\n";
+        let modi = "line1\nnew_a\nnew_b\nnew_c\nmid1\nmid2\nmid3\nmid4\nnew_tail\nend\n";
+        let mut diff = DiffEditorView::new("sample.rs", orig, modi);
+        assert_eq!(diff.hunk_count(), 2);
+        assert!(!diff.is_accessible_diff_viewer_visible());
+
+        // Opening with next selects hunk 0 and focuses the first changed line (`- old_a`).
+        let ann1 = diff.open_accessible_diff_viewer_next();
+        assert!(diff.is_accessible_diff_viewer_visible());
+        assert_eq!(diff.accessible_viewer.current_diff_index, 0);
+        assert_eq!(diff.active_hunk, Some(0));
+        assert!(ann1.contains("Difference 1 of 2"), "got: {ann1}");
+        assert!(ann1.contains("original lines 2-3"), "got: {ann1}");
+        assert!(ann1.contains("modified lines 2-4"), "got: {ann1}");
+        assert!(ann1.contains("- old_a"), "got: {ann1}");
+
+        // Unified lines include context before, `-` deleted, `+` inserted, and context after.
+        assert_eq!(
+            diff.accessible_viewer.lines[0].kind,
+            AccessibleDiffLineKind::Unchanged
+        );
+        assert_eq!(diff.accessible_viewer.lines[0].orig_line, Some(1));
+        assert_eq!(diff.accessible_viewer.lines[0].mod_line, Some(1));
+        assert_eq!(diff.accessible_viewer.focused_line_index, 1);
+        assert_eq!(
+            diff.accessible_diff_viewer_focused_line().unwrap().kind,
+            AccessibleDiffLineKind::Deleted
+        );
+        assert_eq!(
+            diff.accessible_diff_viewer_focused_line().unwrap().prefix,
+            '-'
+        );
+
+        // Next wraps 0 -> 1 -> 0; prev wraps 0 -> 1 -> 0.
+        let ann2 = diff.open_accessible_diff_viewer_next();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 1);
+        assert_eq!(diff.active_hunk, Some(1));
+        assert!(ann2.contains("Difference 2 of 2"), "got: {ann2}");
+        assert!(ann2.contains("old_tail"), "got: {ann2}");
+
+        let ann_wrap_next = diff.open_accessible_diff_viewer_next();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 0);
+        assert!(ann_wrap_next.contains("Difference 1 of 2"));
+
+        let ann_wrap_prev = diff.open_accessible_diff_viewer_prev();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 1);
+        assert!(ann_wrap_prev.contains("Difference 2 of 2"));
+
+        let ann_back_0 = diff.open_accessible_diff_viewer_prev();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 0);
+        assert!(ann_back_0.contains("Difference 1 of 2"));
+
+        // Render overlay and verify header, keyboard hint, close button, and line content.
+        let bounds = Rect::from_xywh(0.0, 0.0, 960.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        diff.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Difference 1 of 2"));
+        assert!(scene.contains_text("F7 / Shift+F7 / Esc"));
+        assert!(scene.contains_text("×"));
+        assert!(scene.contains_text("old_a"));
+        assert!(scene.contains_text("new_a"));
+
+        // Up / Down navigation updates focused_line_index & screen-reader announcements;
+        // regular typing is consumed without mutating the underlying modified text.
+        let before_text = diff.modified_text.clone();
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(diff.modified_text, before_text);
+
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(diff.accessible_viewer.focused_line_index, 0);
+        assert!(diff
+            .take_pending_accessible_announcement()
+            .unwrap()
+            .contains("unchanged"));
+
+        // Move down to `+ new_a` (index 3: [0]=line1, [1]=-old_a, [2]=-old_b, [3]=+new_a).
+        for _ in 0..3 {
+            assert_eq!(
+                diff.handle_event(
+                    &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+                    bounds,
+                ),
+                EventResult::Consumed
+            );
+        }
+        assert_eq!(diff.accessible_viewer.focused_line_index, 3);
+        let added_ann = diff.take_pending_accessible_announcement().unwrap();
+        assert!(added_ann.starts_with("+ new_a"), "got: {added_ann}");
+        assert!(added_ann.contains("added"), "got: {added_ann}");
+
+        // Enter jumps the modified cursor to `new_a` (0-based line 1) and closes the viewer.
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!diff.is_accessible_diff_viewer_visible());
+        assert_eq!(diff.active_pane, DiffPane::Modified);
+        assert_eq!(diff.modified_cursor_position(), Position::new(1, 0));
+
+        // Cursor-relative opening: placing cursor between hunks (line 5) opens hunk 1 on next
+        // and hunk 0 on prev.
+        diff.set_cursor_position(DiffPane::Modified, Position::new(5, 0));
+        diff.open_accessible_diff_viewer_next();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 1);
+        assert!(diff.close_accessible_diff_viewer());
+        assert!(!diff.close_accessible_diff_viewer());
+
+        diff.set_cursor_position(DiffPane::Modified, Position::new(5, 0));
+        diff.open_accessible_diff_viewer_prev();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 0);
+
+        // Escape closes the viewer and is consumed.
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!diff.is_accessible_diff_viewer_visible());
+
+        // Mouse click on a row focuses it; mouse click on `×` closes the overlay.
+        diff.open_accessible_diff_viewer_next();
+        assert_eq!(diff.accessible_viewer.current_diff_index, 1);
+        assert_eq!(diff.accessible_viewer.focused_line_index, 3);
+        let mut scene2 = Scene::new();
+        diff.render(bounds, &theme, &font, &mut scene2);
+        let (target_row_pt, close_pt) = {
+            let hr = diff.hit_regions.read();
+            let row_rect = hr
+                .accessible
+                .line_rects
+                .iter()
+                .find(|(idx, _)| *idx == 4)
+                .map(|(_, r)| *r)
+                .expect("line 4 rect");
+            let close_rect = hr.accessible.close_btn.expect("close button rect");
+            (
+                Point::new(
+                    row_rect.min_x() + row_rect.width() * 0.5,
+                    row_rect.min_y() + row_rect.height() * 0.5,
+                ),
+                Point::new(
+                    close_rect.min_x() + close_rect.width() * 0.5,
+                    close_rect.min_y() + close_rect.height() * 0.5,
+                ),
+            )
+        };
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(target_row_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(diff.accessible_viewer.focused_line_index, 4);
+        assert!(diff.is_accessible_diff_viewer_visible());
+
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!diff.is_accessible_diff_viewer_visible());
+    }
+
+    #[test]
+    fn accessible_diff_viewer_handles_zero_differences_gracefully() {
+        let mut diff = DiffEditorView::new("same.rs", "alpha\nbeta\n", "alpha\nbeta\n");
+        assert_eq!(diff.hunk_count(), 0);
+
+        let ann = diff.open_accessible_diff_viewer_next();
+        assert_eq!(ann, "No differences");
+        assert!(diff.is_accessible_diff_viewer_visible());
+        assert!(diff.accessible_viewer.lines.is_empty());
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 480.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        diff.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("No differences"));
+
+        // Navigation keys and Enter/Escape never panic when there are zero differences.
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(diff.open_accessible_diff_viewer_prev(), "No differences");
+        assert_eq!(
+            diff.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!diff.is_accessible_diff_viewer_visible());
     }
 }

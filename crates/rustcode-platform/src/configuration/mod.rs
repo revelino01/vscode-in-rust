@@ -257,6 +257,7 @@ impl ConfigurationService {
                     "trust": {
                         "enabled": true,
                         "startupPrompt": "once",
+                        "banner": "untilDismissed",
                         "untrustedFiles": "prompt",
                         "emptyWindow": true
                     }
@@ -2760,6 +2761,10 @@ mod tests {
             Some("once")
         );
         assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("untilDismissed")
+        );
+        assert_eq!(
             cfg.get::<String>("security.workspace.trust.untrustedFiles").as_deref(),
             Some("prompt")
         );
@@ -2784,13 +2789,18 @@ mod tests {
                 "ext.customDanger": "blocked",
                 "files.associations": { "*.rs": "rust" },
                 "editor.tabSize": 2,
-                "security.workspace.trust.enabled": false
+                "security.workspace.trust.enabled": false,
+                "security.workspace.trust.banner": "never"
             }"#,
         )
         .unwrap();
 
-        // Workspace cannot disable trust
+        // Workspace cannot disable trust or hide the Restricted Mode banner
         assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("untilDismissed")
+        );
 
         // Restricted workspace settings are ignored in Restricted Mode
         assert_ne!(
@@ -2832,8 +2842,82 @@ mod tests {
             cfg.get::<String>("ext.customDanger").as_deref(),
             Some("blocked")
         );
-        // Workspace layer STILL cannot disable security.workspace.trust.enabled
+        // Workspace layer STILL cannot disable security.workspace.trust.enabled or banner
         assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("untilDismissed")
+        );
+    }
+
+    #[test]
+    fn test_workspace_trust_banner_setting_scope_and_schema() {
+        let cfg = ConfigurationService::new();
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("untilDismissed")
+        );
+
+        // User-scoped updates apply cleanly.
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("never"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("never")
+        );
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("always"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("always")
+        );
+
+        // Untrusted workspace and folder overrides cannot change security.workspace.trust.banner.
+        cfg.set_workspace_trusted(false);
+        cfg.load_workspace_settings(r#"{ "security.workspace.trust.banner": "never" }"#)
+            .unwrap();
+        let folder = PathBuf::from("/untrusted-workspace");
+        cfg.load_folder_settings(
+            &folder,
+            r#"{ "security.workspace.trust.banner": "never" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.banner").as_deref(),
+            Some("always")
+        );
+        assert_eq!(
+            cfg.get_for_resource::<String>(
+                "security.workspace.trust.banner",
+                Some(&folder.join("src/main.rs"))
+            )
+            .as_deref(),
+            Some("always")
+        );
+
+        // Built-in schema validates allowed enum values and flags invalid ones.
+        let schemas = ConfigurationSchemaRegistry::with_builtin_schemas();
+        assert!(schemas
+            .validate_setting("security.workspace.trust.banner", &json!("always"))
+            .is_empty());
+        assert!(schemas
+            .validate_setting("security.workspace.trust.banner", &json!("untilDismissed"))
+            .is_empty());
+        assert!(schemas
+            .validate_setting("security.workspace.trust.banner", &json!("never"))
+            .is_empty());
+        assert!(schemas
+            .validate_setting("security.workspace.trust.banner", &json!("bogus"))
+            .iter()
+            .any(|d| d.code == SchemaDiagnosticCode::InvalidEnumValue));
     }
 
     #[test]

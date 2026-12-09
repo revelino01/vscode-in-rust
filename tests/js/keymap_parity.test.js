@@ -274,10 +274,13 @@ describe('default keymap parity with VS Code', () => {
         'workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup',
         'workbench.action.quickOpenNavigateNextInEditorPicker',
       ],
+      escape: ['editor.action.cancelSelectionAnchor', 'closeAccessibleDiffViewer'],
       f11: ['workbench.action.toggleFullScreen', 'workbench.action.debug.stepInto'],
       f2: ['editor.action.rename', 'renameFile'],
       f5: ['workbench.action.debug.start', 'workbench.action.debug.continue'],
       f6: ['workbench.action.focusNextPart', 'workbench.action.debug.pause'],
+      f7: ['editor.action.wordHighlight.next', 'editor.action.accessibleDiffViewer.next'],
+      'shift+f7': ['editor.action.wordHighlight.prev', 'editor.action.accessibleDiffViewer.prev'],
     };
 
     const macStandaloneShared = {
@@ -293,9 +296,12 @@ describe('default keymap parity with VS Code', () => {
       ],
       'ctrl+shift+tab': ctrlShared['ctrl+shift+tab'],
       'ctrl+tab': ctrlShared['ctrl+tab'],
+      escape: ctrlShared.escape,
       f2: ctrlShared.f2,
       f5: ctrlShared.f5,
       f6: ctrlShared.f6,
+      f7: ctrlShared.f7,
+      'shift+f7': ctrlShared['shift+f7'],
     };
 
     const macLayeredShared = {

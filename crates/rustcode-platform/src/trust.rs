@@ -27,6 +27,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static PERSIST_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Workspace-scoped storage key matching VS Code's `BANNER_RESTRICTED_MODE_DISMISSED_KEY`
+/// (`src/vs/workbench/contrib/workspace/browser/workspace.contribution.ts`).
+pub const BANNER_RESTRICTED_MODE_DISMISSED_KEY: &str =
+    "workbench.banner.restrictedMode.dismissed";
+
 // ============================================================================
 // Comprehensive Schema-Driven Restricted Settings Registry
 // ============================================================================
@@ -715,6 +720,34 @@ impl StartupPromptMode {
     }
 }
 
+/// When to show the Restricted Mode banner (`security.workspace.trust.banner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceTrustBannerMode {
+    Always,
+    #[default]
+    UntilDismissed,
+    Never,
+}
+
+impl WorkspaceTrustBannerMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::UntilDismissed,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::UntilDismissed => "untilDismissed",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// Handling of untrusted files opened outside the trusted workspace (`security.workspace.trust.untrustedFiles`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -783,6 +816,7 @@ pub struct TrustedFolderEntry {
 pub struct TrustSettings {
     pub enabled: bool,
     pub startup_prompt: StartupPromptMode,
+    pub banner: WorkspaceTrustBannerMode,
     pub untrusted_files: UntrustedFilesMode,
     pub empty_window: bool,
 }
@@ -792,6 +826,7 @@ impl Default for TrustSettings {
         Self {
             enabled: true,
             startup_prompt: StartupPromptMode::Once,
+            banner: WorkspaceTrustBannerMode::UntilDismissed,
             untrusted_files: UntrustedFilesMode::Prompt,
             empty_window: true,
         }
@@ -808,6 +843,10 @@ impl TrustSettings {
                 .get::<String>("security.workspace.trust.startupPrompt")
                 .map(|s| StartupPromptMode::from_str_lossy(&s))
                 .unwrap_or(StartupPromptMode::Once),
+            banner: config
+                .get::<String>("security.workspace.trust.banner")
+                .map(|s| WorkspaceTrustBannerMode::from_str_lossy(&s))
+                .unwrap_or(WorkspaceTrustBannerMode::UntilDismissed),
             untrusted_files: config
                 .get::<String>("security.workspace.trust.untrustedFiles")
                 .map(|s| UntrustedFilesMode::from_str_lossy(&s))
@@ -1852,6 +1891,7 @@ mod tests {
             startup_prompt: StartupPromptMode::Always,
             untrusted_files: UntrustedFilesMode::Prompt,
             empty_window: false,
+            ..TrustSettings::default()
         });
         assert!(svc.should_show_startup_prompt());
 
@@ -1864,5 +1904,104 @@ mod tests {
         });
         assert!(svc.is_workspace_trusted());
         assert!(svc.is_folder_trusted(remote_other_auth));
+    }
+
+    #[test]
+    fn test_workspace_trust_banner_mode_parsing_and_config_sync() {
+        assert_eq!(
+            WorkspaceTrustBannerMode::default(),
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy("always"),
+            WorkspaceTrustBannerMode::Always
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy(" ALWAYS "),
+            WorkspaceTrustBannerMode::Always
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy("untilDismissed"),
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy("never"),
+            WorkspaceTrustBannerMode::Never
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy("NEVER"),
+            WorkspaceTrustBannerMode::Never
+        );
+        // Invalid values safely default to UntilDismissed.
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy(""),
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert_eq!(
+            WorkspaceTrustBannerMode::from_str_lossy("sometimes"),
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+        assert_eq!(WorkspaceTrustBannerMode::Always.as_str(), "always");
+        assert_eq!(
+            WorkspaceTrustBannerMode::UntilDismissed.as_str(),
+            "untilDismissed"
+        );
+        assert_eq!(WorkspaceTrustBannerMode::Never.as_str(), "never");
+
+        let cfg = ConfigurationService::new();
+        let svc = WorkspaceTrustService::in_memory();
+        assert!(svc.is_setting_restricted("security.workspace.trust.banner"));
+        assert_eq!(
+            TrustSettings::from_config(&cfg).banner,
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("never"),
+            crate::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        svc.sync_from_config(&cfg);
+        assert_eq!(svc.settings().banner, WorkspaceTrustBannerMode::Never);
+
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("always"),
+            crate::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        svc.sync_from_config(&cfg);
+        assert_eq!(svc.settings().banner, WorkspaceTrustBannerMode::Always);
+
+        // Invalid configured value falls back cleanly to UntilDismissed.
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("not-a-valid-mode"),
+            crate::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        svc.sync_from_config(&cfg);
+        assert_eq!(
+            svc.settings().banner,
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
+
+        // Untrusted workspace cannot override security.workspace.trust.banner to "never".
+        cfg.update(
+            "security.workspace.trust.banner",
+            json!("untilDismissed"),
+            crate::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        svc.set_active_workspace(["/untrusted/repo"]);
+        svc.sync_from_config(&cfg);
+        cfg.load_workspace_settings(r#"{ "security.workspace.trust.banner": "never" }"#)
+            .unwrap();
+        svc.sync_from_config(&cfg);
+        assert_eq!(
+            svc.settings().banner,
+            WorkspaceTrustBannerMode::UntilDismissed
+        );
     }
 }

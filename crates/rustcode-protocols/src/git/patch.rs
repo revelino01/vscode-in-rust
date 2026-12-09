@@ -700,9 +700,12 @@ fn split_lines_for_staging(text: &str) -> (Vec<&str>, bool) {
 /// (in-memory editor buffer) that intersect `selected_ranges` (1-based inclusive `(start, end)`
 /// line ranges in `modified`).
 ///
-/// Matches VS Code's `applyLineChanges` (`extensions/git/src/staging.ts`):
+/// Matches VS Code's `intersectDiffWithRange` and `applyLineChanges` (`extensions/git/src/staging.ts`):
 /// - Pure insertions stage only the selected inserted lines (supporting line-level staging).
-/// - Modifications stage the modified hunk when any selected range intersects its modified lines.
+/// - Equal-length modifications (`orig_len == mod_len`) map intersected lines 1-to-1, staging
+///   only the selected modified lines while leaving unselected lines in the block original.
+/// - Unequal-length modifications (`orig_len != mod_len`) stage the entire modified hunk when
+///   any selected range intersects its modified lines.
 /// - Pure deletions stage the deletion when any selected range touches an adjacent line
 ///   (`start - 1 <= anchor <= end`, where `anchor == 0` for top-of-file deletions).
 /// - Preserves line ending style (CRLF vs LF) and trailing newline semantics.
@@ -773,20 +776,45 @@ pub fn apply_selected_line_changes(
                 }
             }
             (true, true) => {
-                // Modification: stage the hunk when any selection intersects its modified lines.
-                let mod_start_1 = h.mod_start + 1;
-                let mod_end_1 = h.mod_end;
-                let intersects = selected_ranges
-                    .iter()
-                    .any(|&(s, e)| mod_start_1 <= e && mod_end_1 >= s);
-                if intersects {
-                    out_lines.extend_from_slice(&mod_lines[h.mod_start..h.mod_end]);
-                    applied_any = true;
-                    if h.mod_end == mod_lines.len() {
-                        touched_eof = true;
+                if orig_len == mod_len {
+                    // Equal-length modification heuristic (VS Code `intersectDiffWithRange`):
+                    // map intersected modified lines 1-to-1 to their original counterparts so
+                    // only selected lines are staged.
+                    for (offset, (&orig_line, &mod_line)) in orig_lines[h.orig_start..h.orig_end]
+                        .iter()
+                        .zip(&mod_lines[h.mod_start..h.mod_end])
+                        .enumerate()
+                    {
+                        let mod_line_1based = h.mod_start + offset + 1;
+                        if is_line_selected(mod_line_1based) {
+                            out_lines.push(mod_line);
+                            if orig_line != mod_line {
+                                applied_any = true;
+                            }
+                            if mod_line_1based == mod_lines.len() {
+                                touched_eof = true;
+                            }
+                        } else {
+                            out_lines.push(orig_line);
+                        }
                     }
                 } else {
-                    out_lines.extend_from_slice(&orig_lines[h.orig_start..h.orig_end]);
+                    // Unequal-length modification: stage the entire hunk when any selection
+                    // intersects its modified lines.
+                    let mod_start_1 = h.mod_start + 1;
+                    let mod_end_1 = h.mod_end;
+                    let intersects = selected_ranges
+                        .iter()
+                        .any(|&(s, e)| mod_start_1 <= e && mod_end_1 >= s);
+                    if intersects {
+                        out_lines.extend_from_slice(&mod_lines[h.mod_start..h.mod_end]);
+                        applied_any = true;
+                        if h.mod_end == mod_lines.len() {
+                            touched_eof = true;
+                        }
+                    } else {
+                        out_lines.extend_from_slice(&orig_lines[h.orig_start..h.orig_end]);
+                    }
                 }
             }
             (false, false) => {}
@@ -933,6 +961,83 @@ mod tests {
         assert_eq!(
             apply_selected_line_changes("", "single_no_nl", &[(1, 1)]).as_deref(),
             Some("single_no_nl")
+        );
+    }
+
+    #[test]
+    fn apply_selected_line_changes_stages_only_intersected_lines_on_equal_length_modified_blocks() {
+        // 3 consecutive lines modified; cursor on middle line only stages just the middle line.
+        let original = "line1\nline2\nline3\n";
+        let modified = "LINE1\nLINE2\nLINE3\n";
+        assert_eq!(
+            apply_selected_line_changes(original, modified, &[(2, 2)]).as_deref(),
+            Some("line1\nLINE2\nline3\n")
+        );
+
+        // Surrounded by unchanged context lines: sequential line-by-line staging works cleanly.
+        let orig_ctx = "hdr\na\nb\nc\nftr\n";
+        let mod_ctx = "hdr\nA\nB\nC\nftr\n";
+        let step1 = apply_selected_line_changes(orig_ctx, mod_ctx, &[(3, 3)]).unwrap();
+        assert_eq!(step1, "hdr\na\nB\nc\nftr\n");
+        // Staging an already-staged line returns None.
+        assert_eq!(apply_selected_line_changes(&step1, mod_ctx, &[(3, 3)]), None);
+        // Staging line 2 on top of the updated staged content leaves line 4 original.
+        let step2 = apply_selected_line_changes(&step1, mod_ctx, &[(2, 2)]).unwrap();
+        assert_eq!(step2, "hdr\nA\nB\nc\nftr\n");
+
+        // Multi-cursor / disjoint selections inside the same equal-length modified block.
+        assert_eq!(
+            apply_selected_line_changes(original, modified, &[(1, 1), (3, 3)]).as_deref(),
+            Some("LINE1\nline2\nLINE3\n")
+        );
+        // Unsorted and overlapping selections do not duplicate or corrupt line offsets.
+        assert_eq!(
+            apply_selected_line_changes(original, modified, &[(3, 3), (1, 1)]).as_deref(),
+            Some("LINE1\nline2\nLINE3\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(original, modified, &[(1, 2), (2, 3)]).as_deref(),
+            Some("LINE1\nLINE2\nLINE3\n")
+        );
+
+        // Selection spanning unchanged line into part of an equal-length modified block.
+        assert_eq!(
+            apply_selected_line_changes(orig_ctx, mod_ctx, &[(1, 2)]).as_deref(),
+            Some("hdr\nA\nb\nc\nftr\n")
+        );
+
+        // Unequal-length modifications still stage the entire hunk when intersected.
+        assert_eq!(
+            apply_selected_line_changes("a\nb\nc\n", "a\nB1\nB2\nc\n", &[(2, 2)]).as_deref(),
+            Some("a\nB1\nB2\nc\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb\nc\n", "a\nB1\nB2\nc\n", &[(1, 1)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb1\nb2\nc\n", "a\nB\nc\n", &[(2, 2)]).as_deref(),
+            Some("a\nB\nc\n")
+        );
+
+        // CRLF and trailing newline semantics on equal-length modified blocks at EOF.
+        assert_eq!(
+            apply_selected_line_changes(
+                "one\r\ntwo\r\nthree",
+                "ONE\r\nTWO\r\nTHREE\r\n",
+                &[(2, 2)],
+            )
+            .as_deref(),
+            Some("one\r\nTWO\r\nthree")
+        );
+        assert_eq!(
+            apply_selected_line_changes(
+                "one\r\ntwo\r\nthree",
+                "ONE\r\nTWO\r\nTHREE\r\n",
+                &[(3, 3)],
+            )
+            .as_deref(),
+            Some("one\r\ntwo\r\nTHREE\r\n")
         );
     }
 }

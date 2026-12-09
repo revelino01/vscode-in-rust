@@ -1,6 +1,9 @@
 [
   {"key":"ctrl+f","command":"actions.find","when":"editorFocus || editorIsOpen"},
+  {"key":"escape","command":"closeAccessibleDiffViewer","when":"accessibleDiffViewerVisible"},
   {"key":"ctrl+u","command":"cursorUndo","when":"textInputFocus"},
+  {"key":"f7","command":"editor.action.accessibleDiffViewer.next","when":"isInDiffEditor"},
+  {"key":"shift+f7","command":"editor.action.accessibleDiffViewer.prev","when":"isInDiffEditor"},
   {"key":"ctrl+d","command":"editor.action.addSelectionToNextFindMatch","when":"editorFocus"},
   {"key":"ctrl+shift+k","command":"editor.action.deleteLines","when":"textInputFocus && !editorReadonly"},
   {"key":"shift+alt+f","command":"editor.action.formatDocument","when":"editorHasDocumentFormattingProvider && editorTextFocus && !editorReadonly && !inCompositeEditor"},

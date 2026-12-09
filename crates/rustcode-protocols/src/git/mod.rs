@@ -5,12 +5,13 @@ pub mod ops;
 pub mod patch;
 
 pub use ops::{
-    clone_repo, clone_repo_with_git_binary, discover_repos, parse_ahead_behind,
-    parse_git_clone_progress_line, parse_git_commit_graph, parse_git_remotes,
-    parse_git_submodules, parse_git_worktrees, GitAheadBehind, GitAskPassCredentials,
-    GitAskPassGuard, GitCloneOptions, GitCloneProgress, GitCommitOptions, GitFetchOptions,
-    GitGraphCommit, GitMergeOptions, GitPullOptions, GitPushOptions, GitRebaseOptions, GitRemote,
-    GitResetMode, GitSubmoduleEntry, GitSubmoduleStatus, GitWorktreeEntry,
+    clone_repo, clone_repo_with_git_binary, discover_repos, is_read_only_push_url,
+    parse_ahead_behind, parse_git_clone_progress_line, parse_git_commit_graph,
+    parse_git_remotes, parse_git_submodules, parse_git_worktrees, resolve_upstream_remote,
+    GitAheadBehind, GitAskPassCredentials, GitAskPassGuard, GitCloneOptions, GitCloneProgress,
+    GitCommitOptions, GitFetchOptions, GitGraphCommit, GitMergeOptions, GitPullOptions,
+    GitPushOptions, GitRebaseOptions, GitRemote, GitResetMode, GitSubmoduleEntry,
+    GitSubmoduleStatus, GitWorktreeEntry,
 };
 pub use patch::{
     apply_selected_line_changes, build_selected_lines_patch, build_single_hunk_patch,
@@ -239,6 +240,11 @@ pub trait GitBackend: Send + Sync {
 
     fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
         Ok(Vec::new())
+    }
+    /// Returns the configured remote name for `branch` (e.g. from
+    /// `git config branch.<branch>.pushRemote` or `branch.<branch>.remote`).
+    fn branch_remote(&self, _branch: &str) -> Result<Option<String>, GitError> {
+        Ok(None)
     }
     fn add_remote(&self, _name: &str, _url: &str) -> Result<(), GitError> {
         Err(GitError::CommandFailed {
@@ -839,6 +845,9 @@ struct InMemoryGitExtras {
     history_by_path: HashMap<PathBuf, Vec<CommitInfo>>,
     stages_by_path: HashMap<(PathBuf, u8), String>,
     revisions_by_path: HashMap<(String, PathBuf), String>,
+    remotes: Vec<GitRemote>,
+    ahead_behind: Option<GitAheadBehind>,
+    branch_remotes: HashMap<String, String>,
 }
 
 /// Deterministic in-memory `GitBackend` backed by `ScmRepository` for headless/unit tests.
@@ -914,6 +923,21 @@ impl InMemoryGitBackend {
             .write()
             .revisions_by_path
             .insert((rev.into(), path.as_ref().to_path_buf()), content.into());
+    }
+
+    pub fn set_remotes(&self, remotes: Vec<GitRemote>) {
+        self.extras.write().remotes = remotes;
+    }
+
+    pub fn set_ahead_behind(&self, ahead_behind: GitAheadBehind) {
+        self.extras.write().ahead_behind = Some(ahead_behind);
+    }
+
+    pub fn set_branch_remote(&self, branch: impl Into<String>, remote: impl Into<String>) {
+        self.extras
+            .write()
+            .branch_remotes
+            .insert(branch.into(), remote.into());
     }
 }
 
@@ -1307,6 +1331,27 @@ impl GitBackend for InMemoryGitBackend {
             .revisions_by_path
             .get(&(rev.to_string(), path.to_path_buf()))
             .cloned())
+    }
+
+    fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
+        Ok(self.extras.read().remotes.clone())
+    }
+
+    fn branch_remote(&self, branch: &str) -> Result<Option<String>, GitError> {
+        Ok(self.extras.read().branch_remotes.get(branch).cloned())
+    }
+
+    fn ahead_behind(
+        &self,
+        _local_rev: Option<&str>,
+        _remote_rev: Option<&str>,
+    ) -> Result<GitAheadBehind, GitError> {
+        Ok(self
+            .extras
+            .read()
+            .ahead_behind
+            .clone()
+            .unwrap_or_default())
     }
 }
 
@@ -1940,6 +1985,10 @@ impl GitBackend for GitCliBackend {
 
     fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
         GitCliBackend::list_remotes(self)
+    }
+
+    fn branch_remote(&self, branch: &str) -> Result<Option<String>, GitError> {
+        GitCliBackend::branch_remote(self, branch)
     }
 
     fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
@@ -3359,6 +3408,125 @@ mod tests {
         assert_eq!(
             backend.show_stage(new_rel, 0).unwrap().as_deref(),
             Some("first\n")
+        );
+    }
+
+    #[test]
+    fn stage_buffer_ranges_equal_length_modified_block_stages_only_selected_lines() {
+        if !git_on_path() {
+            return;
+        }
+        let temp = TempDirGuard::new("rustcode_git_equal_len_stage");
+        let dir = &temp.0;
+        let backend = GitCliBackend::init_repo(dir).unwrap();
+        run_git_helper(dir, &["config", "user.name", "RustCode Test"]);
+        run_git_helper(dir, &["config", "user.email", "test@rustcode.local"]);
+        run_git_helper(dir, &["config", "commit.gpgsign", "false"]);
+        run_git_helper(dir, &["config", "core.autocrlf", "false"]);
+
+        let file_rel = Path::new("block.rs");
+        let disk_content = "alpha\nbeta\ngamma\n";
+        std::fs::write(dir.join(file_rel), disk_content).unwrap();
+        backend.stage(file_rel).unwrap();
+        backend.commit("initial three lines").unwrap();
+
+        // Change all 3 consecutive lines in memory (disk untouched); cursor on middle line only.
+        let unsaved_buf = "ALPHA\nBETA\nGAMMA\n";
+        assert!(backend
+            .stage_buffer_ranges(file_rel, unsaved_buf, &[(2, 2)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(file_rel, 0).unwrap().as_deref(),
+            Some("alpha\nBETA\ngamma\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(file_rel)).unwrap(),
+            disk_content
+        );
+
+        // Multi-cursor staging lines 1 and 3 on a fresh 3-line equal-length modified block.
+        let multi_rel = Path::new("multi.rs");
+        std::fs::write(dir.join(multi_rel), "one\ntwo\nthree\n").unwrap();
+        backend.stage(multi_rel).unwrap();
+        backend.commit("add multi").unwrap();
+
+        assert!(backend
+            .stage_buffer_ranges(multi_rel, "ONE\nTWO\nTHREE\n", &[(1, 1), (3, 3)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(multi_rel, 0).unwrap().as_deref(),
+            Some("ONE\ntwo\nTHREE\n")
+        );
+    }
+
+    #[test]
+    fn read_only_remote_detection_and_branch_remote_resolution() {
+        if !git_on_path() {
+            return;
+        }
+        let temp = TempDirGuard::new("rustcode_git_ro_remote");
+        let bare_dir = temp.0.join("origin.git");
+        let repo_dir = temp.0.join("work");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git_helper(&bare_dir, &["init", "--bare", "-b", "main"]);
+        run_git_helper(&repo_dir, &["init", "-b", "main"]);
+        run_git_helper(&repo_dir, &["config", "user.name", "RustCode Test"]);
+        run_git_helper(&repo_dir, &["config", "user.email", "test@rustcode.local"]);
+        run_git_helper(&repo_dir, &["config", "commit.gpgsign", "false"]);
+
+        let backend = GitCliBackend::new(&repo_dir);
+        let bare_url = bare_dir.to_string_lossy().into_owned();
+        backend.add_remote("origin", &bare_url).unwrap();
+        std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        backend.stage_all().unwrap();
+        backend.commit("initial").unwrap();
+        backend.publish(Some("origin"), Some("main"), None).unwrap();
+
+        // Initially writable remote.
+        let remotes = backend.list_remotes().unwrap();
+        assert_eq!(backend.branch_remote("main").unwrap().as_deref(), Some("origin"));
+        let active_remote = resolve_upstream_remote(
+            backend.branch_remote("main").unwrap().as_deref(),
+            Some("origin/main"),
+            &remotes,
+        )
+        .expect("origin remote");
+        assert!(!active_remote.is_read_only());
+
+        // Disable pushes via `git remote set-url --push origin no_push`.
+        run_git_helper(&repo_dir, &["remote", "set-url", "--push", "origin", "no_push"]);
+        let remotes_ro = backend.list_remotes().unwrap();
+        let ro_origin = resolve_upstream_remote(
+            backend.branch_remote("main").unwrap().as_deref(),
+            Some("origin/main"),
+            &remotes_ro,
+        )
+        .expect("origin remote");
+        assert_eq!(ro_origin.push_url, "no_push");
+        assert!(ro_origin.is_read_only());
+
+        // Strictly read-only `git://` remote is detected as read-only.
+        backend
+            .add_remote("mirror", "git://example.invalid/repo.git")
+            .unwrap();
+        let remotes_with_mirror = backend.list_remotes().unwrap();
+        let mirror = remotes_with_mirror
+            .iter()
+            .find(|r| r.name == "mirror")
+            .expect("mirror remote");
+        assert!(mirror.is_read_only());
+
+        // Branch with slashes resolves configured remote via `git config branch.<branch>.remote`.
+        backend.create_branch("feature/sub/topic", true).unwrap();
+        run_git_helper(
+            &repo_dir,
+            &["config", "branch.feature/sub/topic.remote", "origin"],
+        );
+        assert_eq!(
+            backend.branch_remote("feature/sub/topic").unwrap().as_deref(),
+            Some("origin")
         );
     }
 }

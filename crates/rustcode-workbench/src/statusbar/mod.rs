@@ -133,9 +133,29 @@ impl StatusBar {
         }
     }
 
+    /// Formats the count suffix for the Git Sync status bar item, matching VS Code's
+    /// `syncLabel` (`extensions/git/src/repository.ts`):
+    /// - When `read_only_remote` is `true`, shows `"{behind}↓"` when `behind > 0`, or empty when `0`.
+    /// - When `ahead == 0 && behind == 0`, returns an empty string so only `$(sync)` is shown.
+    /// - Otherwise returns `"{behind}↓ {ahead}↑"` (number before arrow).
+    pub fn format_git_sync_label(ahead: usize, behind: usize, read_only_remote: bool) -> String {
+        if read_only_remote {
+            if behind > 0 {
+                format!("{behind}↓")
+            } else {
+                String::new()
+            }
+        } else if ahead == 0 && behind == 0 {
+            String::new()
+        } else {
+            format!("{behind}↓ {ahead}↑")
+        }
+    }
+
     /// Updates or removes the Git Sync / Publish Branch status bar item (`"workbench.status.gitSync"`).
     /// When `has_upstream` is `false`, renders `$(cloud-upload) Publish Branch` (`git.publish`);
-    /// when `syncing` is `true`, renders `$(sync~spin)`; otherwise renders `$(sync) ↓N ↑M` (`git.sync`).
+    /// when `syncing` is `true`, renders `$(sync~spin)`; when up-to-date (`ahead == 0 && behind == 0`),
+    /// renders `$(sync)`; otherwise renders `$(sync) N↓ M↑` (`git.sync`).
     pub fn set_git_sync(
         &mut self,
         active_repo: bool,
@@ -143,6 +163,20 @@ impl StatusBar {
         behind: usize,
         has_upstream: bool,
         syncing: bool,
+    ) {
+        self.set_git_sync_with_remote(active_repo, ahead, behind, has_upstream, syncing, false);
+    }
+
+    /// Updates or removes the Git Sync / Publish Branch status bar item with optional read-only
+    /// remote handling (where only incoming `{behind}↓` counts are shown).
+    pub fn set_git_sync_with_remote(
+        &mut self,
+        active_repo: bool,
+        ahead: usize,
+        behind: usize,
+        has_upstream: bool,
+        syncing: bool,
+        read_only_remote: bool,
     ) {
         if !active_repo {
             self.remove_item(STATUS_GIT_SYNC_ID);
@@ -167,13 +201,27 @@ impl StatusBar {
                 priority: 195,
             });
         } else {
-            let text = format!("$(sync) ↓{} ↑{}", behind, ahead);
+            let sync_label = Self::format_git_sync_label(ahead, behind, read_only_remote);
+            let text = if sync_label.is_empty() {
+                "$(sync)".to_string()
+            } else {
+                format!("$(sync) {sync_label}")
+            };
+            let tooltip = if read_only_remote {
+                if behind > 0 {
+                    format!("Synchronize Changes ({behind} behind)")
+                } else {
+                    "Synchronize Changes".to_string()
+                }
+            } else if ahead == 0 && behind == 0 {
+                "Synchronize Changes".to_string()
+            } else {
+                format!("Synchronize Changes ({behind} behind, {ahead} ahead)")
+            };
             self.set_item(StatusBarItem {
                 id: STATUS_GIT_SYNC_ID.to_string(),
                 text,
-                tooltip: Some(format!(
-                    "Synchronize Changes ({behind} behind, {ahead} ahead)"
-                )),
+                tooltip: Some(tooltip),
                 command: Some("git.sync".to_string()),
                 alignment: StatusBarAlignment::Left,
                 priority: 195,
@@ -345,7 +393,7 @@ impl StatusBar {
             tooltip: Some(tooltip),
             command: Some("notifications.showList".to_string()),
             alignment: StatusBarAlignment::Right,
-            priority: 10,
+            priority: i32::MIN,
         });
     }
 
@@ -441,7 +489,7 @@ impl StatusBarView {
     /// Visible items ordered visually left-to-right (left-aligned, then right-aligned).
     pub fn ordered_visible_items(&self) -> Vec<StatusBarItem> {
         let mut out: Vec<StatusBarItem> = self.model.left_items().into_iter().cloned().collect();
-        out.extend(self.model.right_items().into_iter().rev().cloned());
+        out.extend(self.model.right_items().into_iter().cloned());
         out
     }
 
@@ -568,17 +616,22 @@ impl StatusBarView {
             cur_x += w + 14.0;
         }
 
-        // Right items
+        // Right items: higher priority goes further LEFT in both alignments (VS Code parity),
+        // so we lay out lowest priority at the far right edge and step leftward, then reverse
+        // to preserve visual left-to-right order in the returned list.
         let mut right_x = bounds.max_x() - 8.0;
-        for item in self.model.right_items() {
+        let mut right_rects = Vec::new();
+        for item in self.model.right_items().into_iter().rev() {
             let mut localized = item.clone();
             localized.text = self.localized_item_text(item);
             let w = measure_label_width(&localized.text, font, item_font_size);
             right_x -= w;
             let rect = Rect::from_xywh(right_x, bounds.min_y(), w, bounds.height());
-            result.push((localized, rect));
+            right_rects.push((localized, rect));
             right_x -= 14.0;
         }
+        right_rects.reverse();
+        result.extend(right_rects);
 
         result
     }
@@ -1020,7 +1073,7 @@ mod tests {
         assert_eq!(bar.item(STATUS_NOTIFICATIONS_ID).unwrap().text, "$(bell-slash)");
 
         bar.set_git_sync(true, 2, 1, true, false);
-        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) ↓1 ↑2");
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 1↓ 2↑");
         assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().command.as_deref(), Some("git.sync"));
 
         bar.set_git_sync(true, 0, 0, false, false);
@@ -1127,5 +1180,169 @@ mod tests {
         restored.set_indentation(true, 4);
         restored.set_hidden_item_ids(persisted);
         assert!(restored.is_item_hidden(&first_id));
+    }
+
+    #[test]
+    fn test_status_bar_right_items_order_and_hit_testing() {
+        let mut bar = StatusBar::new();
+        bar.set_git_branch(Some("main"), false);
+        bar.set_git_blame(Some("Alice, 1h ago"), None);
+        bar.set_cursor_position(1, 1, 0, 0, 1);
+        bar.set_indentation(true, 4);
+        bar.set_encoding(TextEncoding::Utf8);
+        bar.set_eol(LineEnding::CrLf);
+        bar.set_language_mode("markdown", None);
+        bar.set_item(StatusBarItem {
+            id: "ext.defaultPriority".to_string(),
+            text: "Ext".to_string(),
+            tooltip: None,
+            command: Some("ext.action".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 0,
+        });
+        bar.set_notifications(0, false);
+
+        let mut view = StatusBarView::new(bar);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 578.0, 1200.0, 22.0);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // Visual left-to-right order of right-aligned items:
+        // <blame> Ln 1, Col 1 Spaces: 4 UTF-8 CRLF Markdown Ext 🔔
+        let rects = view.item_rects(bounds, &font);
+        let right_rects: Vec<(String, Rect)> = rects
+            .into_iter()
+            .filter(|(item, _)| item.alignment == StatusBarAlignment::Right)
+            .map(|(item, rect)| (item.id, rect))
+            .collect();
+        let right_ids: Vec<&str> = right_rects.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            right_ids,
+            vec![
+                STATUS_GIT_BLAME_ID,
+                STATUS_CURSOR_POSITION_ID,
+                STATUS_INDENTATION_ID,
+                STATUS_ENCODING_ID,
+                STATUS_EOL_ID,
+                STATUS_LANGUAGE_MODE_ID,
+                "ext.defaultPriority",
+                STATUS_NOTIFICATIONS_ID,
+            ]
+        );
+
+        // X coordinates strictly increase from left to right, with bell at the far right edge
+        for pair in right_rects.windows(2) {
+            assert!(
+                pair[0].1.max_x() < pair[1].1.min_x(),
+                "expected {} ({:?}) to be left of {} ({:?})",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+        let bell_rect = right_rects.last().unwrap().1;
+        assert!(
+            (bell_rect.max_x() - (bounds.max_x() - 8.0)).abs() < 0.01,
+            "notifications bell should sit at the far right edge"
+        );
+
+        // ordered_visible_items() matches visual left-to-right order (left group, then right group)
+        let ordered_ids: Vec<String> = view
+            .ordered_visible_items()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                STATUS_GIT_BRANCH_ID.to_string(),
+                STATUS_GIT_BLAME_ID.to_string(),
+                STATUS_CURSOR_POSITION_ID.to_string(),
+                STATUS_INDENTATION_ID.to_string(),
+                STATUS_ENCODING_ID.to_string(),
+                STATUS_EOL_ID.to_string(),
+                STATUS_LANGUAGE_MODE_ID.to_string(),
+                "ext.defaultPriority".to_string(),
+                STATUS_NOTIFICATIONS_ID.to_string(),
+            ]
+        );
+
+        // Click hit-testing matches rendered rects for right-side items
+        let expected_commands = [
+            (STATUS_GIT_BLAME_ID, "git.toggleInlineBlame"),
+            (STATUS_CURSOR_POSITION_ID, "workbench.action.gotoLine"),
+            (STATUS_INDENTATION_ID, "editor.action.changeIndentation"),
+            (STATUS_ENCODING_ID, "workbench.action.editor.changeEncoding"),
+            (STATUS_EOL_ID, "workbench.action.editor.changeEOL"),
+            (
+                STATUS_LANGUAGE_MODE_ID,
+                "workbench.action.editor.changeLanguageMode",
+            ),
+            ("ext.defaultPriority", "ext.action"),
+            (STATUS_NOTIFICATIONS_ID, "notifications.showList"),
+        ];
+        for (id, expected_cmd) in expected_commands {
+            let rect = right_rects.iter().find(|(rid, _)| rid == id).unwrap().1;
+            view.close_overlays();
+            view.last_action = None;
+            let click = InputEvent::MouseDown(MouseEvent::new(
+                Point::new(rect.min_x() + rect.width() * 0.5, rect.min_y() + 10.0),
+                MouseButton::Left,
+            ));
+            assert_eq!(view.handle_event(&click, bounds), EventResult::Consumed);
+            assert_eq!(
+                view.last_action,
+                Some(StatusBarAction::ExecuteCommand(expected_cmd.to_string())),
+                "clicking status bar item {id} should invoke {expected_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_status_bar_git_sync_label_formatting() {
+        let mut bar = StatusBar::new();
+
+        // Up to date (0 behind, 0 ahead) -> omit counts entirely
+        bar.set_git_sync(true, 0, 0, true, false);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync)");
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().tooltip.as_deref(),
+            Some("Synchronize Changes")
+        );
+
+        // Ahead and behind -> number before arrow: {behind}↓ {ahead}↑
+        bar.set_git_sync(true, 3, 2, true, false);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 2↓ 3↑");
+
+        // Only ahead
+        bar.set_git_sync(true, 4, 0, true, false);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 0↓ 4↑");
+
+        // Only behind
+        bar.set_git_sync(true, 0, 5, true, false);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 5↓ 0↑");
+
+        // Read-only remote: omits ahead, shows only {behind}↓ or empty when behind == 0
+        bar.set_git_sync_with_remote(true, 3, 0, true, false, true);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync)");
+
+        bar.set_git_sync_with_remote(true, 3, 2, true, false, true);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) 2↓");
+
+        // Syncing & no upstream & inactive repo
+        bar.set_git_sync(true, 1, 1, true, true);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync~spin)");
+
+        bar.set_git_sync(true, 0, 0, false, false);
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().text,
+            "$(cloud-upload) Publish Branch"
+        );
+
+        bar.set_git_sync(false, 0, 0, true, false);
+        assert!(bar.item(STATUS_GIT_SYNC_ID).is_none());
     }
 }

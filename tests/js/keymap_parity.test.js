@@ -254,9 +254,18 @@ describe('default keymap parity with VS Code', () => {
     // 2. Complete audited shared-key precedence table (catches regressions on bindings outside
     //    the compact vscode-keybindings-<os>.json fixture subset, and rejects unaudited additions).
     const ctrlShared = {
+      'alt+f5': ['workbench.action.compareEditor.nextChange', 'workbench.action.editor.nextChange'],
+      'alt+shift+f5': [
+        'workbench.action.compareEditor.previousChange',
+        'workbench.action.editor.previousChange',
+      ],
       'ctrl+k ctrl+r': ['workbench.action.keybindingsReference', 'git.revertSelectedRanges'],
       'ctrl+k shift+enter': ['workbench.action.pinEditor', 'workbench.action.unpinEditor'],
-      'ctrl+shift+.': ['editor.action.inPlaceReplace.down', 'breadcrumbs.focusAndSelect'],
+      'ctrl+shift+.': [
+        'editor.action.inPlaceReplace.down',
+        'breadcrumbs.focusAndSelect',
+        'breadcrumbs.toggleToOn',
+      ],
       'ctrl+shift+tab': [
         'workbench.action.quickOpenLeastRecentlyUsedEditorInGroup',
         'workbench.action.quickOpenNavigatePreviousInEditorPicker',
@@ -269,22 +278,24 @@ describe('default keymap parity with VS Code', () => {
       f2: ['editor.action.rename', 'renameFile'],
       f5: ['workbench.action.debug.start', 'workbench.action.debug.continue'],
       f6: ['workbench.action.focusNextPart', 'workbench.action.debug.pause'],
-      f7: ['editor.action.wordHighlight.next', 'workbench.action.compareEditor.nextChange'],
-      'shift+f7': ['editor.action.wordHighlight.prev', 'workbench.action.compareEditor.previousChange'],
     };
 
     const macStandaloneShared = {
+      'alt+f5': ctrlShared['alt+f5'],
+      'alt+shift+f5': ctrlShared['alt+shift+f5'],
       'cmd+\\': ['workbench.action.splitEditor', 'workbench.action.terminal.split'],
       'cmd+k cmd+r': ['workbench.action.keybindingsReference', 'git.revertSelectedRanges'],
       'cmd+k shift+enter': ['workbench.action.pinEditor', 'workbench.action.unpinEditor'],
-      'cmd+shift+.': ['editor.action.inPlaceReplace.down', 'breadcrumbs.focusAndSelect'],
+      'cmd+shift+.': [
+        'editor.action.inPlaceReplace.down',
+        'breadcrumbs.focusAndSelect',
+        'breadcrumbs.toggleToOn',
+      ],
       'ctrl+shift+tab': ctrlShared['ctrl+shift+tab'],
       'ctrl+tab': ctrlShared['ctrl+tab'],
       f2: ctrlShared.f2,
       f5: ctrlShared.f5,
       f6: ctrlShared.f6,
-      f7: ctrlShared.f7,
-      'shift+f7': ctrlShared['shift+f7'],
     };
 
     const macLayeredShared = {

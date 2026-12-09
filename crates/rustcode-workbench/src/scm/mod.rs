@@ -881,6 +881,24 @@ impl ScmView {
         Ok(())
     }
 
+    /// Stage changes from an in-memory editor buffer (`buffer_text`) intersecting
+    /// `selected_ranges` (1-based inclusive `(start_line, end_line)`) directly into the Git index.
+    /// Returns `Ok(true)` when staged, or `Ok(false)` when no changes intersected the selection.
+    pub fn stage_buffer_ranges(
+        &mut self,
+        path: &Path,
+        buffer_text: &str,
+        selected_ranges: &[(usize, usize)],
+    ) -> Result<bool, GitError> {
+        let backend = self.require_backend()?;
+        let staged = backend.stage_buffer_ranges(path, buffer_text, selected_ranges)?;
+        if staged {
+            self.refresh_from_git()?;
+            self.status_message = None;
+        }
+        Ok(staged)
+    }
+
     /// Unstage selected 1-based line numbers in `path`.
     pub fn unstage_lines(&mut self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
         let backend = self.require_backend()?;

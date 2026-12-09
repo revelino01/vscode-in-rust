@@ -1126,6 +1126,56 @@ fn row_indent(depth: usize) -> f32 {
     }
 }
 
+const CONTRIB_CHEVRON_WIDTH: f32 = 16.0;
+const CONTRIB_CHECKBOX_SIZE: f32 = 14.0;
+const CONTRIB_CHECKBOX_GAP: f32 = 6.0;
+
+struct ContribItemRowLayout {
+    chevron_rect: Rect,
+    checkbox_rect: Option<Rect>,
+    checkbox_hit_rect: Option<Rect>,
+    label_x: f32,
+}
+
+fn layout_contrib_item_row(
+    item_rect: Rect,
+    depth: usize,
+    has_checkbox: bool,
+) -> ContribItemRowLayout {
+    let max_indent = (item_rect.width() - 48.0).max(0.0);
+    let indent_x = (item_rect.min_x() + (8.0 + depth as f32 * 14.0).min(max_indent))
+        .min(item_rect.max_x());
+    let chevron_rect = Rect::from_xywh(
+        indent_x,
+        item_rect.min_y(),
+        CONTRIB_CHEVRON_WIDTH.min((item_rect.max_x() - indent_x).max(0.0)),
+        item_rect.height(),
+    )
+    .clamp_to_bounds(item_rect);
+    let mut cursor_x = (indent_x + CONTRIB_CHEVRON_WIDTH).min(item_rect.max_x());
+    let (checkbox_rect, checkbox_hit_rect) = if has_checkbox {
+        let side = CONTRIB_CHECKBOX_SIZE
+            .min((item_rect.height() - 4.0).max(0.0))
+            .min((item_rect.max_x() - cursor_x).max(0.0));
+        let cb_y = item_rect.min_y() + ((item_rect.height() - side) * 0.5).max(0.0);
+        let box_rect = Rect::from_xywh(cursor_x, cb_y, side, side).clamp_to_bounds(item_rect);
+        let hit_min_x = (cursor_x - 2.0).max(item_rect.min_x());
+        let hit_w = (side + 4.0).min((item_rect.max_x() - hit_min_x).max(0.0));
+        let hit_rect = Rect::from_xywh(hit_min_x, item_rect.min_y(), hit_w, item_rect.height())
+            .clamp_to_bounds(item_rect);
+        cursor_x = (cursor_x + side + CONTRIB_CHECKBOX_GAP).min(item_rect.max_x());
+        (Some(box_rect), Some(hit_rect))
+    } else {
+        (None, None)
+    };
+    ContribItemRowLayout {
+        chevron_rect,
+        checkbox_rect,
+        checkbox_hit_rect,
+        label_x: cursor_x,
+    }
+}
+
 pub const TIMELINE_BUILTIN_VIEW_ID: &str = "__builtin__.timeline";
 pub const OUTLINE_BUILTIN_VIEW_ID: &str = "__builtin__.outline";
 
@@ -1144,7 +1194,7 @@ pub struct TimelineSectionState {
 impl Default for TimelineSectionState {
     fn default() -> Self {
         Self {
-            collapsed: false,
+            collapsed: true,
             file_path: None,
             commits: Vec::new(),
             selected_hash: None,
@@ -1684,12 +1734,12 @@ impl FileExplorerView {
             file_nesting: Vec::new(),
             clipboard: None,
             open_editors: RwLock::new(Vec::new()),
-            show_open_editors: true,
+            show_open_editors: false,
             open_editors_collapsed: false,
             open_editors_focused: false,
             selected_open_editor_index: None,
             show_folders: true,
-            show_outline: false,
+            show_outline: true,
             show_timeline: true,
         }
     }
@@ -3083,33 +3133,72 @@ impl FileExplorerView {
             ));
         }
 
+        const COLLAPSED_SECTION_H: f32 = 24.0;
         let (file_tree_rect, contrib_rects) = if contrib_snapshots.is_empty() {
             (body_rect, Vec::new())
         } else {
-            let file_desired = (all_file_rows.len().max(1) as f32) * row_h;
-            let contrib_desired: Vec<f32> = contrib_snapshots
+            let file_desired = if self.show_folders {
+                (all_file_rows.len().max(1) as f32) * row_h
+            } else {
+                0.0
+            };
+            let contrib_desired: Vec<(bool, f32)> = contrib_snapshots
                 .iter()
                 .map(|(_, _, collapsed, _, items, welcome)| {
                     if *collapsed {
-                        24.0
+                        (true, COLLAPSED_SECTION_H)
                     } else {
                         let rows = items.len().max(welcome.len()).max(1);
-                        24.0 + (rows as f32) * row_h + 6.0
+                        (false, COLLAPSED_SECTION_H + (rows as f32) * row_h + 6.0)
                     }
                 })
                 .collect();
-            let contrib_sum: f32 = contrib_desired.iter().sum();
+            let collapsed_sum: f32 = contrib_desired
+                .iter()
+                .filter(|(collapsed, _)| *collapsed)
+                .map(|(_, h)| *h)
+                .sum();
+            let expanded_count = contrib_desired
+                .iter()
+                .filter(|(collapsed, _)| !*collapsed)
+                .count();
+            let expanded_sum: f32 = contrib_desired
+                .iter()
+                .filter(|(collapsed, _)| !*collapsed)
+                .map(|(_, h)| *h)
+                .sum();
+            let contrib_sum = collapsed_sum + expanded_sum;
             let total_h = body_rect.height();
 
-            let (file_h, sec_heights) = if file_desired + contrib_sum <= total_h {
-                (file_desired, contrib_desired)
+            let (file_h, sec_heights): (f32, Vec<f32>) = if expanded_count == 0 {
+                let fh = if self.show_folders {
+                    (total_h - collapsed_sum).max(0.0)
+                } else {
+                    0.0
+                };
+                let heights = contrib_desired.iter().map(|(_, h)| *h).collect();
+                (fh, heights)
+            } else if file_desired + contrib_sum <= total_h {
+                let heights = contrib_desired.iter().map(|(_, h)| *h).collect();
+                (file_desired, heights)
             } else {
-                let fh = (total_h * 0.45)
-                    .min(file_desired)
-                    .max((total_h * 0.25).min(total_h));
-                let rem = (total_h - fh).max(0.0);
-                let per = rem / contrib_snapshots.len() as f32;
-                (fh, vec![per; contrib_snapshots.len()])
+                let avail = (total_h - collapsed_sum).max(0.0);
+                let fh = if self.show_folders {
+                    let min_file_h = (avail * 0.25).min(avail);
+                    let exp_alloc = expanded_sum.min(avail * 0.55);
+                    (avail - exp_alloc)
+                        .min(file_desired)
+                        .max(min_file_h.min(file_desired))
+                } else {
+                    0.0
+                };
+                let rem_exp = (avail - fh).max(0.0);
+                let per_exp = rem_exp / expanded_count as f32;
+                let heights = contrib_desired
+                    .iter()
+                    .map(|(collapsed, h)| if *collapsed { *h } else { per_exp })
+                    .collect();
+                (fh, heights)
             };
 
             let ft_rect = Rect::from_xywh(
@@ -3500,7 +3589,7 @@ impl View for FileExplorerView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        self.localizer.t("explorer.title", "EXPLORER"),
+                        self.localizer.t("explorer.title", "EXPLORER").to_uppercase(),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
@@ -3521,9 +3610,13 @@ impl View for FileExplorerView {
                 "chevron-down"
             };
             let header = layout.open_header_rect;
+            let open_editors_title = self
+                .localizer
+                .t("explorer.openEditors", "Open Editors")
+                .to_uppercase();
             let _ = push_label_glyph_runs(
                 scene,
-                &format!("$({chevron}) Open Editors"),
+                &format!("$({chevron}) {open_editors_title}"),
                 Point::new(header.min_x() + 4.0, header.min_y() + 2.0),
                 header,
                 font,
@@ -4088,8 +4181,20 @@ impl View for FileExplorerView {
                     .with_font_metrics(font),
                 );
             }
+            let is_section_header = row.depth == 0;
+            let display_name = if is_section_header {
+                row.name.to_uppercase()
+            } else {
+                row.name.clone()
+            };
             let label_w = font
-                .text_width(&row.name)
+                .measure_styled_text(
+                    &display_name,
+                    &font.font_family,
+                    font.font_size,
+                    is_section_header,
+                    false,
+                )
                 .min((row_rect.max_x() - label_x).max(0.0));
             let text_rect = Rect::from_xywh(
                 label_x,
@@ -4100,7 +4205,7 @@ impl View for FileExplorerView {
             .clamp_to_bounds(row_rect);
             scene.push_finite_text(
                 GlyphRun::new(
-                    row.name.clone(),
+                    display_name,
                     Point::new(label_x, row_rect.min_y()),
                     text_rect,
                     label_color,
@@ -4108,7 +4213,7 @@ impl View for FileExplorerView {
                 )
                 .with_font_metrics(font)
                 // The workspace folder is a section header.
-                .with_style(row.depth == 0, false, false),
+                .with_style(is_section_header, false, false),
             );
             if sticky {
                 scene.pop_clip();
@@ -4153,16 +4258,20 @@ impl View for FileExplorerView {
                         .with_background(theme.tab_inactive_bg)
                         .with_border_edges(theme.sidebar_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
                 );
-                let chevron = if sec.collapsed { "> " } else { "v " };
-                let header_label = format!("{}{}", chevron, sec.view_name);
-                let hx = (sec.header_rect.min_x() + 8.0).min(sec.header_rect.max_x());
+                let chevron = if sec.collapsed {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                };
+                let header_label = format!("$({chevron}) {}", sec.view_name.to_uppercase());
+                let hx = (sec.header_rect.min_x() + 4.0).min(sec.header_rect.max_x());
                 let hy = sec.header_rect.min_y()
                     + ((sec.header_rect.height() - font.line_height) * 0.5).max(0.0);
                 let hr = Rect::from_xywh(
                     hx,
-                    hy,
+                    sec.header_rect.min_y(),
                     (sec.header_rect.max_x() - hx - 4.0).max(0.0),
-                    font.line_height.min(sec.header_rect.height()),
+                    sec.header_rect.height(),
                 )
                 .clamp_to_bounds(sec.header_rect);
                 let _ = push_label_glyph_runs(
@@ -4173,7 +4282,7 @@ impl View for FileExplorerView {
                     font,
                     font.font_size * 0.85,
                     theme.sidebar_header_fg,
-                    false,
+                    true,
                     false,
                     false,
                 );
@@ -4191,41 +4300,90 @@ impl View for FileExplorerView {
                         Quad::new(item_rect).with_background(theme.list_active_selection_bg),
                     );
                 }
-                let max_indent = (item_rect.width() - 48.0).max(0.0);
-                let indent_x = (item_rect.min_x() + (8.0 + depth as f32 * 14.0).min(max_indent))
-                    .min(item_rect.max_x());
-                let prefix = match node.collapsible_state {
-                    TreeItemCollapsibleState::None => "  ",
-                    _ if is_expanded => "v ",
-                    _ => "> ",
-                };
-                let cb_prefix = match &node.checkbox_state {
-                    Some(cb) if cb.state != 0 => "[x] ",
-                    Some(_) => "[ ] ",
-                    None => "",
-                };
-                let full_label = format!("{}{}{}", prefix, cb_prefix, node.label);
-                let lw = measure_label_width(&full_label, font, font.font_size)
-                    .min((item_rect.max_x() - indent_x).max(0.0));
-                let lr = Rect::from_xywh(
-                    indent_x,
-                    item_rect.min_y(),
-                    lw,
-                    font.line_height.min(item_rect.height()),
-                )
-                .clamp_to_bounds(item_rect);
-                let _ = push_label_glyph_runs(
-                    scene,
-                    &full_label,
-                    Point::new(indent_x, item_rect.min_y()),
-                    lr,
-                    font,
-                    font.font_size,
-                    theme.sidebar_fg,
-                    false,
-                    false,
-                    false,
-                );
+                let row_layout =
+                    layout_contrib_item_row(item_rect, depth, node.checkbox_state.is_some());
+                let text_y =
+                    item_rect.min_y() + ((item_rect.height() - font.line_height) * 0.5).max(0.0);
+                if node.collapsible_state != TreeItemCollapsibleState::None
+                    && row_layout.chevron_rect.width() > 0.0
+                {
+                    let chevron = if is_expanded {
+                        "$(chevron-down)"
+                    } else {
+                        "$(chevron-right)"
+                    };
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        chevron,
+                        Point::new(row_layout.chevron_rect.min_x(), text_y),
+                        row_layout.chevron_rect,
+                        font,
+                        font.font_size,
+                        theme.sidebar_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                if let (Some(cb), Some(box_rect)) = (&node.checkbox_state, row_layout.checkbox_rect)
+                {
+                    if box_rect.width() > 2.0 && box_rect.height() > 2.0 {
+                        scene.push_finite_quad(
+                            Quad::new(box_rect)
+                                .with_background(theme.chrome.checkbox_bg)
+                                .with_border(theme.chrome.checkbox_border, 1.0)
+                                .with_corner_radius(3.0),
+                        );
+                        if cb.state != 0 {
+                            let check_size = (box_rect.height() - 2.0).max(8.0);
+                            let check_w = measure_label_width("$(check)", font, check_size);
+                            let check_x =
+                                box_rect.min_x() + ((box_rect.width() - check_w) * 0.5).max(0.0);
+                            let check_clip = Rect::from_xywh(
+                                box_rect.min_x(),
+                                item_rect.min_y(),
+                                box_rect.width(),
+                                item_rect.height(),
+                            )
+                            .clamp_to_bounds(item_rect);
+                            let _ = push_label_glyph_runs(
+                                scene,
+                                "$(check)",
+                                Point::new(check_x, text_y),
+                                check_clip,
+                                font,
+                                check_size,
+                                theme.sidebar_fg,
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                }
+                let lw = measure_label_width(&node.label, font, font.font_size)
+                    .min((item_rect.max_x() - row_layout.label_x).max(0.0));
+                if lw > 0.0 {
+                    let lr = Rect::from_xywh(
+                        row_layout.label_x,
+                        item_rect.min_y(),
+                        lw,
+                        item_rect.height(),
+                    )
+                    .clamp_to_bounds(item_rect);
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        &node.label,
+                        Point::new(row_layout.label_x, text_y),
+                        lr,
+                        font,
+                        font.font_size,
+                        theme.sidebar_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
             }
             // Render viewsWelcome Markdown text & clickable action buttons when tree is empty
             for (wline, wrect) in sec.welcome_lines {
@@ -4507,14 +4665,11 @@ impl View for FileExplorerView {
                         if item_rect.contains(mouse.position) {
                             // Hit-test contributed TreeView checkbox hitbox first
                             if node.checkbox_state.is_some() {
-                                let max_indent = (item_rect.width() - 48.0).max(0.0);
-                                let indent_x = (item_rect.min_x()
-                                    + (8.0 + *depth as f32 * 14.0).min(max_indent))
-                                .min(item_rect.max_x());
-                                let prefix_w = font.text_width("v ");
-                                let cb_min_x = indent_x + prefix_w;
-                                let cb_max_x = cb_min_x + font.text_width("[x] ") + 4.0;
-                                if mouse.position.x >= cb_min_x && mouse.position.x <= cb_max_x {
+                                let row_layout = layout_contrib_item_row(*item_rect, *depth, true);
+                                if row_layout
+                                    .checkbox_hit_rect
+                                    .is_some_and(|r| r.contains(mouse.position))
+                                {
                                     {
                                         let mut guard = self.contributed_trees.write();
                                         if let Some(view) = guard.views.get_mut(&sec.view_id) {
@@ -5736,7 +5891,13 @@ mod tests {
 
     #[test]
     fn test_explorer_timeline_renders_and_emits_select_commit() {
+        use rustcode_platform::render::{codicon, CODICON_FONT_FAMILY};
+
         let mut view = FileExplorerView::default();
+        assert!(
+            view.timeline.collapsed,
+            "Timeline must start collapsed by default"
+        );
         let file = PathBuf::from("/repo/src/lib.rs");
         view.set_timeline(
             Some(file.clone()),
@@ -5759,10 +5920,50 @@ mod tests {
         let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 600.0);
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();
+        let chevron_right = codicon("chevron-right").unwrap().to_string();
+        let chevron_down = codicon("chevron-down").unwrap().to_string();
+
+        // Collapsed by default: uses codicon chevron-right (no ASCII "> " / "v ") and hides items
+        let mut collapsed_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut collapsed_scene);
+        assert!(collapsed_scene.contains_text("TIMELINE"));
+        assert!(!collapsed_scene.contains_text("v TIMELINE"));
+        assert!(!collapsed_scene.contains_text("> TIMELINE"));
+        assert!(!collapsed_scene.contains_text("feat: add timeline"));
+        assert!(collapsed_scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == chevron_right && r.font_family == CODICON_FONT_FAMILY));
+
+        // Clicking TIMELINE header expands it
+        let collapsed_layout = view.compute_layout(bounds, &font);
+        let collapsed_sec = collapsed_layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == TIMELINE_BUILTIN_VIEW_ID)
+            .unwrap();
+        let hdr_pt = Point::new(
+            collapsed_sec.header_rect.min_x() + 10.0,
+            collapsed_sec.header_rect.min_y() + 10.0,
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(hdr_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(!view.timeline.collapsed);
+
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("v TIMELINE"));
+        assert!(scene.contains_text("TIMELINE"));
+        assert!(!scene.contains_text("v TIMELINE"));
         assert!(scene.contains_text("feat: add timeline"));
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == chevron_down && r.font_family == CODICON_FONT_FAMILY));
 
         let layout = view.compute_layout(bounds, &font);
         let sec = layout
@@ -5867,11 +6068,13 @@ mod tests {
             "expected >= 3 SVG ImageQuads for root folder, src folder, and main.rs, got {}",
             scene.images().len()
         );
-        // `hidesExplorerArrows: true` suppresses folder chevron glyphs on tree rows.
-        assert!(!scene
-            .glyph_runs()
-            .iter()
-            .any(|r| r.text == "\u{eab4}" || r.text == "\u{eab6}"));
+        // `hidesExplorerArrows: true` suppresses folder chevron glyphs on file tree rows
+        // (while collapsed pane section headers such as OUTLINE below the tree keep their chevrons).
+        let layout = view.compute_layout(bounds, &font);
+        assert!(!scene.glyph_runs().iter().any(|r| {
+            r.bounds.min_y() < layout.file_tree_rect.max_y()
+                && (r.text == "\u{eab4}" || r.text == "\u{eab6}")
+        }));
         // Modified file name uses theme.git.modified color.
         assert!(scene
             .glyph_runs()
@@ -6556,5 +6759,423 @@ mod tests {
         assert_eq!(mock_trash.trashed_paths().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_default_section_visibility_and_collapse() {
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/ws/vscode-in-rust"));
+        root.children = Some(
+            (0..40)
+                .map(|i| {
+                    FileTreeNode::new_file(PathBuf::from(format!(
+                        "/ws/vscode-in-rust/file_{i}.rs"
+                    )))
+                })
+                .collect(),
+        );
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![root]);
+        explorer
+            .expanded_paths
+            .insert(PathBuf::from("/ws/vscode-in-rust"));
+
+        let mut view = FileExplorerView::new(explorer);
+        assert!(
+            !view.show_open_editors,
+            "Open Editors must be hidden by default"
+        );
+        assert!(view.show_outline, "Outline must be shown by default");
+        assert!(
+            view.outline.collapsed,
+            "Outline must be collapsed by default"
+        );
+        assert!(view.show_timeline, "Timeline must be enabled by default");
+        assert!(
+            view.timeline.collapsed,
+            "Timeline must be collapsed by default"
+        );
+
+        *view.open_editors.write() = vec![OpenEditorEntry {
+            uri: "file:///ws/vscode-in-rust/file_0.rs".to_string(),
+            name: "file_0.rs".to_string(),
+            dirty: false,
+            active: true,
+        }];
+        view.set_timeline(
+            Some(PathBuf::from("/ws/vscode-in-rust/file_0.rs")),
+            Vec::new(),
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 260.0, 320.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        let layout = view.compute_layout(bounds, &font);
+        assert_eq!(layout.open_header_rect.height(), 0.0);
+        assert!(layout.open_rows.is_empty());
+        assert!(!scene.contains_text("OPEN EDITORS"));
+        assert!(!scene.contains_text("Open Editors"));
+
+        let outline_sec = layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == OUTLINE_BUILTIN_VIEW_ID)
+            .expect("Outline section must be present by default");
+        assert!(outline_sec.collapsed);
+        assert!(outline_sec.items.is_empty());
+        assert!((outline_sec.section_rect.height() - 24.0).abs() < 0.01);
+
+        let timeline_sec = layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == TIMELINE_BUILTIN_VIEW_ID)
+            .expect("Timeline section must be present");
+        assert!(timeline_sec.collapsed);
+        assert!(timeline_sec.items.is_empty());
+        assert!((timeline_sec.section_rect.height() - 24.0).abs() < 0.01);
+
+        // Collapsed sections must not steal vertical space from an overflowing file tree.
+        let expected_tree_h: f32 = 320.0 - 28.0 - 48.0;
+        assert!(
+            (layout.file_tree_rect.height() - expected_tree_h).abs() < 0.01,
+            "expected file tree height {expected_tree_h}, got {}",
+            layout.file_tree_rect.height()
+        );
+        assert!(scene.contains_text("OUTLINE"));
+        assert!(scene.contains_text("TIMELINE"));
+    }
+
+    #[test]
+    fn test_explorer_codicon_chevrons_and_rendered_checkboxes() {
+        use rustcode_platform::render::{codicon, CODICON_FONT_FAMILY};
+        use rustcode_protocols::lsp::types::{DocumentSymbol, LspPosition, LspRange, SymbolKind};
+
+        let mut view = FileExplorerView::default();
+        view.outline.collapsed = false;
+        view.outline.set_document_symbols(vec![
+            DocumentSymbol {
+                name: "ParentStruct".to_string(),
+                detail: None,
+                kind: SymbolKind::Struct,
+                tags: None,
+                deprecated: None,
+                range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(10, 1)),
+                selection_range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 12)),
+                children: Some(vec![DocumentSymbol {
+                    name: "child_method".to_string(),
+                    detail: None,
+                    kind: SymbolKind::Method,
+                    tags: None,
+                    deprecated: None,
+                    range: LspRange::new(LspPosition::new(2, 4), LspPosition::new(5, 5)),
+                    selection_range: LspRange::new(LspPosition::new(2, 4), LspPosition::new(2, 16)),
+                    children: None,
+                }]),
+            },
+            DocumentSymbol {
+                name: "CollapsedMod".to_string(),
+                detail: None,
+                kind: SymbolKind::Module,
+                tags: None,
+                deprecated: None,
+                range: LspRange::new(LspPosition::new(12, 0), LspPosition::new(20, 1)),
+                selection_range: LspRange::new(LspPosition::new(12, 0), LspPosition::new(12, 12)),
+                children: Some(vec![DocumentSymbol {
+                    name: "inner_fn".to_string(),
+                    detail: None,
+                    kind: SymbolKind::Function,
+                    tags: None,
+                    deprecated: None,
+                    range: LspRange::new(LspPosition::new(14, 4), LspPosition::new(18, 5)),
+                    selection_range: LspRange::new(
+                        LspPosition::new(14, 4),
+                        LspPosition::new(14, 12),
+                    ),
+                    children: None,
+                }]),
+            },
+        ]);
+        let collapsed_mod_id = view.outline.symbols[1].id.clone();
+        view.outline.toggle_expanded(&collapsed_mod_id);
+
+        view.set_timeline(
+            Some(PathBuf::from("/repo/a.rs")),
+            vec![CommitInfo {
+                hash: "111aaaa".to_string(),
+                author: "Alice".to_string(),
+                message: "initial commit".to_string(),
+                timestamp: 1_700_000_000,
+            }],
+        );
+        view.timeline.collapsed = false;
+
+        {
+            let mut guard = view.contributed_trees.write();
+            let mut tv = ContributedViewState::new(ContributedViewDescriptor {
+                id: "ext.checklist".to_string(),
+                name: "Task Checklist".to_string(),
+                when: None,
+            });
+            tv.set_root_items(vec![
+                TreeItem {
+                    id: Some("g_open".to_string()),
+                    label: "OpenGroup".to_string(),
+                    description: None,
+                    tooltip: None,
+                    collapsible_state: TreeItemCollapsibleState::Expanded,
+                    command: None,
+                    resource_uri: None,
+                    context_value: None,
+                    icon_path: None,
+                    checkbox_state: None,
+                },
+                TreeItem {
+                    id: Some("g_closed".to_string()),
+                    label: "ClosedGroup".to_string(),
+                    description: None,
+                    tooltip: None,
+                    collapsible_state: TreeItemCollapsibleState::Collapsed,
+                    command: None,
+                    resource_uri: None,
+                    context_value: None,
+                    icon_path: None,
+                    checkbox_state: None,
+                },
+                TreeItem {
+                    id: Some("cb_unchecked".to_string()),
+                    label: "Run Tests".to_string(),
+                    description: None,
+                    tooltip: None,
+                    collapsible_state: TreeItemCollapsibleState::None,
+                    command: None,
+                    resource_uri: None,
+                    context_value: None,
+                    icon_path: None,
+                    checkbox_state: Some(TreeItemCheckbox {
+                        state: 0,
+                        tooltip: None,
+                    }),
+                },
+                TreeItem {
+                    id: Some("cb_checked".to_string()),
+                    label: "Build Release".to_string(),
+                    description: None,
+                    tooltip: None,
+                    collapsible_state: TreeItemCollapsibleState::None,
+                    command: None,
+                    resource_uri: None,
+                    context_value: None,
+                    icon_path: None,
+                    checkbox_state: Some(TreeItemCheckbox {
+                        state: 1,
+                        tooltip: None,
+                    }),
+                },
+            ]);
+            tv.set_child_items(
+                "g_open",
+                vec![TreeItem {
+                    id: Some("g_leaf".to_string()),
+                    label: "LeafChild".to_string(),
+                    description: None,
+                    tooltip: None,
+                    collapsible_state: TreeItemCollapsibleState::None,
+                    command: None,
+                    resource_uri: None,
+                    context_value: None,
+                    icon_path: None,
+                    checkbox_state: None,
+                }],
+            );
+            guard.order.push("ext.checklist".to_string());
+            guard.views.insert("ext.checklist".to_string(), tv);
+        }
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 800.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // No ASCII chevrons or text checkboxes anywhere in the rendered scene.
+        for run in scene.glyph_runs() {
+            assert!(
+                !run.text.contains("> ")
+                    && !run.text.contains("v ")
+                    && !run.text.contains("[x]")
+                    && !run.text.contains("[ ]"),
+                "unexpected ASCII chevron or text checkbox in glyph run: {:?}",
+                run.text
+            );
+        }
+
+        let chevron_down = codicon("chevron-down").unwrap().to_string();
+        let chevron_right = codicon("chevron-right").unwrap().to_string();
+        let check_glyph = codicon("check").unwrap().to_string();
+
+        let down_count = scene
+            .glyph_runs()
+            .iter()
+            .filter(|r| r.text == chevron_down && r.font_family == CODICON_FONT_FAMILY)
+            .count();
+        let right_count = scene
+            .glyph_runs()
+            .iter()
+            .filter(|r| r.text == chevron_right && r.font_family == CODICON_FONT_FAMILY)
+            .count();
+        assert!(
+            down_count >= 5,
+            "expected codicon chevron-down for 3 headers + 2 expanded items, got {down_count}"
+        );
+        assert!(
+            right_count >= 2,
+            "expected codicon chevron-right for 2 collapsed items, got {right_count}"
+        );
+
+        let checkbox_quads = scene
+            .quads()
+            .iter()
+            .filter(|q| {
+                q.background == Some(theme.chrome.checkbox_bg)
+                    && q.border_color == Some(theme.chrome.checkbox_border)
+            })
+            .count();
+        assert_eq!(checkbox_quads, 2, "expected 2 rendered checkbox box quads");
+
+        let check_count = scene
+            .glyph_runs()
+            .iter()
+            .filter(|r| r.text == check_glyph && r.font_family == CODICON_FONT_FAMILY)
+            .count();
+        assert_eq!(check_count, 1, "only the checked checkbox should render a checkmark");
+
+        // Clicking the rendered unchecked checkbox toggles it to Checked.
+        let layout = view.compute_layout(bounds, &font);
+        let checklist_sec = layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == "ext.checklist")
+            .unwrap();
+        let (_, depth, _, item_rect) = checklist_sec
+            .items
+            .iter()
+            .find(|(n, _, _, _)| n.node_id == "cb_unchecked")
+            .unwrap();
+        let cb_rect = layout_contrib_item_row(*item_rect, *depth, true)
+            .checkbox_rect
+            .unwrap();
+        let click_pt = Point::new(
+            cb_rect.min_x() + cb_rect.width() * 0.5,
+            cb_rect.min_y() + cb_rect.height() * 0.5,
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(click_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            view.take_extended_action(),
+            Some(ExplorerExtendedAction::ContributedCheckboxChanged {
+                view_id: "ext.checklist".to_string(),
+                element_id: "cb_unchecked".to_string(),
+                state: TreeItemCheckboxState::Checked,
+            })
+        );
+
+        let mut after_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut after_scene);
+        let after_check_count = after_scene
+            .glyph_runs()
+            .iter()
+            .filter(|r| r.text == check_glyph && r.font_family == CODICON_FONT_FAMILY)
+            .count();
+        assert_eq!(
+            after_check_count, 2,
+            "both checkboxes should render checkmarks after toggling"
+        );
+    }
+
+    #[test]
+    fn test_explorer_uppercase_section_titles_preserve_underlying_names() {
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/work/vscode-in-rust"));
+        let mut src = FileTreeNode::new_dir(PathBuf::from("/work/vscode-in-rust/src"));
+        src.children = Some(vec![FileTreeNode::new_file(PathBuf::from(
+            "/work/vscode-in-rust/src/main.rs",
+        ))]);
+        root.children = Some(vec![src]);
+
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![root]);
+        explorer
+            .expanded_paths
+            .insert(PathBuf::from("/work/vscode-in-rust"));
+        explorer
+            .expanded_paths
+            .insert(PathBuf::from("/work/vscode-in-rust/src"));
+
+        let mut view = FileExplorerView::new(explorer);
+        view.show_open_editors = true;
+        *view.open_editors.write() = vec![OpenEditorEntry {
+            uri: "file:///work/vscode-in-rust/src/main.rs".to_string(),
+            name: "main.rs".to_string(),
+            dirty: false,
+            active: true,
+        }];
+        view.set_timeline(
+            Some(PathBuf::from("/work/vscode-in-rust/src/main.rs")),
+            Vec::new(),
+        );
+        {
+            let mut guard = view.contributed_trees.write();
+            guard.order.push("ext.proj".to_string());
+            guard.views.insert(
+                "ext.proj".to_string(),
+                ContributedViewState::new(ContributedViewDescriptor {
+                    id: "ext.proj".to_string(),
+                    name: "Project Outline".to_string(),
+                    when: None,
+                }),
+            );
+        }
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("OPEN EDITORS"));
+        assert!(!scene.contains_text("Open Editors"));
+        assert!(scene.contains_text("VSCODE-IN-RUST"));
+        assert!(!scene.contains_text("vscode-in-rust"));
+        assert!(scene.contains_text("PROJECT OUTLINE"));
+        assert!(!scene.contains_text("Project Outline"));
+        assert!(scene.contains_text("OUTLINE"));
+        assert!(scene.contains_text("TIMELINE"));
+
+        // Non-header tree rows keep their original casing.
+        assert!(scene.contains_text("src"));
+        assert!(scene.contains_text("main.rs"));
+
+        // Underlying folder/path data and accessibility metadata remain unchanged.
+        let rows = view.flattened_rows();
+        assert_eq!(rows[0].name, "vscode-in-rust");
+        assert_eq!(rows[0].path, PathBuf::from("/work/vscode-in-rust"));
+        let a11y = view.accessibility_nodes(bounds, &font);
+        let file_tree = a11y
+            .iter()
+            .find(|n| n.id == "workbench.sidebar.explorer.tree")
+            .unwrap();
+        assert_eq!(file_tree.children[0].name, "vscode-in-rust");
+        let contrib_tree = a11y
+            .iter()
+            .find(|n| n.id == "workbench.sidebar.explorer.contributed.ext.proj")
+            .unwrap();
+        assert_eq!(contrib_tree.name, "Project Outline");
     }
 }

@@ -765,11 +765,11 @@ impl TitleBarView {
                         "editor.action.marker.prevInFiles",
                         "Shift+F8",
                     ),
-                    cmd("Next Change", "workbench.action.editor.nextChange", "Alt+F3"),
+                    cmd("Next Change", "workbench.action.editor.nextChange", "Alt+F5"),
                     cmd(
                         "Previous Change",
                         "workbench.action.editor.previousChange",
-                        "Shift+Alt+F3",
+                        "Shift+Alt+F5",
                     ),
                 ],
             },
@@ -2375,5 +2375,29 @@ mod tests {
         );
         assert_eq!(tb.open_menu_index, None);
         assert_eq!(tb.hovered_menu_index, None);
+    }
+
+    #[test]
+    fn test_go_menu_change_navigation_shortcuts_match_vscode() {
+        let tb = TitleBarView::new();
+        let go_menu = tb
+            .menus
+            .iter()
+            .find(|m| m.id == "Go")
+            .expect("Go menu must exist");
+        let next = go_menu
+            .items
+            .iter()
+            .find(|i| i.command_id == "workbench.action.editor.nextChange")
+            .expect("Go > Next Change item must exist");
+        let prev = go_menu
+            .items
+            .iter()
+            .find(|i| i.command_id == "workbench.action.editor.previousChange")
+            .expect("Go > Previous Change item must exist");
+        assert_eq!(next.label, "Next Change");
+        assert_eq!(next.shortcut, "Alt+F5");
+        assert_eq!(prev.label, "Previous Change");
+        assert_eq!(prev.shortcut, "Shift+Alt+F5");
     }
 }

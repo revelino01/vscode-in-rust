@@ -1224,7 +1224,7 @@ async fn treeview_loads_ext_and_renders_section_when_true() {
         .context_keys
         .set_bool("workspaceHasProjects", true);
     win.trigger_sync();
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 }
 
 #[tokio::test]
@@ -1497,13 +1497,13 @@ async fn treeview_when_false_hides_contributed_section() {
         .await;
 
     win.trigger_sync();
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 
     win.window
         .context_keys
         .set_bool("workspaceHasProjects", false);
     win.trigger_sync();
-    assert!(!win.render().contains_text("Project Outline"));
+    assert!(!win.render().contains_text("PROJECT OUTLINE"));
 }
 
 #[test]
@@ -1560,8 +1560,8 @@ fn treeview_malformed_when_clause_hides_safely() {
     win.trigger_sync();
     let scene = win.render();
     let _tree = win.accessibility_tree();
-    assert!(scene.contains_text("Valid When View"));
-    assert!(!scene.contains_text("Broken When View"));
+    assert!(scene.contains_text("VALID WHEN VIEW"));
+    assert!(!scene.contains_text("BROKEN WHEN VIEW"));
 }
 
 #[tokio::test]
@@ -1703,7 +1703,7 @@ async fn treeview_empty_get_children_renders_clean_empty_state() {
 
     let scene = win.render();
     let _tree = win.accessibility_tree();
-    assert!(scene.contains_text("Project Outline"));
+    assert!(scene.contains_text("PROJECT OUTLINE"));
 }
 
 // ============================================================================
@@ -1858,13 +1858,13 @@ async fn explorer_crud_and_contributed_treeviews() {
     assert!(!ContextKeyExpr::parse("workspaceHasProjects")
         .unwrap()
         .evaluate(&win.window.context_keys));
-    assert!(!win.render().contains_text("Project Outline"));
+    assert!(!win.render().contains_text("PROJECT OUTLINE"));
 
     win.window
         .context_keys
         .set_bool("workspaceHasProjects", true);
     win.trigger_sync();
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 
     win.window.view.focused_region = FocusedRegion::Sidebar;
     assert!(
@@ -1880,7 +1880,7 @@ async fn explorer_crud_and_contributed_treeviews() {
     win.type_text("renamed_e2e.rs");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
     assert!(ws.exists("renamed_e2e.rs") && !ws.exists("created_e2e.rs"));
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 }
 
 #[tokio::test]
@@ -2079,7 +2079,7 @@ async fn contributed_treeview_children_and_command() {
 
     let _ = win.app.commands.execute("projectOutline.refresh", None);
     assert!(cmd_ran.load(Ordering::SeqCst));
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 }
 
 #[tokio::test]
@@ -2179,7 +2179,7 @@ async fn contributed_treeview_workspace_outline() {
     assert!(!ContextKeyExpr::parse("workspaceHasProjects")
         .unwrap()
         .evaluate(&win.window.context_keys));
-    assert!(!win.render().contains_text("Project Outline"));
+    assert!(!win.render().contains_text("PROJECT OUTLINE"));
 
     win.window
         .context_keys
@@ -2191,7 +2191,7 @@ async fn contributed_treeview_workspace_outline() {
         )
         .await;
 
-    assert!(win.render().contains_text("Project Outline"));
+    assert!(win.render().contains_text("PROJECT OUTLINE"));
 
     let refreshed = Arc::new(AtomicBool::new(false));
     let refreshed_clone = Arc::clone(&refreshed);

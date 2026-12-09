@@ -13,9 +13,9 @@ pub use ops::{
     GitResetMode, GitSubmoduleEntry, GitSubmoduleStatus, GitWorktreeEntry,
 };
 pub use patch::{
-    build_selected_lines_patch, build_single_hunk_patch, extract_gutter_changes,
-    parse_unified_diff, GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitGutterChange,
-    GitGutterChangeKind,
+    apply_selected_line_changes, build_selected_lines_patch, build_single_hunk_patch,
+    extract_gutter_changes, parse_unified_diff, GitDiffFile, GitDiffHunk, GitDiffLine,
+    GitDiffLineKind, GitGutterChange, GitGutterChangeKind,
 };
 
 use parking_lot::RwLock;
@@ -480,6 +480,18 @@ pub trait GitBackend: Send + Sync {
             command: "stage_lines".to_string(),
             code: Some(1),
             stderr: "stage_lines not supported by this backend".to_string(),
+        })
+    }
+    fn stage_buffer_ranges(
+        &self,
+        _path: &Path,
+        _buffer_text: &str,
+        _selected_ranges: &[(usize, usize)],
+    ) -> Result<bool, GitError> {
+        Err(GitError::CommandFailed {
+            command: "stage_buffer_ranges".to_string(),
+            code: Some(1),
+            stderr: "stage_buffer_ranges not supported by this backend".to_string(),
         })
     }
     fn unstage_lines(&self, _path: &Path, _selected_lines: &[usize]) -> Result<(), GitError> {
@@ -2071,6 +2083,15 @@ impl GitBackend for GitCliBackend {
         GitCliBackend::stage_lines(self, path, selected_lines)
     }
 
+    fn stage_buffer_ranges(
+        &self,
+        path: &Path,
+        buffer_text: &str,
+        selected_ranges: &[(usize, usize)],
+    ) -> Result<bool, GitError> {
+        GitCliBackend::stage_buffer_ranges(self, path, buffer_text, selected_ranges)
+    }
+
     fn unstage_lines(&self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
         GitCliBackend::unstage_lines(self, path, selected_lines)
     }
@@ -3240,5 +3261,104 @@ mod tests {
         assert!(snap_clean.staged.is_empty());
         assert!(snap_clean.changes.is_empty());
         assert!(snap_clean.untracked.is_empty());
+    }
+
+    #[test]
+    fn stage_buffer_ranges_stages_unsaved_buffer_preserving_mode_and_crlf() {
+        let temp = TempDirGuard::new("rustcode_git_stage_buf_ranges");
+        let dir = &temp.0;
+        let backend = GitCliBackend::init_repo(dir).unwrap();
+        run_git_helper(dir, &["config", "user.name", "RustCode Test"]);
+        run_git_helper(dir, &["config", "user.email", "test@rustcode.local"]);
+        run_git_helper(dir, &["config", "commit.gpgsign", "false"]);
+        run_git_helper(dir, &["config", "core.autocrlf", "false"]);
+
+        // 1. Tracked LF file: stage selected unsaved edits without touching disk.
+        let code_rel = Path::new("code.rs");
+        let disk_content = "line1\nline2\nline3\nline4\n";
+        std::fs::write(dir.join(code_rel), disk_content).unwrap();
+        backend.stage(code_rel).unwrap();
+        backend.commit("init").unwrap();
+
+        let unsaved_buf = "line1_edit\nline2\nunsaved_insert\nline3\nline4_edit\n";
+        // Selecting unchanged line 2 ("line2") returns Ok(false) and leaves index unchanged.
+        assert!(!backend
+            .stage_buffer_ranges(code_rel, unsaved_buf, &[(2, 2)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(code_rel, 0).unwrap().as_deref(),
+            Some(disk_content)
+        );
+
+        // Stage ONLY the newly inserted unsaved line 3 ("unsaved_insert").
+        assert!(backend
+            .stage_buffer_ranges(code_rel, unsaved_buf, &[(3, 3)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(code_rel, 0).unwrap().as_deref(),
+            Some("line1\nline2\nunsaved_insert\nline3\nline4\n")
+        );
+        // Disk remains untouched!
+        assert_eq!(std::fs::read_to_string(dir.join(code_rel)).unwrap(), disk_content);
+
+        // Stage line 5 ("line4_edit") on top of the updated index.
+        assert!(backend
+            .stage_buffer_ranges(code_rel, unsaved_buf, &[(5, 5)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(code_rel, 0).unwrap().as_deref(),
+            Some("line1\nline2\nunsaved_insert\nline3\nline4_edit\n")
+        );
+
+        // 2. Executable file mode (100755) is preserved in the index.
+        let script_rel = Path::new("run.sh");
+        std::fs::write(dir.join(script_rel), "#!/bin/sh\necho one\necho two\n").unwrap();
+        backend.stage(script_rel).unwrap();
+        run_git_helper(dir, &["update-index", "--chmod=+x", "run.sh"]);
+        backend.commit("add exec script").unwrap();
+
+        assert!(backend
+            .stage_buffer_ranges(script_rel, "#!/bin/sh\necho ONE\necho two\n", &[(2, 2)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(script_rel, 0).unwrap().as_deref(),
+            Some("#!/bin/sh\necho ONE\necho two\n")
+        );
+        let stage_out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["ls-files", "--stage", "--", "run.sh"])
+            .output()
+            .unwrap();
+        let stage_line = String::from_utf8_lossy(&stage_out.stdout);
+        assert!(
+            stage_line.starts_with("100755 "),
+            "expected executable mode 100755 preserved, got: {stage_line}"
+        );
+
+        // 3. CRLF tracked file preserves CRLF line endings when staging partial lines from memory.
+        let crlf_rel = Path::new("crlf.txt");
+        std::fs::write(dir.join(crlf_rel), "a\r\nb\r\nc\r\n").unwrap();
+        backend.stage(crlf_rel).unwrap();
+        backend.commit("add crlf").unwrap();
+
+        assert!(backend
+            .stage_buffer_ranges(crlf_rel, "a\r\nNEW1\r\nNEW2\r\nb\r\nc\r\n", &[(2, 2)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(crlf_rel, 0).unwrap().as_deref(),
+            Some("a\r\nNEW1\r\nb\r\nc\r\n")
+        );
+
+        // 4. Untracked file stages selected lines directly into the index.
+        let new_rel = Path::new("untracked.txt");
+        std::fs::write(dir.join(new_rel), "disk_old\n").unwrap();
+        assert!(backend
+            .stage_buffer_ranges(new_rel, "first\nsecond\n", &[(1, 1)])
+            .unwrap());
+        assert_eq!(
+            backend.show_stage(new_rel, 0).unwrap().as_deref(),
+            Some("first\n")
+        );
     }
 }

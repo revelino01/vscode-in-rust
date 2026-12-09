@@ -6751,6 +6751,53 @@ impl View for EditorAreaView {
 }
 
 impl EditorAreaView {
+    /// Returns `true` when the active editor group has an open tab with breadcrumb items
+    /// (matching VS Code's `breadcrumbsPossible` context key).
+    pub fn breadcrumbs_possible(&self) -> bool {
+        let active_gid = self.model.active_group_id();
+        let Some(group) = self.model.group_by_id(active_gid) else {
+            return false;
+        };
+        if group.active_tab().is_none() {
+            return false;
+        }
+        self.group_breadcrumbs
+            .get(&active_gid)
+            .map_or_else(|| !self.breadcrumbs.items.is_empty(), |b| !b.items.is_empty())
+    }
+
+    /// Returns `true` when breadcrumbs are enabled and possible for the active editor
+    /// (matching VS Code's `breadcrumbsVisible` context key).
+    pub fn breadcrumbs_visible(&self) -> bool {
+        self.breadcrumbs_enabled && self.breadcrumbs_possible()
+    }
+
+    /// Focus breadcrumbs for the active group and open its sibling picker when breadcrumbs
+    /// are enabled and have items to display.
+    pub fn focus_and_select_breadcrumbs(&mut self) -> bool {
+        if !self.breadcrumbs_enabled {
+            return false;
+        }
+        let gid = self.model.active_group_id();
+        if self
+            .model
+            .group_by_id(gid)
+            .and_then(|g| g.active_tab())
+            .is_none()
+        {
+            return false;
+        }
+        let opened = {
+            let bc = self.group_breadcrumbs.entry(gid).or_default();
+            let last_idx = bc.items.len().checked_sub(1);
+            bc.focus_and_open_picker(last_idx)
+        };
+        if opened {
+            self.mirror_active_breadcrumbs(gid);
+        }
+        opened
+    }
+
     /// Returns `true` if breadcrumbs are enabled and any open editor group currently has its
     /// breadcrumbs sibling picker overlay open.
     pub fn is_breadcrumb_picker_open(&self) -> bool {
@@ -7329,7 +7376,9 @@ mod tests {
         let font = FontMetrics::default_monospace();
         let mut scene = Scene::new();
         area_view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("demo"));
+        assert!(!scene.contains_text("demo"));
+        assert!(scene.contains_text("src"));
+        assert!(scene.contains_text("lib.rs"));
         assert!(scene.contains_text("Engine"));
         assert!(scene.contains_text("run"));
 
@@ -8400,6 +8449,43 @@ mod tests {
         );
         assert!(!view.breadcrumbs.is_picker_open());
         assert_eq!(view.active_editor().unwrap().primary_position().line, 2);
+    }
+
+    #[test]
+    fn test_breadcrumbs_visibility_and_focus_and_select_gating() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let ws = Workspace::from_folder(PathBuf::from("/demo"));
+
+        // No open tab -> breadcrumbs are neither possible nor visible, and focus_and_select refuses.
+        assert!(!view.breadcrumbs_possible());
+        assert!(!view.breadcrumbs_visible());
+        assert!(!view.focus_and_select_breadcrumbs());
+        assert!(!view.is_breadcrumb_picker_open());
+
+        // Open file with breadcrumbs enabled -> possible + visible, focus_and_select opens & mirrors picker.
+        view.open_file("file:///demo/src/lib.rs", "lib.rs", "pub fn alpha() {}\n", false);
+        view.sync_breadcrumbs(Some(&ws));
+        assert!(view.breadcrumbs_possible());
+        assert!(view.breadcrumbs_visible());
+        assert!(view.focus_and_select_breadcrumbs());
+        assert!(view.is_breadcrumb_picker_open());
+        assert!(view.breadcrumbs.is_picker_open());
+
+        // Disabling breadcrumbs closes picker and prevents opening hidden picker state.
+        view.set_breadcrumbs_enabled(false);
+        assert!(view.breadcrumbs_possible());
+        assert!(!view.breadcrumbs_visible());
+        assert!(!view.is_breadcrumb_picker_open());
+        assert!(!view.focus_and_select_breadcrumbs());
+        assert!(!view.is_breadcrumb_picker_open());
+        assert!(!view.breadcrumbs.is_picker_open());
+
+        // Re-enabling immediately allows focus_and_select_breadcrumbs to open the picker.
+        view.set_breadcrumbs_enabled(true);
+        assert!(view.breadcrumbs_visible());
+        assert!(view.focus_and_select_breadcrumbs());
+        assert!(view.is_breadcrumb_picker_open());
+        assert!(view.breadcrumbs.is_picker_open());
     }
 
     #[test]

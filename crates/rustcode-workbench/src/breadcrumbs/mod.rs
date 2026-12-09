@@ -426,14 +426,21 @@ impl BreadcrumbsBar {
         let path = path_buf.as_path();
         let clean = path_buf.to_string_lossy();
 
-        if let Some(folder) = workspace.and_then(|ws| ws.get_folder_for_path(path)) {
-            self.items.push(BreadcrumbItem {
-                label: folder.name.clone(),
-                kind: BreadcrumbKind::Workspace,
-                path: Some(folder.path.clone()),
-                line: None,
-                column: None,
-            });
+        if let Some((ws, folder)) =
+            workspace.and_then(|ws| ws.get_folder_for_path(path).map(|f| (ws, f)))
+        {
+            // VS Code (`breadcrumbsModel.ts` `WorkbenchState.WORKSPACE`): prepend the workspace
+            // folder segment ONLY in a multi-root workspace (`folders.len() > 1`).
+            let include_workspace_folder = ws.is_multi_root();
+            if include_workspace_folder {
+                self.items.push(BreadcrumbItem {
+                    label: folder.name.clone(),
+                    kind: BreadcrumbKind::Workspace,
+                    path: Some(folder.path.clone()),
+                    line: None,
+                    column: None,
+                });
+            }
 
             if let Some(rel) = folder.relative_path(path) {
                 let comps: Vec<_> = rel
@@ -444,21 +451,31 @@ impl BreadcrumbsBar {
                     })
                     .collect();
 
-                let mut accum = folder.path.clone();
-                for (idx, comp) in comps.iter().enumerate() {
-                    accum.push(comp);
-                    let kind = if idx + 1 < comps.len() {
-                        BreadcrumbKind::Folder
-                    } else {
-                        BreadcrumbKind::File
-                    };
+                if comps.is_empty() && !include_workspace_folder {
                     self.items.push(BreadcrumbItem {
-                        label: comp.to_string_lossy().to_string(),
-                        kind,
-                        path: Some(accum.clone()),
+                        label: folder.name.clone(),
+                        kind: BreadcrumbKind::Workspace,
+                        path: Some(folder.path.clone()),
                         line: None,
                         column: None,
                     });
+                } else {
+                    let mut accum = folder.path.clone();
+                    for (idx, comp) in comps.iter().enumerate() {
+                        accum.push(comp);
+                        let kind = if idx + 1 < comps.len() {
+                            BreadcrumbKind::Folder
+                        } else {
+                            BreadcrumbKind::File
+                        };
+                        self.items.push(BreadcrumbItem {
+                            label: comp.to_string_lossy().to_string(),
+                            kind,
+                            path: Some(accum.clone()),
+                            line: None,
+                            column: None,
+                        });
+                    }
                 }
             } else {
                 let label = path
@@ -1069,14 +1086,13 @@ mod tests {
         );
 
         let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, vec!["my-proj", "src", "engine.rs", "Engine", "tick"]);
-        assert_eq!(bar.items[0].kind, BreadcrumbKind::Workspace);
-        assert_eq!(bar.items[1].kind, BreadcrumbKind::Folder);
-        assert_eq!(bar.items[2].kind, BreadcrumbKind::File);
-        assert_eq!(bar.items[3].kind, BreadcrumbKind::Symbol(SymbolKind::Struct));
-        assert_eq!(bar.items[3].line, Some(0));
-        assert_eq!(bar.items[4].kind, BreadcrumbKind::Symbol(SymbolKind::Method));
-        assert_eq!(bar.items[4].line, Some(5));
+        assert_eq!(labels, vec!["src", "engine.rs", "Engine", "tick"]);
+        assert_eq!(bar.items[0].kind, BreadcrumbKind::Folder);
+        assert_eq!(bar.items[1].kind, BreadcrumbKind::File);
+        assert_eq!(bar.items[2].kind, BreadcrumbKind::Symbol(SymbolKind::Struct));
+        assert_eq!(bar.items[2].line, Some(0));
+        assert_eq!(bar.items[3].kind, BreadcrumbKind::Symbol(SymbolKind::Method));
+        assert_eq!(bar.items[3].line, Some(5));
     }
 
     #[test]
@@ -1125,7 +1141,8 @@ mod tests {
         let mut scene = Scene::new();
         bar.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("proj"));
+        assert!(!scene.contains_text("proj"));
+        assert!(scene.contains_text("src"));
         assert!(scene.contains_text("lib.rs"));
         assert!(scene.contains_text("alpha"));
 
@@ -1403,5 +1420,73 @@ mod tests {
         assert_eq!(bar.picker.selected_index, 9);
         // All 10 entries fit inside MAX_VISIBLE_ROWS (12), so scroll_offset MUST be 0 (top items visible).
         assert_eq!(bar.picker.scroll_offset, 0);
+    }
+
+    #[test]
+    fn test_breadcrumbs_single_folder_vs_multi_root_workspace_prefix() {
+        let bounds = Rect::from_xywh(0.0, 35.0, 600.0, 22.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Single-folder workspace: omit workspace folder segment
+        let single_ws = Workspace::from_folder(PathBuf::from("/vscode-in-rust"));
+        let mut bar = BreadcrumbsBar::new();
+
+        bar.update(
+            "file:///vscode-in-rust/README.md",
+            "README.md",
+            Some(&single_ws),
+            None,
+        );
+        let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["README.md"]);
+        assert_eq!(bar.items[0].kind, BreadcrumbKind::File);
+        let mut single_scene = Scene::new();
+        bar.render(bounds, &theme, &font, &mut single_scene);
+        assert!(single_scene.contains_text("README.md"));
+        assert!(!single_scene.contains_text("vscode-in-rust"));
+
+        bar.update(
+            "file:///vscode-in-rust/src/main.rs",
+            "main.rs",
+            Some(&single_ws),
+            None,
+        );
+        let nested_labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(nested_labels, vec!["src", "main.rs"]);
+        assert_eq!(bar.items[0].kind, BreadcrumbKind::Folder);
+        assert_eq!(bar.items[1].kind, BreadcrumbKind::File);
+
+        // Multi-root workspace: prepend matching workspace folder segment
+        let multi_ws = Workspace::from_folders(vec![
+            PathBuf::from("/proj-alpha"),
+            PathBuf::from("/proj-beta"),
+        ]);
+        bar.update(
+            "file:///proj-alpha/README.md",
+            "README.md",
+            Some(&multi_ws),
+            None,
+        );
+        let multi_root_labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(multi_root_labels, vec!["proj-alpha", "README.md"]);
+        assert_eq!(bar.items[0].kind, BreadcrumbKind::Workspace);
+        assert_eq!(bar.items[1].kind, BreadcrumbKind::File);
+        let mut multi_scene = Scene::new();
+        bar.render(bounds, &theme, &font, &mut multi_scene);
+        assert!(multi_scene.contains_text("proj-alpha"));
+        assert!(multi_scene.contains_text("README.md"));
+
+        bar.update(
+            "file:///proj-beta/src/main.rs",
+            "main.rs",
+            Some(&multi_ws),
+            None,
+        );
+        let multi_nested_labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(multi_nested_labels, vec!["proj-beta", "src", "main.rs"]);
+        assert_eq!(bar.items[0].kind, BreadcrumbKind::Workspace);
+        assert_eq!(bar.items[1].kind, BreadcrumbKind::Folder);
+        assert_eq!(bar.items[2].kind, BreadcrumbKind::File);
     }
 }

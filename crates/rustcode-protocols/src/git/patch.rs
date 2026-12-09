@@ -518,3 +518,421 @@ fn append_hunk(
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineDiffHunk {
+    orig_start: usize,
+    orig_end: usize,
+    mod_start: usize,
+    mod_end: usize,
+}
+
+fn find_middle_snake(
+    a: &[&str],
+    a_start: usize,
+    a_end: usize,
+    b: &[&str],
+    b_start: usize,
+    b_end: usize,
+) -> (usize, usize, usize, usize) {
+    let n = (a_end - a_start) as isize;
+    let m = (b_end - b_start) as isize;
+    let delta = n - m;
+    let is_odd = (delta & 1) != 0;
+    let max_d = (n + m + 1) / 2;
+    let offset = max_d + 1;
+    let size = (2 * max_d + 3) as usize;
+    let mut vf = vec![0isize; size];
+    let mut vb = vec![0isize; size];
+
+    for d in 0..=max_d {
+        let mut k = -d;
+        while k <= d {
+            let k_idx = (offset + k) as usize;
+            let mut x = if k == -d || (k != d && vf[k_idx - 1] < vf[k_idx + 1]) {
+                vf[k_idx + 1]
+            } else {
+                vf[k_idx - 1] + 1
+            };
+            let mut y = x - k;
+            let start_x = x;
+            let start_y = y;
+            while x < n && y < m && a[a_start + x as usize] == b[b_start + y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[k_idx] = x;
+            if is_odd {
+                let rev_k = delta - k;
+                if rev_k > -d && rev_k < d {
+                    let rev_x = n - vb[(offset + rev_k) as usize];
+                    if x >= rev_x {
+                        return (
+                            a_start + start_x as usize,
+                            b_start + start_y as usize,
+                            a_start + x as usize,
+                            b_start + y as usize,
+                        );
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        let mut k = -d;
+        while k <= d {
+            let k_idx = (offset + k) as usize;
+            let mut rx = if k == -d || (k != d && vb[k_idx - 1] < vb[k_idx + 1]) {
+                vb[k_idx + 1]
+            } else {
+                vb[k_idx - 1] + 1
+            };
+            let mut ry = rx - k;
+            let end_rx = rx;
+            let end_ry = ry;
+            while rx < n && ry < m && a[a_end - 1 - rx as usize] == b[b_end - 1 - ry as usize] {
+                rx += 1;
+                ry += 1;
+            }
+            vb[k_idx] = rx;
+            if !is_odd {
+                let fwd_k = delta - k;
+                if (-d..=d).contains(&fwd_k) {
+                    let fwd_x = vf[(offset + fwd_k) as usize];
+                    if fwd_x >= n - rx {
+                        return (
+                            a_start + (n - rx) as usize,
+                            b_start + (m - ry) as usize,
+                            a_start + (n - end_rx) as usize,
+                            b_start + (m - end_ry) as usize,
+                        );
+                    }
+                }
+            }
+            k += 2;
+        }
+    }
+
+    (a_start, b_start, a_start, b_start)
+}
+
+fn myers_linear_rec(
+    a: &[&str],
+    mut a_start: usize,
+    mut a_end: usize,
+    b: &[&str],
+    mut b_start: usize,
+    mut b_end: usize,
+    out: &mut Vec<LineDiffHunk>,
+) {
+    while a_start < a_end && b_start < b_end && a[a_start] == b[b_start] {
+        a_start += 1;
+        b_start += 1;
+    }
+    while a_start < a_end && b_start < b_end && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+    if a_start == a_end && b_start == b_end {
+        return;
+    }
+    if a_start == a_end || b_start == b_end {
+        out.push(LineDiffHunk {
+            orig_start: a_start,
+            orig_end: a_end,
+            mod_start: b_start,
+            mod_end: b_end,
+        });
+        return;
+    }
+
+    let (sx, sy, ux, uy) = find_middle_snake(a, a_start, a_end, b, b_start, b_end);
+    if (sx == a_start && sy == b_start && ux == a_start && uy == b_start)
+        || (sx == a_end && sy == b_end && ux == a_end && uy == b_end)
+    {
+        out.push(LineDiffHunk {
+            orig_start: a_start,
+            orig_end: a_end,
+            mod_start: b_start,
+            mod_end: b_end,
+        });
+        return;
+    }
+
+    myers_linear_rec(a, a_start, sx, b, b_start, sy, out);
+    myers_linear_rec(a, ux, a_end, b, uy, b_end, out);
+}
+
+fn myers_line_hunks(orig: &[&str], modified: &[&str]) -> Vec<LineDiffHunk> {
+    let mut raw = Vec::new();
+    myers_linear_rec(orig, 0, orig.len(), modified, 0, modified.len(), &mut raw);
+    let mut merged: Vec<LineDiffHunk> = Vec::with_capacity(raw.len());
+    for h in raw {
+        if let Some(last) = merged.last_mut() {
+            if h.orig_start <= last.orig_end && h.mod_start <= last.mod_end {
+                last.orig_end = last.orig_end.max(h.orig_end);
+                last.mod_end = last.mod_end.max(h.mod_end);
+                continue;
+            }
+        }
+        merged.push(h);
+    }
+    merged
+}
+
+fn split_lines_for_staging(text: &str) -> (Vec<&str>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let trailing_nl = text.ends_with('\n');
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    (lines, trailing_nl)
+}
+
+/// Apply only the changes between `original` (e.g. Git index `:0:<path>`) and `modified`
+/// (in-memory editor buffer) that intersect `selected_ranges` (1-based inclusive `(start, end)`
+/// line ranges in `modified`).
+///
+/// Matches VS Code's `applyLineChanges` (`extensions/git/src/staging.ts`):
+/// - Pure insertions stage only the selected inserted lines (supporting line-level staging).
+/// - Modifications stage the modified hunk when any selected range intersects its modified lines.
+/// - Pure deletions stage the deletion when any selected range touches an adjacent line
+///   (`start - 1 <= anchor <= end`, where `anchor == 0` for top-of-file deletions).
+/// - Preserves line ending style (CRLF vs LF) and trailing newline semantics.
+///
+/// Returns `None` when `selected_ranges` does not intersect any change.
+pub fn apply_selected_line_changes(
+    original: &str,
+    modified: &str,
+    selected_ranges: &[(usize, usize)],
+) -> Option<String> {
+    if selected_ranges.is_empty() {
+        return None;
+    }
+    let (orig_lines, orig_trailing_nl) = split_lines_for_staging(original);
+    let (mod_lines, mod_trailing_nl) = split_lines_for_staging(modified);
+
+    let is_line_selected = |line_1based: usize| -> bool {
+        selected_ranges
+            .iter()
+            .any(|&(s, e)| (s..=e).contains(&line_1based))
+    };
+
+    let hunks = myers_line_hunks(&orig_lines, &mod_lines);
+
+    let mut out_lines: Vec<&str> = Vec::with_capacity(orig_lines.len().max(mod_lines.len()));
+    let mut orig_pos = 0usize;
+    let mut applied_any = false;
+    let mut touched_eof = false;
+
+    for h in &hunks {
+        if orig_pos < h.orig_start {
+            out_lines.extend_from_slice(&orig_lines[orig_pos..h.orig_start]);
+        }
+        let orig_len = h.orig_end - h.orig_start;
+        let mod_len = h.mod_end - h.mod_start;
+
+        match (orig_len > 0, mod_len > 0) {
+            (false, true) => {
+                // Pure insertion: stage only the selected lines within the inserted hunk.
+                let mut any_inserted = false;
+                for (offset, &line) in mod_lines[h.mod_start..h.mod_end].iter().enumerate() {
+                    let mod_idx = h.mod_start + offset;
+                    if is_line_selected(mod_idx + 1) {
+                        out_lines.push(line);
+                        any_inserted = true;
+                        if mod_idx + 1 == mod_lines.len() {
+                            touched_eof = true;
+                        }
+                    }
+                }
+                if any_inserted {
+                    applied_any = true;
+                }
+            }
+            (true, false) => {
+                // Pure deletion: anchor is `h.mod_start` (0 for top-of-file deletion).
+                let anchor = h.mod_start;
+                let intersects = selected_ranges
+                    .iter()
+                    .any(|&(s, e)| (s.saturating_sub(1)..=e).contains(&anchor));
+                if intersects {
+                    applied_any = true;
+                    if h.orig_end == orig_lines.len() {
+                        touched_eof = true;
+                    }
+                } else {
+                    out_lines.extend_from_slice(&orig_lines[h.orig_start..h.orig_end]);
+                }
+            }
+            (true, true) => {
+                // Modification: stage the hunk when any selection intersects its modified lines.
+                let mod_start_1 = h.mod_start + 1;
+                let mod_end_1 = h.mod_end;
+                let intersects = selected_ranges
+                    .iter()
+                    .any(|&(s, e)| mod_start_1 <= e && mod_end_1 >= s);
+                if intersects {
+                    out_lines.extend_from_slice(&mod_lines[h.mod_start..h.mod_end]);
+                    applied_any = true;
+                    if h.mod_end == mod_lines.len() {
+                        touched_eof = true;
+                    }
+                } else {
+                    out_lines.extend_from_slice(&orig_lines[h.orig_start..h.orig_end]);
+                }
+            }
+            (false, false) => {}
+        }
+        orig_pos = h.orig_end;
+    }
+
+    if orig_pos < orig_lines.len() {
+        out_lines.extend_from_slice(&orig_lines[orig_pos..]);
+    }
+
+    // Handle trailing-newline-only changes when the final line of `modified` is selected.
+    if orig_trailing_nl != mod_trailing_nl {
+        let last_mod_line = mod_lines.len().max(1);
+        if is_line_selected(last_mod_line) {
+            touched_eof = true;
+            applied_any = true;
+        }
+    }
+
+    if !applied_any {
+        return None;
+    }
+
+    if out_lines.is_empty() {
+        return Some(String::new());
+    }
+
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else if original.contains('\n') {
+        "\n"
+    } else if modified.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let out_trailing_nl = if touched_eof {
+        mod_trailing_nl
+    } else if original.is_empty() {
+        true
+    } else {
+        orig_trailing_nl
+    };
+
+    let mut out = out_lines.join(eol);
+    if out_trailing_nl {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_selected_line_changes_handles_insert_modify_delete_crlf_and_eof() {
+        // Pure insertion: stage only line 2 out of a 2-line insertion (lines 2..3).
+        let base = "a\nb\nc\n";
+        let modified = "a\nNEW_ONE\nNEW_TWO\nb\nc\n";
+        assert_eq!(
+            apply_selected_line_changes(base, modified, &[(2, 2)]).as_deref(),
+            Some("a\nNEW_ONE\nb\nc\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(base, modified, &[(1, 1)]),
+            None
+        );
+
+        // Two modified hunks: selecting only hunk 2 leaves hunk 1 untouched.
+        let orig_m = "one\ntwo\nthree\nfour\nfive\n";
+        let mod_m = "ONE\ntwo\nthree\nFOUR\nfive\n";
+        assert_eq!(
+            apply_selected_line_changes(orig_m, mod_m, &[(3, 3)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_m, mod_m, &[(4, 4)]).as_deref(),
+            Some("one\ntwo\nthree\nFOUR\nfive\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes(orig_m, mod_m, &[(1, 5)]).as_deref(),
+            Some(mod_m)
+        );
+
+        // Pure deletions: mid-file, top-of-file, and full-file deletions.
+        assert_eq!(
+            apply_selected_line_changes("a\ndel\nb\n", "a\nb\n", &[(1, 1)]).as_deref(),
+            Some("a\nb\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\ndel\nb\n", "a\nb\n", &[(2, 2)]).as_deref(),
+            Some("a\nb\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("top\nbody\n", "body\n", &[(1, 1)]).as_deref(),
+            Some("body\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("only\n", "", &[(1, 1)]).as_deref(),
+            Some("")
+        );
+
+        // CRLF index preserved when editing in CRLF; LF index preserved when editor has CRLF.
+        assert_eq!(
+            apply_selected_line_changes(
+                "one\r\ntwo\r\nthree\r\n",
+                "one\r\nTWO\r\nthree\r\n",
+                &[(2, 2)],
+            )
+            .as_deref(),
+            Some("one\r\nTWO\r\nthree\r\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("one\ntwo\n", "one\r\ntwo\r\n", &[(1, 2)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes("one\ntwo\n", "one\r\nTWO\r\n", &[(2, 2)]).as_deref(),
+            Some("one\nTWO\n")
+        );
+
+        // Trailing newline changes apply only when the final line is selected.
+        assert_eq!(
+            apply_selected_line_changes("a\nb", "a\nb\n", &[(1, 1)]),
+            None
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb", "a\nb\n", &[(2, 2)]).as_deref(),
+            Some("a\nb\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("a\nb\n", "a\nb", &[(2, 2)]).as_deref(),
+            Some("a\nb")
+        );
+
+        // Untracked / empty original stages selected lines cleanly.
+        assert_eq!(
+            apply_selected_line_changes("", "first\nsecond\n", &[(1, 1)]).as_deref(),
+            Some("first\n")
+        );
+        assert_eq!(
+            apply_selected_line_changes("", "single_no_nl", &[(1, 1)]).as_deref(),
+            Some("single_no_nl")
+        );
+    }
+}

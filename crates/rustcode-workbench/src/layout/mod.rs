@@ -384,6 +384,8 @@ pub struct LayoutSash {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorkbenchLayoutGeometry {
     pub title_bar: Rect,
+    /// Full-width workbench banner directly beneath the title bar (e.g. Restricted Mode banner).
+    pub banner: Rect,
     pub activity_bar: Rect,
     /// Full Primary Sidebar bounding box (including embedded Top/Bottom Activity Bar when compact).
     pub primary_sidebar: Rect,
@@ -470,6 +472,7 @@ impl Default for WorkbenchLayout {
 
 impl WorkbenchLayout {
     pub const TITLE_BAR_HEIGHT: f32 = 32.0;
+    pub const BANNER_HEIGHT: f32 = 26.0;
     pub const STATUS_BAR_HEIGHT: f32 = 22.0;
     pub const ACTIVITY_BAR_WIDTH: f32 = 48.0;
     pub const COMPACT_ACTIVITY_BAR_HEIGHT: f32 = 35.0;
@@ -771,6 +774,17 @@ impl WorkbenchLayout {
     /// `activity_bar_location`, `effective_panel_position()`, `panel_maximized`, and
     /// `centered_layout`.
     pub fn compute_regions(&self, bounds: Rect) -> WorkbenchLayoutGeometry {
+        self.compute_regions_with_banner(bounds, 0.0)
+    }
+
+    /// Compute full shell regions for `bounds` with an optional full-width banner strip of
+    /// `banner_height` placed directly beneath the title bar and above the activity bar,
+    /// sidebars, editor area, and panel.
+    pub fn compute_regions_with_banner(
+        &self,
+        bounds: Rect,
+        banner_height: f32,
+    ) -> WorkbenchLayoutGeometry {
         let sanitize = |r: Rect| {
             if r.is_finite_positive() {
                 r
@@ -782,6 +796,7 @@ impl WorkbenchLayout {
         if !bounds.is_finite_positive() {
             return WorkbenchLayoutGeometry {
                 title_bar: Rect::zero(),
+                banner: Rect::zero(),
                 activity_bar: Rect::zero(),
                 primary_sidebar: Rect::zero(),
                 primary_sidebar_content: Rect::zero(),
@@ -805,12 +820,24 @@ impl WorkbenchLayout {
         } else {
             0.0
         };
+        let remaining_h = (bounds.height() - title_h - status_h).max(0.0);
+        let banner_h = if banner_height.is_finite() && banner_height > 0.0 && remaining_h > 80.0 {
+            banner_height.min(remaining_h)
+        } else {
+            0.0
+        };
 
         let title_bar = sanitize(Rect::from_xywh(
             bounds.min_x(),
             bounds.min_y(),
             bounds.width(),
             title_h,
+        ));
+        let banner = sanitize(Rect::from_xywh(
+            bounds.min_x(),
+            bounds.min_y() + title_h,
+            bounds.width(),
+            banner_h,
         ));
         let status_bar = sanitize(Rect::from_xywh(
             bounds.min_x(),
@@ -819,8 +846,8 @@ impl WorkbenchLayout {
             status_h,
         ));
 
-        let top_y = bounds.min_y() + title_h;
-        let main_h = (bounds.height() - title_h - status_h).max(0.0);
+        let top_y = bounds.min_y() + title_h + banner_h;
+        let main_h = (bounds.height() - title_h - banner_h - status_h).max(0.0);
 
         let show_vertical_activity_bar = self.activity_bar_visible
             && self.activity_bar_location == ActivityBarLocation::Default;
@@ -1006,6 +1033,7 @@ impl WorkbenchLayout {
 
         WorkbenchLayoutGeometry {
             title_bar,
+            banner,
             activity_bar,
             primary_sidebar,
             primary_sidebar_content,
@@ -1021,7 +1049,16 @@ impl WorkbenchLayout {
 
     /// Compute draggable sash hit rects honoring `sidebar_location` and 4-way `panel_dock_position`.
     pub fn compute_sashes(&self, bounds: Rect) -> Vec<LayoutSash> {
-        let g = self.compute_regions(bounds);
+        self.compute_sashes_with_banner(bounds, 0.0)
+    }
+
+    /// Compute draggable sash hit rects accounting for an optional full-width banner below the title bar.
+    pub fn compute_sashes_with_banner(
+        &self,
+        bounds: Rect,
+        banner_height: f32,
+    ) -> Vec<LayoutSash> {
+        let g = self.compute_regions_with_banner(bounds, banner_height);
         let mut sashes = Vec::new();
         if self.sidebar_visible && g.primary_sidebar.is_finite_positive() {
             let x = match self.sidebar_location {
@@ -1092,10 +1129,21 @@ impl WorkbenchLayout {
     /// Apply a sash drag at pointer `pos` within `bounds`, honoring `sidebar_location` and
     /// 4-way `panel_dock_position`.
     pub fn apply_sash_drag(&mut self, sash: LayoutSashKind, pos: Point, bounds: Rect) {
+        self.apply_sash_drag_with_banner(sash, pos, bounds, 0.0);
+    }
+
+    /// Apply a sash drag accounting for an optional full-width banner below the title bar.
+    pub fn apply_sash_drag_with_banner(
+        &mut self,
+        sash: LayoutSashKind,
+        pos: Point,
+        bounds: Rect,
+        banner_height: f32,
+    ) {
         if !pos.x.is_finite() || !pos.y.is_finite() || !bounds.is_finite_positive() {
             return;
         }
-        let g = self.compute_regions(bounds);
+        let g = self.compute_regions_with_banner(bounds, banner_height);
         let vert_act_w = if self.activity_bar_visible
             && self.activity_bar_location == ActivityBarLocation::Default
         {
@@ -1123,8 +1171,12 @@ impl WorkbenchLayout {
                 self.secondary_sidebar_width = raw_w.clamp(120.0, max_w);
             }
             LayoutSashKind::Panel => {
-                let top_y = bounds.min_y() + g.title_bar.height();
-                let main_h = (bounds.height() - g.title_bar.height() - g.status_bar.height()).max(0.0);
+                let top_y = bounds.min_y() + g.title_bar.height() + g.banner.height();
+                let main_h = (bounds.height()
+                    - g.title_bar.height()
+                    - g.banner.height()
+                    - g.status_bar.height())
+                .max(0.0);
                 let center_x = match self.sidebar_location {
                     SideBarLocation::Left => bounds.min_x() + vert_act_w + g.primary_sidebar.width(),
                     SideBarLocation::Right => bounds.min_x() + g.secondary_sidebar.width(),
@@ -1825,5 +1877,43 @@ mod tests {
         layout.set_activity_bar_location(ActivityBarLocation::Default);
         layout.activity_bar_visible = false;
         assert!(!layout.is_activity_bar_effectively_visible());
+    }
+
+    #[test]
+    fn full_width_banner_shifts_all_regions_and_sashes_below_title_bar() {
+        let mut layout = WorkbenchLayout::new();
+        layout.title_bar_visible = true;
+        layout.sidebar_visible = true;
+        layout.secondary_sidebar_visible = true;
+        layout.panel_visible = true;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        let no_banner = layout.compute_regions(bounds);
+        assert_eq!(no_banner.banner, Rect::zero());
+        assert_eq!(no_banner.activity_bar.min_y(), WorkbenchLayout::TITLE_BAR_HEIGHT);
+
+        let with_banner = layout.compute_regions_with_banner(bounds, WorkbenchLayout::BANNER_HEIGHT);
+        assert_eq!(with_banner.banner.min_x(), 0.0);
+        assert_eq!(with_banner.banner.width(), 1280.0);
+        assert_eq!(with_banner.banner.min_y(), WorkbenchLayout::TITLE_BAR_HEIGHT);
+        assert_eq!(with_banner.banner.height(), WorkbenchLayout::BANNER_HEIGHT);
+
+        let expected_top = WorkbenchLayout::TITLE_BAR_HEIGHT + WorkbenchLayout::BANNER_HEIGHT;
+        assert_eq!(with_banner.activity_bar.min_y(), expected_top);
+        assert_eq!(with_banner.primary_sidebar.min_y(), expected_top);
+        assert_eq!(with_banner.secondary_sidebar.min_y(), expected_top);
+        assert_eq!(with_banner.editor_area.min_y(), expected_top);
+        assert_eq!(
+            with_banner.activity_bar.height(),
+            no_banner.activity_bar.height() - WorkbenchLayout::BANNER_HEIGHT
+        );
+        assert_eq!(with_banner.status_bar, no_banner.status_bar);
+
+        let sashes = layout.compute_sashes_with_banner(bounds, WorkbenchLayout::BANNER_HEIGHT);
+        for sash in sashes {
+            if sash.is_vertical {
+                assert_eq!(sash.rect.min_y(), expected_top);
+            }
+        }
     }
 }

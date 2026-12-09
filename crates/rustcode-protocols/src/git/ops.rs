@@ -4,8 +4,8 @@
 //! worktrees, commit graph, and incoming/outgoing commits.
 
 use super::patch::{
-    build_selected_lines_patch, build_single_hunk_patch, extract_gutter_changes,
-    parse_unified_diff, GitDiffHunk, GitGutterChange,
+    apply_selected_line_changes, build_selected_lines_patch, build_single_hunk_patch,
+    extract_gutter_changes, parse_unified_diff, GitDiffHunk, GitGutterChange,
 };
 use super::{
     is_missing_author_identity_error, is_not_a_git_repo_stderr, parse_git_log_records, CommitInfo,
@@ -1380,6 +1380,101 @@ impl GitCliBackend {
         Ok(())
     }
 
+    /// Stage only the changes from an in-memory editor buffer (`buffer_text`) intersecting
+    /// `selected_ranges` (1-based inclusive `(start_line, end_line)`) against the current Git
+    /// index (`:0:<path>`), writing the resulting blob directly into the index while preserving
+    /// file mode and line endings.
+    ///
+    /// Returns `Ok(true)` if the index was updated, or `Ok(false)` when `selected_ranges`
+    /// does not intersect any changes.
+    pub fn stage_buffer_ranges(
+        &self,
+        path: &Path,
+        buffer_text: &str,
+        selected_ranges: &[(usize, usize)],
+    ) -> Result<bool, GitError> {
+        if selected_ranges.is_empty() {
+            return Ok(false);
+        }
+        let rel = self.to_repo_relative_path(path);
+        if rel.is_empty() || rel.contains('\0') || rel.contains('\n') || rel.contains('\r') {
+            return Err(GitError::CommandFailed {
+                command: "stage_buffer_ranges".to_string(),
+                code: Some(1),
+                stderr: format!("Invalid repository path: {}", path.display()),
+            });
+        }
+
+        let ls_out = self.run_git_checked(&["ls-files", "-z", "--stage", "--", &rel])?;
+        let (original_text, mode, index_rel) = match parse_ls_files_stage_info(&ls_out, &rel) {
+            IndexStageLookup::StageZero { mode, index_path } => {
+                let orig = self
+                    .show_stage(Path::new(&index_path), 0)?
+                    .unwrap_or_default();
+                (orig, mode, index_path)
+            }
+            IndexStageLookup::Unmerged => {
+                return Err(GitError::CommandFailed {
+                    command: "stage_buffer_ranges".to_string(),
+                    code: Some(1),
+                    stderr: format!("Cannot stage selected ranges for unmerged file {}", rel),
+                });
+            }
+            IndexStageLookup::NotTracked => {
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    let abs = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else {
+                        self.repo_root.join(path)
+                    };
+                    let is_exec = std::fs::metadata(&abs)
+                        .map(|m| (m.permissions().mode() & 0o111) != 0)
+                        .unwrap_or(false);
+                    if is_exec {
+                        "100755".to_string()
+                    } else {
+                        "100644".to_string()
+                    }
+                };
+                #[cfg(not(unix))]
+                let mode = "100644".to_string();
+                (String::new(), mode, rel)
+            }
+        };
+
+        let Some(staged_text) =
+            apply_selected_line_changes(&original_text, buffer_text, selected_ranges)
+        else {
+            return Ok(false);
+        };
+
+        let path_flag = format!("--path={index_rel}");
+        let hash_out = self.run_git_with_stdin(
+            &["hash-object", "-w", "--stdin", &path_flag],
+            staged_text.as_bytes(),
+        )?;
+        let oid = String::from_utf8_lossy(&hash_out).trim().to_string();
+        if oid.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git hash-object -w --stdin".to_string(),
+                code: Some(1),
+                stderr: "git hash-object returned empty object id".to_string(),
+            });
+        }
+
+        self.run_git_checked(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &mode,
+            &oid,
+            &index_rel,
+        ])?;
+        Ok(true)
+    }
+
     pub fn unstage_lines(&self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
         let raw = self.diff_with_context(path, true, 0)?;
         let files = parse_unified_diff(&raw);
@@ -1722,5 +1817,56 @@ impl GitCliBackend {
             });
         }
         Ok(parse_git_commit_graph(&String::from_utf8_lossy(&out.stdout)))
+    }
+}
+
+enum IndexStageLookup {
+    NotTracked,
+    StageZero { mode: String, index_path: String },
+    Unmerged,
+}
+
+fn parse_ls_files_stage_info(stdout: &[u8], expected_rel: &str) -> IndexStageLookup {
+    let mut fallback_stage_zero: Option<(String, String)> = None;
+    let mut saw_unmerged = false;
+
+    for record in stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let record_str = String::from_utf8_lossy(record);
+        let Some((meta, path_part)) = record_str.split_once('\t') else {
+            continue;
+        };
+        let exact = path_part == expected_rel;
+        let case_match = !exact && path_part.eq_ignore_ascii_case(expected_rel);
+        if !exact && !case_match {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let Some(mode) = parts.next() else { continue };
+        let Some(_oid) = parts.next() else { continue };
+        let Some(stage) = parts.next() else { continue };
+        if stage == "0" {
+            if exact {
+                return IndexStageLookup::StageZero {
+                    mode: mode.to_string(),
+                    index_path: path_part.to_string(),
+                };
+            }
+            if fallback_stage_zero.is_none() {
+                fallback_stage_zero = Some((mode.to_string(), path_part.to_string()));
+            }
+        } else {
+            saw_unmerged = true;
+        }
+    }
+
+    if let Some((mode, index_path)) = fallback_stage_zero {
+        IndexStageLookup::StageZero { mode, index_path }
+    } else if saw_unmerged {
+        IndexStageLookup::Unmerged
+    } else {
+        IndexStageLookup::NotTracked
     }
 }

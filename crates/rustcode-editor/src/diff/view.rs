@@ -7,7 +7,7 @@
 //! - Word-level UTF-16 inline diff highlights
 //! - Collapsible/expandable hidden unchanged regions
 //! - Moved-code block indicators
-//! - Next/previous hunk navigation (`F7` / `Shift+F7` + toolbar controls)
+//! - Next/previous hunk navigation (`Alt+F5` / `Shift+Alt+F5` + toolbar controls)
 //! - Inline hunk stage & revert operations with callbacks
 
 #![forbid(unsafe_code)]
@@ -838,8 +838,8 @@ impl DiffEditorView {
     }
 
     fn handle_key_event(&mut self, key: &KeyEvent) -> EventResult {
-        // Hunk navigation: F7 / Alt+F5 (Shift = previous)
-        if key.key == KeyCode::F7 || (key.modifiers.alt && key.key == KeyCode::F5) {
+        // Hunk navigation: Alt+F5 / Shift+Alt+F5
+        if key.modifiers.alt && key.key == KeyCode::F5 {
             if key.modifiers.shift {
                 self.prev_hunk();
             } else {
@@ -2467,5 +2467,51 @@ fn alpha() {
             tokens.len() >= 2,
             "modified line should be tokenized as Rust code, not a single leaked block comment"
         );
+    }
+
+    #[test]
+    fn diff_editor_ignores_f7_and_navigates_hunks_with_alt_f5() {
+        let mut diff = DiffEditorView::new(
+            "demo.rs",
+            "a\nb\nc\nd\ne\n",
+            "a\nB\nc\nd\nE\n",
+        );
+        assert_eq!(diff.model.hunks.len(), 2);
+        assert_eq!(diff.active_hunk, Some(0));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 500.0);
+        let f7 = InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, Modifiers::none()));
+        let shift_f7 = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::F7,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+        let alt_f5 = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::F5,
+            Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+        ));
+        let shift_alt_f5 = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::F5,
+            Modifiers {
+                shift: true,
+                alt: true,
+                ..Modifiers::none()
+            },
+        ));
+
+        assert_eq!(diff.handle_event(&f7, bounds), EventResult::Ignored);
+        assert_eq!(diff.active_hunk, Some(0));
+        assert_eq!(diff.handle_event(&shift_f7, bounds), EventResult::Ignored);
+        assert_eq!(diff.active_hunk, Some(0));
+
+        assert_eq!(diff.handle_event(&alt_f5, bounds), EventResult::Consumed);
+        assert_eq!(diff.active_hunk, Some(1));
+        assert_eq!(diff.handle_event(&shift_alt_f5, bounds), EventResult::Consumed);
+        assert_eq!(diff.active_hunk, Some(0));
     }
 }

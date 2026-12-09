@@ -325,6 +325,7 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "workbench.debug.action.toggleRepl" => "View: Toggle Debug Console",
         "workbench.action.toggleStatusbarVisibility" => "View: Toggle Status Bar Visibility",
         "breadcrumbs.toggle" => "View: Toggle Breadcrumbs",
+        "breadcrumbs.toggleToOn" => "View: Enable Breadcrumbs",
         "editor.action.toggleStickyScroll" => "View: Toggle Editor Sticky Scroll",
         "workbench.action.toggleAutoSave" | "file.autoSave" => "File: Toggle Auto Save",
         "workbench.action.openView" => "View: Open View...",
@@ -506,6 +507,7 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "workbench.debug.action.toggleRepl",
     "workbench.action.toggleStatusbarVisibility",
     "breadcrumbs.toggle",
+    "breadcrumbs.toggleToOn",
     "editor.action.toggleStickyScroll",
     "workbench.action.toggleAutoSave",
     "file.autoSave",
@@ -1018,6 +1020,7 @@ impl WorkbenchWindow {
                     .active_editor_mut()
                     .map(EditorView::set_selection_anchor)
                 {
+                    self.context_keys.set("selectionAnchorSet", true);
                     self.view.announce_live(format!(
                         "Selection anchor set at Ln {}, Col {}",
                         anchor.line + 1,
@@ -1034,6 +1037,7 @@ impl WorkbenchWindow {
                         })
                     })
                 {
+                    self.context_keys.set("selectionAnchorSet", false);
                     self.view.announce_live(format!(
                         "Selected from Ln {}, Col {} to Ln {}, Col {}",
                         anchor.line + 1,
@@ -1050,6 +1054,7 @@ impl WorkbenchWindow {
                     .active_editor_mut()
                     .is_some_and(EditorView::cancel_selection_anchor)
                 {
+                    self.context_keys.set("selectionAnchorSet", false);
                     self.view.announce_live("Selection anchor cancelled");
                 }
             }
@@ -1249,6 +1254,12 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             "breadcrumbs.toggle" => self.toggle_bool_setting("breadcrumbs.enabled", true),
+            "breadcrumbs.toggleToOn" => {
+                self.enable_breadcrumbs_and_focus();
+                self.view.sync_chrome_focus();
+                self.sync_live_context_keys();
+                return true;
+            }
             "editor.action.toggleStickyScroll" => {
                 self.toggle_bool_setting("editor.stickyScroll.enabled", true);
             }
@@ -1827,6 +1838,49 @@ impl WorkbenchWindow {
         self.sync_configuration();
     }
 
+    fn enable_breadcrumbs_and_focus(&mut self) {
+        let active_path = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .and_then(|t| {
+                if rustcode_platform::is_file_uri(&t.uri) || !t.uri.contains("://") {
+                    Some(rustcode_platform::file_uri_to_path(&t.uri))
+                } else {
+                    None
+                }
+            });
+        let enabled = self
+            .config
+            .get_for_resource::<bool>("breadcrumbs.enabled", active_path.as_deref())
+            .unwrap_or(true);
+        if !enabled {
+            self.persist_user_setting("breadcrumbs.enabled", json!(true));
+            if !self
+                .config
+                .get_for_resource::<bool>("breadcrumbs.enabled", active_path.as_deref())
+                .unwrap_or(true)
+            {
+                let _ = self.config.update(
+                    "breadcrumbs.enabled",
+                    json!(true),
+                    rustcode_platform::configuration::ConfigurationTarget::Workspace,
+                );
+                self.sync_configuration();
+            }
+        }
+        if !self.view.editor_area.breadcrumbs_enabled {
+            self.view.editor_area.set_breadcrumbs_enabled(true);
+            self.view
+                .editor_area
+                .sync_breadcrumbs(Some(&self.view.workspace));
+        }
+        self.sync_title_bar_menus();
+        self.view.editor_area.focus_and_select_breadcrumbs();
+    }
+
     fn clipboard_command(&mut self, command: ClipboardCommand) {
         if self.terminal_has_focus() {
             match command {
@@ -2342,6 +2396,11 @@ impl WorkbenchWindow {
             "isInDiffEditor",
             "isInDiffRightEditor",
             "textCompareEditorVisible",
+            "textCompareEditorActive",
+            "quickDiffDecorationCount",
+            "breadcrumbsPossible",
+            "breadcrumbsVisible",
+            "config.breadcrumbs.enabled",
         ] {
             let val = self
                 .context_keys
@@ -2627,11 +2686,22 @@ impl WorkbenchWindow {
         {
             return;
         }
-        let Some((selected_ranges, text)) = self
-            .view
-            .editor_area
-            .active_editor()
-            .map(|ed| (selected_line_ranges(ed), ed.text()))
+        let Some((selected_ranges, text, saved_selections, saved_scroll_top, saved_scroll_left)) =
+            self.view.editor_area.active_editor().map(|ed| {
+                let selections: Vec<(Position, Position)> = ed
+                    .cursor_state
+                    .selections
+                    .iter()
+                    .map(|sel| (sel.anchor, sel.active))
+                    .collect();
+                (
+                    selected_line_ranges(ed),
+                    ed.text(),
+                    selections,
+                    ed.scroll_top,
+                    ed.scroll_left,
+                )
+            })
         else {
             return;
         };
@@ -2660,11 +2730,30 @@ impl WorkbenchWindow {
             self.view.gutter_diff_peek.close();
             if let Some(ed) = self.view.editor_area.active_editor_mut() {
                 replace_editor_buffer_text(ed, &new_text);
+                ed.set_selections_ranges(saved_selections.clone());
+                ed.restore_scroll_position(saved_scroll_top, saved_scroll_left);
             }
             self.record_active_edit_location();
             self.view.editor_area.sync_dirty_states();
+            let _ = self.save_active_file();
+            if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                ed.set_selections_ranges(saved_selections);
+                ed.restore_scroll_position(saved_scroll_top, saved_scroll_left);
+            }
+            let _ = self.view.refresh_scm();
+            self.view.scm_view.refresh_graph_and_sync_status();
+            self.view.sync_scm_status_bar();
+            self.invalidate_git_caches();
+            self.view.editor_area.sync_dirty_states();
             self.sync_document_lifecycle();
             self.sync_active_editor_git_gutter();
+            self.sync_live_context_keys();
+        } else {
+            self.view.notifications.push_builtin_info(
+                "builtin:git.revertSelectedRanges",
+                "The selection range does not contain any changes.",
+                &[],
+            );
         }
     }
 
@@ -5076,12 +5165,22 @@ mod tests {
         assert!(staged.contains("+line1_mod"), "expected line 1 staged: {staged}");
         assert!(!staged.contains("+line4_mod"), "line 4 must stay unstaged: {staged}");
 
-        // Already-staged line 1 matches the index baseline, so Ctrl+K Ctrl+R is a no-op there.
+        // Already-staged line 1 matches the index baseline, so Ctrl+K Ctrl+R is a no-op
+        // and reports "The selection range does not contain any changes." toast.
+        win.view.notifications.clear_all();
         win.dispatch_event(&ctrl_k, bounds);
         win.dispatch_event(&ctrl_r, bounds);
         assert_eq!(
             win.view.editor_area.active_editor().unwrap().text(),
             "line1_mod\nline2\nline3\nline4_mod\n"
+        );
+        assert!(
+            win.view
+                .notifications
+                .notifications()
+                .iter()
+                .any(|n| n.message == "The selection range does not contain any changes."),
+            "expected no-changes toast notification when reverting an unchanged line"
         );
 
         // Unstage line 1 directly from the normal file editor command.
@@ -5102,22 +5201,44 @@ mod tests {
         win.dispatch_event(&ctrl_n, bounds);
         assert!(cached_diff().trim().is_empty());
 
-        // Back in the normal file editor: Ctrl+K Ctrl+R reverts only selected saved hunk (line 4).
+        // Back in the normal file editor: Ctrl+K Ctrl+R reverts only selected saved hunk (line 4),
+        // saves the file to disk (clearing dirty state), and restores selection + scroll offset.
         assert!(win.open_path(&tracked, false));
-        win.view
-            .editor_area
-            .active_editor_mut()
-            .unwrap()
-            .set_primary_position(Position::new(3, 0));
+        {
+            let ed = win.view.editor_area.active_editor_mut().unwrap();
+            ed.set_selections_ranges(vec![(Position::new(3, 1), Position::new(3, 5))]);
+            ed.scroll_top = 2.0;
+            ed.scroll_left = 3.0;
+        }
         win.dispatch_event(&ctrl_k, bounds);
         win.dispatch_event(&ctrl_r, bounds);
+        {
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert_eq!(ed.text(), "line1_mod\nline2\nline3\nline4\n");
+            assert!(
+                !ed.is_dirty(),
+                "git.revertSelectedRanges must save the file and clear dirty state"
+            );
+            assert_eq!(ed.cursor_state.primary().anchor, Position::new(3, 1));
+            assert_eq!(ed.cursor_state.primary().active, Position::new(3, 5));
+            assert_eq!(ed.scroll_top, 2.0);
+            assert_eq!(ed.scroll_left, 3.0);
+        }
+        assert!(
+            !win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_dirty
+        );
         assert_eq!(
-            win.view.editor_area.active_editor().unwrap().text(),
+            std::fs::read_to_string(&tracked).unwrap(),
             "line1_mod\nline2\nline3\nline4\n"
         );
 
-        // Dirty unsaved edit on line 3 (separated from modified line 1 by unchanged line 2)
-        // reverts only line 3 against index/HEAD via Ctrl+K Ctrl+R.
+        // Dirty unsaved edit on line 3 reverts only line 3 against index/HEAD and saves.
         {
             let ed = win.view.editor_area.active_editor_mut().unwrap();
             replace_editor_buffer_text(ed, "line1_mod\nline2\nline3_unsaved\nline4\n");
@@ -5130,6 +5251,56 @@ mod tests {
         assert_eq!(
             win.view.editor_area.active_editor().unwrap().text(),
             "line1_mod\nline2\nline3\nline4\n"
+        );
+        assert!(!win.view.editor_area.active_editor().unwrap().is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap(),
+            "line1_mod\nline2\nline3\nline4\n"
+        );
+
+        // Unsaved in-memory edits: Ctrl+K Ctrl+Alt+S stages selected lines from the editor buffer
+        // (even when disk doesn't contain them) without losing unsaved edits in the editor.
+        {
+            let ed = win.view.editor_area.active_editor_mut().unwrap();
+            replace_editor_buffer_text(ed, "line1_mod\nline2\nunsaved_new_line\nline3\nline4\n");
+            ed.set_primary_position(Position::new(2, 0)); // line 3 ("unsaved_new_line")
+        }
+        win.view.editor_area.sync_dirty_states();
+        assert!(win.view.editor_area.active_editor().unwrap().is_dirty());
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_alt_s, bounds);
+        let staged_unsaved = cached_diff();
+        assert!(
+            staged_unsaved.contains("+unsaved_new_line"),
+            "expected unsaved editor line staged: {staged_unsaved}"
+        );
+        assert!(
+            !staged_unsaved.contains("+line1_mod"),
+            "unselected line 1 must remain unstaged: {staged_unsaved}"
+        );
+        // Editor buffer and dirty flag must stay intact (not reverted from disk).
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "line1_mod\nline2\nunsaved_new_line\nline3\nline4\n"
+        );
+        assert!(win.view.editor_area.active_editor().unwrap().is_dirty());
+
+        // Staging an unchanged line shows the "The selection range does not contain any changes." toast.
+        win.view.notifications.clear_all();
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(3, 0)); // line 4 ("line3", unchanged)
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_alt_s, bounds);
+        assert!(
+            win.view
+                .notifications
+                .notifications()
+                .iter()
+                .any(|n| n.message == "The selection range does not contain any changes."),
+            "expected no-changes toast when staging an unchanged line"
         );
 
         // On an untitled editor, Ctrl+K Ctrl+R leaves text untouched (resolves keybindingsReference).
@@ -5217,7 +5388,8 @@ mod tests {
             Some(json!(true))
         );
 
-        // Select forward via Ctrl+K Ctrl+K.
+        // Select forward via Ctrl+K Ctrl+K: selects range AND immediately clears the anchor
+        // (`selectionAnchorSet == false`), so the FIRST Escape collapses the selection.
         win.view
             .editor_area
             .active_editor_mut()
@@ -5236,10 +5408,41 @@ mod tests {
         assert_eq!(sel.active, Position::new(0, 10));
         assert_eq!(
             win.context_keys.get("selectionAnchorSet"),
+            Some(json!(false))
+        );
+        assert!(
+            !win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .has_selection_anchor()
+        );
+        // First Escape immediately collapses the selection to active position (0, 10).
+        win.dispatch_event(&esc, bounds);
+        let collapsed = win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .cursor_state
+            .primary();
+        assert!(collapsed.is_empty());
+        assert_eq!(collapsed.active, Position::new(0, 10));
+
+        // Re-set anchor at col 6 to test Go to Anchor, tab switching, and Escape priority.
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 6));
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&ctrl_b, bounds);
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
             Some(json!(true))
         );
 
-        // Go to anchor via command palette ID.
+        // Go to anchor via command palette ID (keeps anchor active).
         win.view
             .editor_area
             .active_editor_mut()
@@ -5249,6 +5452,10 @@ mod tests {
         assert_eq!(
             win.view.editor_area.active_editor().unwrap().primary_position(),
             Position::new(0, 6)
+        );
+        assert_eq!(
+            win.context_keys.get("selectionAnchorSet"),
+            Some(json!(true))
         );
 
         // Switching to a tab without an anchor sets selectionAnchorSet = false; switching back restores true.
@@ -5263,13 +5470,16 @@ mod tests {
             Some(json!(true))
         );
 
-        // Escape dismisses active autocomplete and secondary cursors before cancelling the anchor.
+        // Escape priority: widget popups (autocomplete) dismiss first; then cancelSelectionAnchor
+        // outranks removeSecondaryCursors (cancels anchor while keeping multiple cursors);
+        // then the next Escape removes secondary cursors.
         {
             let ed = win.view.editor_area.active_editor_mut().unwrap();
             ed.autocomplete.is_visible = true;
             ed.cursor_state
                 .add_selection(rustcode_editor::Selection::cursor(Position::new(0, 12)));
         }
+        // 1st Escape dismisses autocomplete while preserving anchor and secondary cursors.
         win.dispatch_event(&esc, bounds);
         assert!(
             !win.view
@@ -5283,21 +5493,15 @@ mod tests {
             win.context_keys.get("selectionAnchorSet"),
             Some(json!(true))
         );
-        win.dispatch_event(&esc, bounds);
         assert!(
-            !win.view
+            win.view
                 .editor_area
                 .active_editor()
                 .unwrap()
                 .cursor_state
                 .has_multiple_cursors()
         );
-        assert_eq!(
-            win.context_keys.get("selectionAnchorSet"),
-            Some(json!(true))
-        );
-
-        // Next Escape fires editor.action.cancelSelectionAnchor and clears selectionAnchorSet.
+        // 2nd Escape fires editor.action.cancelSelectionAnchor, clearing anchor while keeping cursors.
         win.dispatch_event(&esc, bounds);
         assert_eq!(
             win.context_keys.get("selectionAnchorSet"),
@@ -5310,10 +5514,31 @@ mod tests {
                 .unwrap()
                 .has_selection_anchor()
         );
+        assert!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .cursor_state
+                .has_multiple_cursors(),
+            "cancelSelectionAnchor must keep multiple cursors intact"
+        );
+        // 3rd Escape collapses secondary cursors.
+        win.dispatch_event(&esc, bounds);
+        assert!(
+            !win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .cursor_state
+                .has_multiple_cursors()
+        );
     }
 
     #[test]
-    fn compare_editor_change_navigation_handles_alt_f5_f7_and_preloaded_bindings() {
+    fn compare_editor_change_navigation_uses_alt_f5_without_f7_bindings() {
+        use rustcode_platform::keybindings::{KeyChord, KeyCombo, KeyDispatchResult};
+
         let mut win = make_window();
         win.view.editor_area.open_diff(
             "diff://src/demo.rs",
@@ -5327,7 +5552,15 @@ mod tests {
             win.context_keys.get("textCompareEditorVisible"),
             Some(json!(true))
         );
+        assert_eq!(
+            win.context_keys.get("textCompareEditorActive"),
+            Some(json!(true))
+        );
         assert_eq!(win.context_keys.get("isInDiffEditor"), Some(json!(true)));
+        assert_eq!(
+            win.context_keys.get("quickDiffDecorationCount"),
+            Some(json!(0))
+        );
 
         let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
         let alt = Modifiers {
@@ -5337,10 +5570,6 @@ mod tests {
         let shift_alt = Modifiers {
             shift: true,
             alt: true,
-            ..Modifiers::none()
-        };
-        let shift = Modifiers {
-            shift: true,
             ..Modifiers::none()
         };
         let active_hunk = |w: &WorkbenchWindow| {
@@ -5362,22 +5591,23 @@ mod tests {
             bounds,
         );
         assert_eq!(active_hunk(&win), Some(1));
-        win.dispatch_event(
-            &InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, Modifiers::none())),
-            bounds,
-        );
-        assert_eq!(active_hunk(&win), Some(0));
-        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F7, shift)), bounds);
-        assert_eq!(active_hunk(&win), Some(1));
 
-        // Preloaded default bindings suppress duplicate runtime fallback registration.
+        // F7 / Shift+F7 must NOT resolve to compareEditor change navigation in diff editors.
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("f7").unwrap()),
+            KeyDispatchResult::NoMatch
+        );
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("shift+f7").unwrap()),
+            KeyDispatchResult::NoMatch
+        );
+
+        // Preloaded default bindings suppress duplicate runtime fallback registration and keep no F7 diff bindings.
         let kb = KeybindingService::new();
         kb.load_keybindings_json(
             r#"[
                 {"key":"alt+f5","command":"workbench.action.compareEditor.nextChange","when":"textCompareEditorVisible"},
-                {"key":"shift+alt+f5","command":"workbench.action.compareEditor.previousChange","when":"textCompareEditorVisible"},
-                {"key":"f7","command":"workbench.action.compareEditor.nextChange","when":"isInDiffEditor"},
-                {"key":"shift+f7","command":"workbench.action.compareEditor.previousChange","when":"isInDiffEditor"}
+                {"key":"shift+alt+f5","command":"workbench.action.compareEditor.previousChange","when":"textCompareEditorVisible"}
             ]"#,
         )
         .unwrap();
@@ -5388,19 +5618,364 @@ mod tests {
             ContextKeyService::new(),
         );
         let active = preloaded.keybindings.active_keybindings();
+        let f7 = KeyChord::parse("f7").unwrap();
+        let shift_f7 = KeyChord::parse("shift+f7").unwrap();
         assert_eq!(
             active
                 .iter()
                 .filter(|(b, _)| b.command == "workbench.action.compareEditor.nextChange")
                 .count(),
-            2
+            1
         );
         assert_eq!(
             active
                 .iter()
                 .filter(|(b, _)| b.command == "workbench.action.compareEditor.previousChange")
                 .count(),
-            2
+            1
+        );
+        assert!(
+            !active.iter().any(|(b, _)| {
+                (b.chord == f7 || b.chord == shift_f7)
+                    && matches!(
+                        b.command.as_str(),
+                        "workbench.action.compareEditor.nextChange"
+                            | "workbench.action.compareEditor.previousChange"
+                    )
+            })
+        );
+    }
+
+    #[test]
+    fn normal_editor_alt_f5_navigates_git_changes_and_publishes_quick_diff_context() {
+        use rustcode_editor::view::GitGutterChangeKind as EditorGitChangeKind;
+        use rustcode_platform::keybindings::{KeyCombo, KeyDispatchResult, KeybindingPlatform};
+        use std::collections::BTreeMap;
+
+        let kb = KeybindingService::new_for_platform(KeybindingPlatform::Windows);
+        kb.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/windows.json"
+        ))
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        };
+        let shift_alt = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+
+        win.open_file(
+            "file:///repo/app.rs",
+            "app.rs",
+            "line0\nline1\nline2\nline3\nline4\nline5\n",
+            false,
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+
+        // Clean file (no git gutter changes): quickDiffDecorationCount == 0, Alt+F5 does not match.
+        assert_eq!(
+            win.context_keys.get("textCompareEditorActive"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("textCompareEditorVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("quickDiffDecorationCount"),
+            Some(json!(0))
+        );
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("alt+f5").unwrap()),
+            KeyDispatchResult::NoMatch
+        );
+
+        // Add two contiguous git gutter hunks: lines 1..=2 and line 4.
+        let mut diff_lines = BTreeMap::new();
+        diff_lines.insert(1, EditorGitChangeKind::Modified);
+        diff_lines.insert(2, EditorGitChangeKind::Modified);
+        diff_lines.insert(4, EditorGitChangeKind::Added);
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_git_diff_lines(diff_lines);
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("quickDiffDecorationCount"),
+            Some(json!(2))
+        );
+
+        // Alt+F5 / Shift+Alt+F5 navigate across hunks in the normal editor and wrap cleanly.
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            0
+        );
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            1
+        );
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            4
+        );
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            1
+        );
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, shift_alt)),
+            bounds,
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            4
+        );
+
+        // Split with a visible diff editor in the right group while focusing the modified normal editor on the left:
+        // textCompareEditorVisible == true, textCompareEditorActive == false -> Alt+F5 still navigates the normal editor.
+        win.view.editor_area.split_right();
+        win.view.editor_area.open_diff(
+            "diff://repo/other.rs",
+            "other.rs (Working Tree)",
+            "x\ny\nz\nw\n",
+            "x\nY\nz\nW\n",
+        );
+        assert!(win.view.editor_area.focus_left_group());
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("textCompareEditorVisible"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("textCompareEditorActive"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("quickDiffDecorationCount"),
+            Some(json!(2))
+        );
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .active_editor()
+                .unwrap()
+                .primary_position()
+                .line,
+            1
+        );
+        assert_eq!(
+            win.view
+                .editor_area
+                .diff_editors
+                .get("diff://repo/other.rs")
+                .unwrap()
+                .active_hunk,
+            Some(0)
+        );
+
+        // Moving focus outside the editor (e.g. Sidebar) while a diff editor remains visible lets
+        // Alt+F5 fall back to compareEditor.nextChange on the visible diff editor.
+        win.view.focused_region = FocusedRegion::Sidebar;
+        win.sync_live_context_keys();
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F5, alt)), bounds);
+        assert_eq!(
+            win.view
+                .editor_area
+                .diff_editors
+                .get("diff://repo/other.rs")
+                .unwrap()
+                .active_hunk,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn breadcrumbs_ctrl_shift_dot_toggles_on_when_disabled_and_gates_on_visibility() {
+        use rustcode_platform::keybindings::{KeyCombo, KeyDispatchResult, KeybindingPlatform};
+
+        let kb = KeybindingService::new_for_platform(KeybindingPlatform::Windows);
+        kb.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/windows.json"
+        ))
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        let ctrl_shift_dot = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), ctrl_shift));
+
+        // 1. With no editor open and breadcrumbs enabled, breadcrumbsPossible/breadcrumbsVisible are false
+        //    and Ctrl+Shift+. does not silently open a hidden picker.
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("config.breadcrumbs.enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsPossible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsVisible"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("ctrl+shift+.").unwrap()),
+            KeyDispatchResult::NoMatch
+        );
+        win.handle_builtin_command_effects("breadcrumbs.focusAndSelect");
+        assert!(!win.view.editor_area.is_breadcrumb_picker_open());
+
+        // 2. Open a file with breadcrumbs enabled -> Ctrl+Shift+. opens breadcrumbs picker via focusAndSelect.
+        win.open_file(
+            "file:///demo/src/lib.rs",
+            "lib.rs",
+            "pub fn alpha() {}\npub fn beta() {}\n",
+            false,
+        );
+        win.view.focused_region = FocusedRegion::Editor;
+        win.sync_live_context_keys();
+        assert_eq!(
+            win.context_keys.get("config.breadcrumbs.enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsPossible"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsVisible"),
+            Some(json!(true))
+        );
+        win.dispatch_event(&ctrl_shift_dot, bounds);
+        assert!(win.view.editor_area.is_breadcrumb_picker_open());
+        assert!(win.view.editor_area.breadcrumbs.is_picker_open());
+
+        // 3. Turn breadcrumbs off -> config.breadcrumbs.enabled and breadcrumbsVisible become false,
+        //    focusAndSelect refuses to open hidden state, and Ctrl+Shift+. invokes breadcrumbs.toggleToOn
+        //    to re-enable breadcrumbs and immediately open the picker.
+        win.handle_builtin_command_effects("breadcrumbs.toggle");
+        assert_eq!(win.config.get::<bool>("breadcrumbs.enabled"), Some(false));
+        assert!(!win.view.editor_area.breadcrumbs_enabled);
+        assert!(!win.view.editor_area.is_breadcrumb_picker_open());
+        assert_eq!(
+            win.context_keys.get("config.breadcrumbs.enabled"),
+            Some(json!(false))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsPossible"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsVisible"),
+            Some(json!(false))
+        );
+
+        win.handle_builtin_command_effects("breadcrumbs.focusAndSelect");
+        assert!(!win.view.editor_area.is_breadcrumb_picker_open());
+
+        assert_eq!(
+            win.resolve_keybinding_with_scan_code(&KeyCombo::parse("ctrl+shift+.").unwrap()),
+            KeyDispatchResult::Command {
+                command: "breadcrumbs.toggleToOn".to_string(),
+                args: None,
+            }
+        );
+        win.dispatch_event(&ctrl_shift_dot, bounds);
+        assert_eq!(win.config.get::<bool>("breadcrumbs.enabled"), Some(true));
+        assert!(win.view.editor_area.breadcrumbs_enabled);
+        assert!(win.view.editor_area.is_breadcrumb_picker_open());
+        assert!(win.view.editor_area.breadcrumbs.is_picker_open());
+        assert_eq!(
+            win.context_keys.get("config.breadcrumbs.enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsPossible"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.context_keys.get("breadcrumbsVisible"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            win.view.title_bar.checked_commands.get("breadcrumbs.toggle"),
+            Some(&true)
+        );
+
+        // 4. With no editor open and breadcrumbs disabled, Ctrl+Shift+. still toggles breadcrumbs back on
+        //    without opening an empty picker.
+        win.handle_builtin_command_effects("workbench.action.closeActiveEditor");
+        win.handle_builtin_command_effects("breadcrumbs.toggle");
+        assert_eq!(win.config.get::<bool>("breadcrumbs.enabled"), Some(false));
+        win.dispatch_event(&ctrl_shift_dot, bounds);
+        assert_eq!(win.config.get::<bool>("breadcrumbs.enabled"), Some(true));
+        assert!(win.view.editor_area.breadcrumbs_enabled);
+        assert!(!win.view.editor_area.is_breadcrumb_picker_open());
+
+        // 5. When breadcrumbs are enabled but not possible while editing, Ctrl+Shift+. falls back to
+        //    editor.action.inPlaceReplace.down cleanly.
+        let fallback_ctx = ContextKeyService::new();
+        fallback_ctx.set_bool("config.breadcrumbs.enabled", true);
+        fallback_ctx.set_bool("breadcrumbsPossible", false);
+        fallback_ctx.set_bool("breadcrumbsVisible", false);
+        fallback_ctx.set_bool("editorTextFocus", true);
+        fallback_ctx.set_bool("editorReadonly", false);
+        assert_eq!(
+            win.keybindings
+                .handle_key(&KeyCombo::parse("ctrl+shift+.").unwrap(), &fallback_ctx)
+                .as_deref(),
+            Some("editor.action.inPlaceReplace.down")
         );
     }
 

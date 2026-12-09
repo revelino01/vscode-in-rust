@@ -2584,12 +2584,13 @@ impl EditorView {
     /// `editor.action.cancelSelectionAnchor`: clear the active selection anchor.
     /// Returns `true` if an anchor was set.
     pub fn cancel_selection_anchor(&mut self) -> bool {
+        self.hovered_selection_anchor = false;
         self.selection_anchor_offset.take().is_some()
     }
 
     /// `editor.action.selectFromAnchorToCursor`: select from the stored anchor to the
-    /// primary cursor's active position (preserving direction). Returns `false` if no
-    /// anchor is set.
+    /// primary cursor's active position (preserving direction), then cancel the anchor
+    /// (matching VS Code `anchorSelect.ts`). Returns `false` if no anchor is set.
     pub fn select_from_anchor_to_cursor(&mut self) -> bool {
         let Some(anchor) = self.selection_anchor() else {
             return false;
@@ -2608,6 +2609,7 @@ impl EditorView {
         self.cursor_state.clear_secondary_cursors();
         *self.cursor_state.primary_mut() = Selection::new(anchor, active);
         self.reveal_range(Range::new(anchor.min(active), anchor.max(active)), 0);
+        self.cancel_selection_anchor();
         true
     }
 
@@ -3438,21 +3440,29 @@ fn other() {
         assert!(view.select_from_anchor_to_cursor());
         assert_eq!(view.cursor_state.primary().anchor, Position::new(0, 8));
         assert_eq!(view.cursor_state.primary().active, Position::new(0, 12));
+        // Selecting from anchor to cursor immediately cancels the anchor (VS Code parity).
+        assert!(!view.has_selection_anchor());
+        assert_eq!(view.selection_anchor(), None);
+        assert!(!view.select_from_anchor_to_cursor());
 
-        // Deleting a span covering the anchor clamps it to the deletion start.
+        // Re-set anchor at col 8, then deleting a span covering the anchor clamps it to deletion start.
+        view.set_primary_position(Position::new(0, 8));
+        assert_eq!(view.set_selection_anchor(), Position::new(0, 8));
         assert!(view.replace_byte_range(4, 15, ""));
         assert_eq!(view.selection_anchor(), Some(Position::new(0, 4)));
 
-        // Reversing selection when cursor is before anchor preserves direction.
+        // Navigating to anchor moves cursor there without cancelling the anchor.
+        view.set_primary_position(Position::new(1, 5));
+        assert!(view.go_to_selection_anchor());
+        assert_eq!(view.primary_position(), Position::new(0, 4));
+        assert_eq!(view.selection_anchor(), Some(Position::new(0, 4)));
+
+        // Reversing selection when cursor is before anchor preserves direction and clears anchor.
         view.set_primary_position(Position::new(0, 1));
         assert!(view.select_from_anchor_to_cursor());
         assert_eq!(view.cursor_state.primary().anchor, Position::new(0, 4));
         assert_eq!(view.cursor_state.primary().active, Position::new(0, 1));
-
-        // Navigating to anchor moves cursor there.
-        view.set_primary_position(Position::new(1, 5));
-        assert!(view.go_to_selection_anchor());
-        assert_eq!(view.primary_position(), Position::new(0, 4));
+        assert!(!view.has_selection_anchor());
 
         // Shrinking via undo clamps an anchor placed past the post-undo EOF safely.
         view.set_primary_position(Position::new(1, 11));
@@ -3486,6 +3496,12 @@ fn other() {
         assert!(!view.folding_model.is_collapsed(0));
         assert_eq!(view.cursor_state.primary().anchor, Position::new(1, 4));
         assert_eq!(view.cursor_state.primary().active, Position::new(4, 3));
+        assert!(!view.has_selection_anchor());
+
+        // Re-set an anchor before swapping documents to verify set_document clears it.
+        view.set_primary_position(Position::new(1, 4));
+        assert_eq!(view.set_selection_anchor(), Position::new(1, 4));
+        assert!(view.has_selection_anchor());
 
         let doc_a = std::sync::Arc::new(parking_lot::RwLock::new(
             crate::document::TextDocument::new("alpha beta\n", None, Some("plaintext")),

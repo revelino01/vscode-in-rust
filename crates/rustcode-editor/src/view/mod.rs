@@ -357,6 +357,7 @@ pub struct EditorView {
     pub completion_provider: Option<CompletionProviderFn>,
     pub diagnostics: Vec<EditorDiagnostic>,
     pub hovered_diagnostic: Option<EditorDiagnostic>,
+    pub hovered_selection_anchor: bool,
     pub hover_position: Option<Point>,
     pub lsp_hover: Option<LspHoverInfo>,
     pub hover_request_position: Option<Position>,
@@ -513,6 +514,7 @@ impl EditorView {
             completion_provider: None,
             diagnostics: Vec::new(),
             hovered_diagnostic: None,
+            hovered_selection_anchor: false,
             hover_position: None,
             lsp_hover: None,
             hover_request_position: None,
@@ -864,6 +866,107 @@ impl EditorView {
         }
 
         Rect::from_xywh(card_x, card_y, card_w, card_h)
+    }
+
+    /// Screen-space bounding rectangle of the `"Selection Anchor"` hover tooltip card.
+    pub fn selection_anchor_hover_bounds(
+        mouse_pt: Point,
+        bounds: Rect,
+        font: &FontMetrics,
+    ) -> Rect {
+        let text = "Selection Anchor";
+        let text_w = measure_label_width(text, font, font.font_size);
+        let card_w = (text_w + 16.0).min((bounds.width() - 20.0).max(80.0));
+        let card_h = font.line_height + 10.0;
+
+        let mut card_x = mouse_pt.x + 8.0;
+        if card_x + card_w > bounds.max_x() - 10.0 {
+            card_x = (bounds.max_x() - card_w - 10.0).max(bounds.min_x() + 10.0);
+        }
+        let mut card_y = mouse_pt.y - card_h - 6.0;
+        if card_y < bounds.min_y() + 4.0 {
+            card_y = (mouse_pt.y + 16.0)
+                .min((bounds.max_y() - card_h - 4.0).max(bounds.min_y() + 4.0));
+        }
+
+        Rect::from_xywh(card_x, card_y, card_w, card_h)
+    }
+
+    /// Screen-space bounding rectangle of the `selection-anchor` decoration cell within
+    /// `bounds`, or `None` when no anchor is set or it is scrolled/folded out of view.
+    pub fn selection_anchor_screen_rect(
+        &self,
+        bounds: Rect,
+        gutter_w: f32,
+        font: &FontMetrics,
+    ) -> Option<Rect> {
+        let anchor_off = self.selection_anchor_offset?;
+        if !bounds.is_finite_positive() || !font.is_finite() || font.line_height <= 0.0 {
+            return None;
+        }
+        let buf = self.buffer.read();
+        let safe = buf.align_crlf_start(buf.floor_char_boundary(anchor_off.min(buf.len())));
+        let (line, col) = buf.offset_to_position(safe);
+        let anchor = Position::new(line, col);
+        if self.folding_model.is_line_hidden(anchor.line) {
+            return None;
+        }
+        let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
+        let (total_rows, vis_row, rel_x, cell_w) =
+            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                let total_rows = visual.total_rows().max(1);
+                let (vis_row, _vis_col) =
+                    visual.buffer_pos_to_visual(anchor, &buf, &self.folding_model);
+                let (rel_x, cell_w) = if let Some(seg) = visual.segment_at(vis_row, &buf) {
+                    let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
+                    let seg_slice = line_content
+                        .get(seg.byte_start..seg.byte_end)
+                        .unwrap_or_default();
+                    let rel_col = if anchor.line == seg.buffer_line {
+                        anchor.column.saturating_sub(seg.utf16_start)
+                    } else {
+                        seg.utf16_end.saturating_sub(seg.utf16_start)
+                    };
+                    let indent_x = seg.wrapped_indent_cols as f32 * font.char_width;
+                    let start_x = font.line_utf16_col_x(seg_slice, rel_col, self.tab_size);
+                    let end_x =
+                        font.line_utf16_col_x(seg_slice, rel_col.saturating_add(1), self.tab_size);
+                    let cw = if end_x > start_x {
+                        (end_x - start_x).max(font.char_width.max(4.0))
+                    } else {
+                        font.char_width.max(4.0)
+                    };
+                    (indent_x + start_x, cw)
+                } else {
+                    (0.0, font.char_width.max(4.0))
+                };
+                (total_rows, vis_row, rel_x, cell_w)
+            });
+        let max_scroll_top = total_rows.saturating_sub(1) as f32;
+        let scroll_top = if self.scroll_top.is_finite() {
+            self.scroll_top.clamp(0.0, max_scroll_top)
+        } else {
+            0.0
+        };
+        let scroll_left = if matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded)
+            || !self.scroll_left.is_finite()
+        {
+            0.0
+        } else {
+            self.scroll_left.clamp(0.0, 1_000_000.0)
+        };
+        let (code_min_x, code_area_w) = self.code_horizontal_span(bounds, gutter_w);
+        let text_area_x = code_min_x + 8.0;
+        let x = text_area_x - scroll_left * font.char_width + rel_x;
+        let y = bounds.min_y() + (vis_row as f32 - scroll_top) * font.line_height;
+        if y + font.line_height <= bounds.min_y()
+            || y >= bounds.max_y()
+            || x + cell_w <= code_min_x
+            || x >= code_min_x + code_area_w
+        {
+            return None;
+        }
+        Some(Rect::from_xywh(x, y, cell_w, font.line_height))
     }
 
     fn detected_language_id(&self) -> Option<String> {
@@ -1726,6 +1829,7 @@ impl EditorView {
         };
         if !Arc::ptr_eq(&self.buffer, &buf_arc) {
             self.selection_anchor_offset = None;
+            self.hovered_selection_anchor = false;
         }
         self.buffer = buf_arc;
         self.document = Some(doc);
@@ -2312,6 +2416,23 @@ impl EditorView {
         };
         self.cursor_state.selections = clamped;
         self.cursor_state.normalize_and_merge();
+    }
+
+    /// Restore vertical and horizontal scroll offsets, clamping safely to the current buffer bounds
+    /// and cancelling any in-flight smooth-scroll animation.
+    pub fn restore_scroll_position(&mut self, scroll_top: f32, scroll_left: f32) {
+        let max_line = self.buffer.read().line_count().saturating_sub(1) as f32;
+        self.scroll_top = if scroll_top.is_finite() {
+            scroll_top.clamp(0.0, max_line)
+        } else {
+            0.0
+        };
+        self.scroll_left = if scroll_left.is_finite() {
+            scroll_left.max(0.0)
+        } else {
+            0.0
+        };
+        self.scroll_target = None;
     }
 
     /// Incrementally refresh merge conflicts only when an edit touched conflict markers
@@ -8301,6 +8422,11 @@ impl View for EditorView {
         let active_bracket_guide = &bracket_analysis.active_guide;
 
         let mut peek_anchor_bottom_y: Option<f32> = None;
+        let selection_anchor_pos: Option<Position> = self.selection_anchor_offset.map(|off| {
+            let safe = buf.align_crlf_start(buf.floor_char_boundary(off.min(buf.len())));
+            let (line, col) = buf.offset_to_position(safe);
+            Position::new(line, col)
+        });
 
         for seg in &segments {
             let line_idx = seg.buffer_line;
@@ -8627,6 +8753,33 @@ impl View for EditorView {
                             scene.push_finite_quad(Quad::new(sel_rect).with_background(selection));
                         }
                     }
+                }
+            }
+
+            // 5b0c. Selection anchor decoration (`editor.action.setSelectionAnchor`)
+            if let Some(anchor) = selection_anchor_pos.filter(|a| a.line == line_idx) {
+                let on_seg = if seg.is_last_segment {
+                    anchor.column >= seg.utf16_start
+                } else {
+                    anchor.column >= seg.utf16_start && anchor.column < seg.utf16_end
+                };
+                if on_seg {
+                    let rel_x = col_to_seg_x(anchor.column);
+                    let next_x = col_to_seg_x(anchor.column.saturating_add(1));
+                    let cell_w = if next_x > rel_x {
+                        (next_x - rel_x).max(font.char_width.max(4.0))
+                    } else {
+                        font.char_width.max(4.0)
+                    };
+                    let ax = seg_origin_x + rel_x;
+                    let anchor_cell = Rect::from_xywh(ax, line_y, cell_w, font.line_height);
+                    scene.push_finite_quad(
+                        Quad::new(anchor_cell).with_background(theme.editor_selection),
+                    );
+                    let anchor_bar = Rect::from_xywh(ax, line_y, 2.0, font.line_height);
+                    scene.push_finite_quad(
+                        Quad::new(anchor_bar).with_background(theme.focus_border),
+                    );
                 }
             }
 
@@ -10661,6 +10814,41 @@ impl View for EditorView {
                     false,
                 );
             }
+        } else if let Some(mouse_pt) = self
+            .hover_position
+            .filter(|_| self.hovered_selection_anchor && self.selection_anchor_offset.is_some())
+        {
+            let text = "Selection Anchor";
+            let card_rect = Self::selection_anchor_hover_bounds(mouse_pt, bounds, font);
+            if card_rect.is_finite() {
+                scene.push_finite_shadow(Shadow {
+                    bounds: card_rect,
+                    offset: Point::new(0.0, 3.0),
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: Rgba::new(0.0, 0.0, 0.0, 0.30),
+                });
+                scene.push_finite_quad(
+                    Quad::new(card_rect)
+                        .with_background(theme.widgets.hover_bg)
+                        .with_border_edges(theme.widgets.hover_border, Edges::all(1.0))
+                        .with_corner_radius(3.0),
+                );
+                let text_w = measure_label_width(text, font, font.font_size);
+                let text_pt = Point::new(card_rect.min_x() + 8.0, card_rect.min_y() + 5.0);
+                let _ = push_label_glyph_runs(
+                    scene,
+                    text,
+                    text_pt,
+                    Rect::from_xywh(text_pt.x, text_pt.y, text_w, font.line_height),
+                    font,
+                    font.font_size,
+                    theme.interactive.hover_widget_fg,
+                    false,
+                    false,
+                    false,
+                );
+            }
         } else if let Some(hover) = &self.lsp_hover {
             if !hover.contents.trim().is_empty() {
                 let color_theme = self.syntax_highlighter.lock().as_ref().map_or_else(
@@ -10883,6 +11071,7 @@ impl EditorView {
         match event {
             InputEvent::MouseDown(mouse) => {
                 self.hovered_diagnostic = None;
+                self.hovered_selection_anchor = false;
                 self.hover_position = None;
                 self.pending_chord = None;
                 if !bounds.is_finite_positive()
@@ -11544,6 +11733,7 @@ impl EditorView {
                         return EventResult::Consumed;
                     }
                 }
+                self.hovered_selection_anchor = false;
                 self.handle_scroll_xy_with_font(
                     scroll.delta_x,
                     scroll.delta_y,
@@ -11555,6 +11745,7 @@ impl EditorView {
             }
             InputEvent::KeyDown(key) => {
                 self.hovered_diagnostic = None;
+                self.hovered_selection_anchor = false;
                 self.hover_position = None;
                 if !self.is_focused {
                     return EventResult::Ignored;
@@ -12269,10 +12460,14 @@ impl EditorView {
                         } else if self.snippet_session.as_ref().is_some_and(|s| !s.finished) {
                             self.snippet_session = None;
                             EventResult::Consumed
+                        } else if self.cancel_selection_anchor() {
+                            EventResult::Consumed
                         } else if self.cursor_state.has_multiple_cursors() {
                             self.cursor_state.clear_secondary_cursors();
                             EventResult::Consumed
-                        } else if self.selection_anchor_offset.take().is_some() {
+                        } else if !self.cursor_state.primary().is_empty() {
+                            let active = self.cursor_state.primary().active;
+                            self.cursor_state.set_primary(active);
                             EventResult::Consumed
                         } else {
                             EventResult::Ignored
@@ -12298,8 +12493,9 @@ impl EditorView {
                     self.is_selecting = false;
                     self.drag_mode = DragSelectionMode::None;
                     self.hover_request_position = None;
-                    if self.hovered_diagnostic.is_some() {
+                    if self.hovered_diagnostic.is_some() || self.hovered_selection_anchor {
                         self.hovered_diagnostic = None;
+                        self.hovered_selection_anchor = false;
                         self.hover_position = None;
                         return EventResult::Consumed;
                     }
@@ -12525,8 +12721,9 @@ impl EditorView {
 
                 if !bounds.contains(mouse.position) {
                     self.hover_request_position = None;
-                    if self.hovered_diagnostic.is_some() {
+                    if self.hovered_diagnostic.is_some() || self.hovered_selection_anchor {
                         self.hovered_diagnostic = None;
+                        self.hovered_selection_anchor = false;
                         self.hover_position = None;
                         return EventResult::Consumed;
                     }
@@ -12536,6 +12733,15 @@ impl EditorView {
                 // If mouse rests inside the active hover card, keep tooltip visible and update link hover
                 if let (Some(diag), Some(hover_pt)) = (&self.hovered_diagnostic, self.hover_position) {
                     let card_rect = Self::hover_card_bounds(diag, hover_pt, bounds, &font);
+                    if card_rect.contains(mouse.position) {
+                        return EventResult::Consumed;
+                    }
+                }
+                if let Some(hover_pt) = self
+                    .hover_position
+                    .filter(|_| self.hovered_selection_anchor && self.selection_anchor_offset.is_some())
+                {
+                    let card_rect = Self::selection_anchor_hover_bounds(hover_pt, bounds, &font);
                     if card_rect.contains(mouse.position) {
                         return EventResult::Consumed;
                     }
@@ -12554,8 +12760,9 @@ impl EditorView {
                     .is_some_and(|r| r.contains(mouse.position));
                 if over_minimap {
                     self.hover_request_position = None;
-                    if self.hovered_diagnostic.is_some() {
+                    if self.hovered_diagnostic.is_some() || self.hovered_selection_anchor {
                         self.hovered_diagnostic = None;
+                        self.hovered_selection_anchor = false;
                         self.hover_position = None;
                         return EventResult::Consumed;
                     }
@@ -12570,15 +12777,33 @@ impl EditorView {
                     if let Some(diag) = self.diagnostic_at_position(pos) {
                         let diag_cloned = diag.clone();
                         self.hovered_diagnostic = Some(diag_cloned);
+                        self.hovered_selection_anchor = false;
                         self.hover_position = Some(mouse.position);
                         return EventResult::Consumed;
+                    }
+                    if let Some(anchor_rect) =
+                        self.selection_anchor_screen_rect(bounds, gutter_w, &font)
+                    {
+                        let hit_rect = Rect::from_xywh(
+                            anchor_rect.min_x() - 2.0,
+                            anchor_rect.min_y(),
+                            anchor_rect.width() + 4.0,
+                            anchor_rect.height(),
+                        );
+                        if hit_rect.contains(mouse.position) {
+                            self.hovered_diagnostic = None;
+                            self.hovered_selection_anchor = true;
+                            self.hover_position = Some(mouse.position);
+                            return EventResult::Consumed;
+                        }
                     }
                 } else {
                     self.hover_request_position = None;
                 }
 
-                if self.hovered_diagnostic.is_some() {
+                if self.hovered_diagnostic.is_some() || self.hovered_selection_anchor {
                     self.hovered_diagnostic = None;
+                    self.hovered_selection_anchor = false;
                     self.hover_position = None;
                     EventResult::Consumed
                 } else {
@@ -19969,6 +20194,133 @@ mod tests {
             view.horizontal_scrollbar_rect(bounds, gutter_w, &font).is_some(),
             "horizontal scrollbar must appear immediately after in-place PieceTable replacement"
         );
+    }
+
+    #[test]
+    fn selection_anchor_decoration_hover_and_escape_order() {
+        let mut view = EditorView::from_str("alpha beta gamma\nsecond line\n").with_minimap(false);
+        view.is_focused = true;
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let gutter_w = view.gutter_width(&font);
+
+        // 1. Before setting an anchor, no anchor quads or hover exist.
+        assert!(view.selection_anchor_screen_rect(bounds, gutter_w, &font).is_none());
+        let mut scene_before = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_before);
+        assert!(
+            !scene_before
+                .quads()
+                .iter()
+                .any(|q| q.background == Some(theme.focus_border) && (q.bounds.width() - 2.0).abs() < 0.1),
+            "no selection anchor bar quad expected when anchor is unset"
+        );
+
+        // 2. Setting an anchor paints both the selection-colored cell and the 2px anchor bar.
+        view.set_primary_position(Position::new(0, 6));
+        assert_eq!(view.set_selection_anchor(), Position::new(0, 6));
+        let anchor_rect = view
+            .selection_anchor_screen_rect(bounds, gutter_w, &font)
+            .expect("anchor rect must be visible");
+        let mut scene_set = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_set);
+        assert!(
+            scene_set.quads().iter().any(|q| {
+                q.background == Some(theme.editor_selection)
+                    && (q.bounds.min_x() - anchor_rect.min_x()).abs() < 0.5
+                    && (q.bounds.min_y() - anchor_rect.min_y()).abs() < 0.5
+            }),
+            "expected selection-anchor background cell quad at anchor position"
+        );
+        assert!(
+            scene_set.quads().iter().any(|q| {
+                q.background == Some(theme.focus_border)
+                    && (q.bounds.min_x() - anchor_rect.min_x()).abs() < 0.5
+                    && (q.bounds.width() - 2.0).abs() < 0.1
+            }),
+            "expected 2px selection-anchor indicator bar quad at anchor position"
+        );
+
+        // 3. Hovering over the anchor cell shows the "Selection Anchor" tooltip.
+        let hover_pt = Point::new(
+            anchor_rect.min_x() + anchor_rect.width() * 0.5,
+            anchor_rect.min_y() + anchor_rect.height() * 0.5,
+        );
+        let move_on = InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+            position: hover_pt,
+        });
+        assert_eq!(view.handle_event(&move_on, bounds), EventResult::Consumed);
+        assert!(view.hovered_selection_anchor);
+        let mut scene_hover = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_hover);
+        assert!(
+            scene_hover
+                .glyph_runs()
+                .iter()
+                .any(|r| r.text == "Selection Anchor"),
+            "expected Selection Anchor hover tooltip text"
+        );
+
+        // Moving away clears the hover tooltip.
+        let move_off = InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+            position: Point::new(anchor_rect.min_x() + 200.0, anchor_rect.min_y() + 100.0),
+        });
+        assert_eq!(view.handle_event(&move_off, bounds), EventResult::Consumed);
+        assert!(!view.hovered_selection_anchor);
+        let mut scene_hover_off = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_hover_off);
+        assert!(
+            !scene_hover_off
+                .glyph_runs()
+                .iter()
+                .any(|r| r.text == "Selection Anchor")
+        );
+
+        // 4. Escape order: cancels selection anchor FIRST while keeping multiple cursors;
+        //    second Escape clears secondary cursors.
+        view.cursor_state
+            .add_selection(Selection::cursor(Position::new(1, 3)));
+        assert_eq!(view.cursor_state.selections.len(), 2);
+        assert!(view.has_selection_anchor());
+        let esc = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Escape,
+            Modifiers::none(),
+        ));
+        assert_eq!(view.handle_event(&esc, bounds), EventResult::Consumed);
+        assert!(!view.has_selection_anchor(), "first Escape must cancel anchor");
+        assert_eq!(
+            view.cursor_state.selections.len(),
+            2,
+            "first Escape must preserve secondary cursors"
+        );
+        // Anchor decoration disappears after cancelling.
+        let mut scene_cleared = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_cleared);
+        assert!(
+            !scene_cleared
+                .quads()
+                .iter()
+                .any(|q| q.background == Some(theme.focus_border) && (q.bounds.width() - 2.0).abs() < 0.1),
+            "selection anchor bar must disappear once cancelled"
+        );
+        // Second Escape removes secondary cursors.
+        assert_eq!(view.handle_event(&esc, bounds), EventResult::Consumed);
+        assert_eq!(view.cursor_state.selections.len(), 1);
+
+        // 5. select_from_anchor_to_cursor clears the anchor, so the first Escape collapses selection.
+        view.set_primary_position(Position::new(0, 6));
+        view.set_selection_anchor();
+        view.set_primary_position(Position::new(0, 10));
+        assert!(view.select_from_anchor_to_cursor());
+        assert!(!view.has_selection_anchor());
+        assert!(!view.cursor_state.primary().is_empty());
+        assert_eq!(view.handle_event(&esc, bounds), EventResult::Consumed);
+        assert!(
+            view.cursor_state.primary().is_empty(),
+            "first Escape after select_from_anchor_to_cursor must collapse selection"
+        );
+        assert_eq!(view.primary_position(), Position::new(0, 10));
     }
 }
 

@@ -74,6 +74,9 @@ describe('generate-keymaps command discovery and helpers', () => {
       'workbench.action.debug.restartFrame',
       'editor.action.goToReferences',
       'workbench.action.debug.stepOut',
+      'workbench.action.editor.nextChange',
+      'workbench.action.editor.previousChange',
+      'breadcrumbs.toggleToOn',
     ]) {
       assert.ok(ids.has(id), `expected window command '${id}'`);
     }
@@ -272,6 +275,29 @@ describe('generate-keymaps command discovery and helpers', () => {
     ];
     assert.equal(gen.carryWhen(copyPath, [copyPath], copyDump), null);
     assert.equal(copyPath.when, undefined);
+
+    // carryWhen recognizes newly published quick-diff and breadcrumbs context keys
+    const nextChange = { key: 'alt+f5', command: 'workbench.action.editor.nextChange' };
+    const nextChangeWhen = "editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'";
+    assert.equal(
+      gen.carryWhen(nextChange, [nextChange], [{ key: 'alt+f5', command: 'workbench.action.editor.nextChange', when: nextChangeWhen }]),
+      null,
+    );
+    assert.equal(nextChange.when, nextChangeWhen);
+
+    const toggleBc = { key: 'ctrl+shift+.', command: 'breadcrumbs.toggleToOn' };
+    assert.equal(
+      gen.carryWhen(toggleBc, [toggleBc], [{ key: 'ctrl+shift+.', command: 'breadcrumbs.toggleToOn', when: '!config.breadcrumbs.enabled' }]),
+      null,
+    );
+    assert.equal(toggleBc.when, '!config.breadcrumbs.enabled');
+
+    const focusBc = { key: 'ctrl+shift+.', command: 'breadcrumbs.focusAndSelect' };
+    assert.equal(
+      gen.carryWhen(focusBc, [focusBc], [{ key: 'ctrl+shift+.', command: 'breadcrumbs.focusAndSelect', when: 'breadcrumbsPossible && breadcrumbsVisible' }]),
+      null,
+    );
+    assert.equal(focusBc.when, 'breadcrumbsPossible && breadcrumbsVisible');
 
     // orderEntries puts unconditional bindings before conditional ones for the same chord
     const ordered = gen.orderEntries([
@@ -777,6 +803,7 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     const unstageRangesWhen = "editorTextFocus && isInDiffEditor && isInDiffRightEditor && !operationInProgress && resourceScheme == 'git'";
     const revertRangesWhen = "editorTextFocus && !operationInProgress && resourceScheme == 'file'";
     const anchorSetWhen = 'editorTextFocus && selectionAnchorSet';
+    const editorChangeWhen = "editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'";
 
     for (const [osName, entries, isMac] of [['windows', win, false], ['linux', linux, false], ['macos', mac, true]]) {
       const m = isMac ? 'cmd' : 'ctrl';
@@ -808,7 +835,8 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
         ['shift+f10', 'editor.action.showContextMenu', 'textInputFocus'],
         [isMac ? 'shift+cmd+,' : 'ctrl+shift+,', 'editor.action.inPlaceReplace.up', 'editorTextFocus && !editorReadonly'],
         [isMac ? 'shift+cmd+.' : 'ctrl+shift+.', 'editor.action.inPlaceReplace.down', 'editorTextFocus && !editorReadonly'],
-        [isMac ? 'shift+cmd+.' : 'ctrl+shift+.', 'breadcrumbs.focusAndSelect', 'editorIsOpen'],
+        [isMac ? 'shift+cmd+.' : 'ctrl+shift+.', 'breadcrumbs.focusAndSelect', 'breadcrumbsPossible && breadcrumbsVisible'],
+        [isMac ? 'shift+cmd+.' : 'ctrl+shift+.', 'breadcrumbs.toggleToOn', '!config.breadcrumbs.enabled'],
         [`${m}+k ${m}+l`, 'editor.toggleFold', 'editorTextFocus && foldingEnabled'],
         [isMac ? 'cmd+k shift+cmd+l' : 'ctrl+k ctrl+shift+l', 'editor.toggleFoldRecursively', 'editorTextFocus && foldingEnabled'],
         [`${m}+k ${m}+-`, 'editor.foldAllExcept', 'editorTextFocus && foldingEnabled'],
@@ -818,8 +846,8 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
         ['escape', 'editor.action.cancelSelectionAnchor', anchorSetWhen],
         ['alt+f5', 'workbench.action.compareEditor.nextChange', 'textCompareEditorVisible'],
         ['shift+alt+f5', 'workbench.action.compareEditor.previousChange', 'textCompareEditorVisible'],
-        ['f7', 'workbench.action.compareEditor.nextChange', 'isInDiffEditor'],
-        ['shift+f7', 'workbench.action.compareEditor.previousChange', 'isInDiffEditor'],
+        ['alt+f5', 'workbench.action.editor.nextChange', editorChangeWhen],
+        ['shift+alt+f5', 'workbench.action.editor.previousChange', editorChangeWhen],
         [`${m}+k f12`, 'editor.action.revealDefinitionAside', 'editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor'],
         [isMac ? 'shift+cmd+j' : 'ctrl+shift+j', 'workbench.action.search.toggleQueryDetails', 'inSearchEditor || searchViewletFocus'],
         [`${m}+k e`, 'workbench.files.action.focusOpenEditorsView', null],
@@ -845,19 +873,25 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
       const revertIdx = findIndex(entries, `${m}+k ${m}+r`, 'git.revertSelectedRanges');
       assert.ok(refIdx !== -1 && revertIdx !== -1 && refIdx < revertIdx, `${osName}: keybindingsReference/revertSelectedRanges ordering`);
 
-      // editor.action.inPlaceReplace.down (EditorContrib) must precede breadcrumbs.focusAndSelect (WorkbenchContrib) so later-wins matches VS Code
+      // editor.action.inPlaceReplace.down (EditorContrib) must precede breadcrumbs.{focusAndSelect,toggleToOn} (WorkbenchContrib) so later-wins matches VS Code
       const bcKey = isMac ? 'shift+cmd+.' : 'ctrl+shift+.';
       const bcIdx = findIndex(entries, bcKey, 'breadcrumbs.focusAndSelect');
+      const toggleToOnIdx = findIndex(entries, bcKey, 'breadcrumbs.toggleToOn');
       const replaceDownIdx = findIndex(entries, bcKey, 'editor.action.inPlaceReplace.down');
-      assert.ok(replaceDownIdx !== -1 && bcIdx !== -1 && replaceDownIdx < bcIdx, `${osName}: inPlaceReplace.down/breadcrumbs ordering`);
+      assert.ok(replaceDownIdx !== -1 && bcIdx !== -1 && replaceDownIdx < bcIdx, `${osName}: inPlaceReplace.down/breadcrumbs.focusAndSelect ordering`);
+      assert.ok(toggleToOnIdx !== -1 && replaceDownIdx < toggleToOnIdx, `${osName}: inPlaceReplace.down/breadcrumbs.toggleToOn ordering`);
 
-      // wordHighlight.{next,prev} must precede compareEditor.{next,previous}Change on f7/shift+f7 so diff nav wins inside diff editors
-      const whNextIdx = findIndex(entries, 'f7', 'editor.action.wordHighlight.next');
-      const diffNextIdx = findIndex(entries, 'f7', 'workbench.action.compareEditor.nextChange');
-      assert.ok(whNextIdx !== -1 && diffNextIdx !== -1 && whNextIdx < diffNextIdx, `${osName}: f7 wordHighlight/compareEditor ordering`);
-      const whPrevIdx = findIndex(entries, 'shift+f7', 'editor.action.wordHighlight.prev');
-      const diffPrevIdx = findIndex(entries, 'shift+f7', 'workbench.action.compareEditor.previousChange');
-      assert.ok(whPrevIdx !== -1 && diffPrevIdx !== -1 && whPrevIdx < diffPrevIdx, `${osName}: shift+f7 wordHighlight/compareEditor ordering`);
+      // f7/shift+f7 must NOT be bound to compareEditor.{next,previous}Change (VS Code reserves F7 in diffs for Accessible Diff Viewer)
+      assert.equal(findBinding(entries, 'f7', 'workbench.action.compareEditor.nextChange'), undefined, `${osName}: f7 must not bind compareEditor.nextChange`);
+      assert.equal(findBinding(entries, 'shift+f7', 'workbench.action.compareEditor.previousChange'), undefined, `${osName}: shift+f7 must not bind compareEditor.previousChange`);
+
+      // compareEditor.{next,previous}Change must precede editor.{next,previous}Change on alt+f5/shift+alt+f5
+      const cmpNextIdx = findIndex(entries, 'alt+f5', 'workbench.action.compareEditor.nextChange');
+      const edNextIdx = findIndex(entries, 'alt+f5', 'workbench.action.editor.nextChange');
+      assert.ok(cmpNextIdx !== -1 && edNextIdx !== -1 && cmpNextIdx < edNextIdx, `${osName}: alt+f5 compareEditor/editor ordering`);
+      const cmpPrevIdx = findIndex(entries, 'shift+alt+f5', 'workbench.action.compareEditor.previousChange');
+      const edPrevIdx = findIndex(entries, 'shift+alt+f5', 'workbench.action.editor.previousChange');
+      assert.ok(cmpPrevIdx !== -1 && edPrevIdx !== -1 && cmpPrevIdx < edPrevIdx, `${osName}: shift+alt+f5 compareEditor/editor ordering`);
     }
   });
 
@@ -867,8 +901,14 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
       return when.split('||').some((disj) => disj.split('&&').every((raw) => {
         const atom = raw.trim();
         let m;
-        if ((m = atom.match(/^([A-Za-z_][\w.:-]*)\s*==\s*'([^']*)'$/))) return ctx[m[1]] === m[2];
-        if ((m = atom.match(/^([A-Za-z_][\w.:-]*)\s*!=\s*'([^']*)'$/))) return ctx[m[1]] !== m[2];
+        if ((m = atom.match(/^([A-Za-z_][\w.:-]*)\s*==\s*'([^']*)'$/))) {
+          const v = ctx[m[1]];
+          return v !== undefined && v !== null && String(v) === m[2];
+        }
+        if ((m = atom.match(/^([A-Za-z_][\w.:-]*)\s*!=\s*'([^']*)'$/))) {
+          const v = ctx[m[1]];
+          return v === undefined || v === null || String(v) !== m[2];
+        }
         if ((m = atom.match(/^([A-Za-z_][\w.:-]*)\s*>\s*(-?\d+(?:\.\d+)?)$/))) {
           return typeof ctx[m[1]] === 'number' && ctx[m[1]] > Number(m[2]);
         }
@@ -957,11 +997,14 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(win, 'ctrl+k ctrl+n', { editorTextFocus: true, isInDiffEditor: true, isInDiffRightEditor: true, resourceScheme: 'file' }), null);
     assert.equal(resolve(win, 'ctrl+k ctrl+n', { editorTextFocus: true, isInDiffEditor: true, isInDiffRightEditor: true, resourceScheme: 'git', operationInProgress: true }), null);
 
-    // breadcrumbs.focusAndSelect (WorkbenchContrib) wins over editor.action.inPlaceReplace.down (EditorContrib)
-    assert.equal(resolve(win, 'ctrl+shift+.', { editorIsOpen: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
-    assert.equal(resolve(win, 'ctrl+shift+.', { editorIsOpen: true, editorTextFocus: true, editorReadonly: true }), 'breadcrumbs.focusAndSelect');
-    assert.equal(resolve(win, 'ctrl+shift+.', { editorIsOpen: true, editorTextFocus: false }), 'breadcrumbs.focusAndSelect');
-    assert.equal(resolve(win, 'ctrl+shift+.', { editorIsOpen: false, editorTextFocus: true, editorReadonly: false }), 'editor.action.inPlaceReplace.down');
+    // breadcrumbs.focusAndSelect / breadcrumbs.toggleToOn (WorkbenchContrib) vs editor.action.inPlaceReplace.down (EditorContrib)
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: true, editorReadonly: true }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: false }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': false, breadcrumbsPossible: true, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.toggleToOn');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': false, breadcrumbsPossible: false, breadcrumbsVisible: false, editorTextFocus: false }), 'breadcrumbs.toggleToOn');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: false, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'editor.action.inPlaceReplace.down');
+    assert.equal(resolve(win, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: false, breadcrumbsVisible: false, editorTextFocus: false }), null);
 
     // Selection anchor shortcuts gated on editorTextFocus / selectionAnchorSet
     assert.equal(resolve(win, 'ctrl+k ctrl+b', { editorTextFocus: true }), 'editor.action.setSelectionAnchor');
@@ -971,14 +1014,21 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(win, 'escape', { editorTextFocus: false, selectionAnchorSet: true }), null);
     assert.equal(resolve(win, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
 
-    // Diff editor change navigation (alt+f5/shift+alt+f5 and f7/shift+f7 winning over wordHighlight in diff editors)
-    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false }), null);
-    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true }), 'workbench.action.compareEditor.nextChange');
-    assert.equal(resolve(win, 'shift+alt+f5', { textCompareEditorVisible: true }), 'workbench.action.compareEditor.previousChange');
+    // Change navigation: alt+f5/shift+alt+f5 in diff editors and normal modified editors; f7/shift+f7 only for word highlights
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 0 }), null);
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: '0' }), null);
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 2 }), 'workbench.action.editor.nextChange');
+    assert.equal(resolve(win, 'shift+alt+f5', { textCompareEditorVisible: false, editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: '2' }), 'workbench.action.editor.previousChange');
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true, editorTextFocus: true, quickDiffDecorationCount: 2 }), 'workbench.action.compareEditor.nextChange');
+    assert.equal(resolve(win, 'shift+alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true, editorTextFocus: true, quickDiffDecorationCount: 2 }), 'workbench.action.compareEditor.previousChange');
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: false, editorTextFocus: true, quickDiffDecorationCount: 2 }), 'workbench.action.editor.nextChange');
+    assert.equal(resolve(win, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: false, editorTextFocus: false, quickDiffDecorationCount: 0 }), 'workbench.action.compareEditor.nextChange');
     assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.next');
-    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'workbench.action.compareEditor.nextChange');
+    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.next');
+    assert.equal(resolve(win, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
     assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: false }), 'editor.action.wordHighlight.prev');
-    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'workbench.action.compareEditor.previousChange');
+    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.prev');
+    assert.equal(resolve(win, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
 
     // Close folder, permanent delete, and search query details context gating
     assert.equal(resolve(win, 'ctrl+k f', { workspaceFolderCount: 0 }), null);
@@ -1026,13 +1076,19 @@ describe('default keymaps structural integrity and VS Code 1.149 parity', () => 
     assert.equal(resolve(macLayered, 'cmd+k cmd+n', { editorTextFocus: true, isInDiffEditor: true, isInDiffRightEditor: true, resourceScheme: 'git' }), 'git.unstageSelectedRanges');
     assert.equal(resolve(macLayered, 'cmd+k cmd+k', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.selectFromAnchorToCursor');
     assert.equal(resolve(macLayered, 'escape', { editorTextFocus: true, selectionAnchorSet: true }), 'editor.action.cancelSelectionAnchor');
-    assert.equal(resolve(macLayered, 'alt+f5', { textCompareEditorVisible: true }), 'workbench.action.compareEditor.nextChange');
-    assert.equal(resolve(macLayered, 'shift+alt+f5', { textCompareEditorVisible: true }), 'workbench.action.compareEditor.previousChange');
-    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'workbench.action.compareEditor.nextChange');
-    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'workbench.action.compareEditor.previousChange');
-    assert.equal(resolve(macLayered, 'shift+cmd+.', { editorIsOpen: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
-    assert.equal(resolve(macLayered, 'shift+cmd+.', { editorIsOpen: false, editorTextFocus: true, editorReadonly: false }), 'editor.action.inPlaceReplace.down');
-    assert.equal(resolve(macLayered, 'ctrl+shift+.', { editorIsOpen: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(macLayered, 'alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.nextChange');
+    assert.equal(resolve(macLayered, 'shift+alt+f5', { textCompareEditorVisible: true, textCompareEditorActive: true }), 'workbench.action.compareEditor.previousChange');
+    assert.equal(resolve(macLayered, 'alt+f5', { editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 1 }), 'workbench.action.editor.nextChange');
+    assert.equal(resolve(macLayered, 'shift+alt+f5', { editorTextFocus: true, textCompareEditorActive: false, quickDiffDecorationCount: 1 }), 'workbench.action.editor.previousChange');
+    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.next');
+    assert.equal(resolve(macLayered, 'f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
+    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: true, isInDiffEditor: true }), 'editor.action.wordHighlight.prev');
+    assert.equal(resolve(macLayered, 'shift+f7', { editorTextFocus: true, hasWordHighlights: false, isInDiffEditor: true }), null);
+    assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': false, breadcrumbsPossible: true, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.toggleToOn');
+    assert.equal(resolve(macLayered, 'shift+cmd+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: false, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'editor.action.inPlaceReplace.down');
+    assert.equal(resolve(macLayered, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': true, breadcrumbsPossible: true, breadcrumbsVisible: true, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.focusAndSelect');
+    assert.equal(resolve(macLayered, 'ctrl+shift+.', { 'config.breadcrumbs.enabled': false, breadcrumbsPossible: true, breadcrumbsVisible: false, editorTextFocus: true, editorReadonly: false }), 'breadcrumbs.toggleToOn');
     assert.equal(resolve(macLayered, 'alt+cmd+backspace', { filesExplorerFocus: true, foldersViewVisible: true }), 'deleteFile');
     assert.equal(resolve(macLayered, 'alt+cmd+backspace', { filesExplorerFocus: true, foldersViewVisible: true, inputFocus: true }), null);
     assert.equal(resolve(macLayered, 'cmd+k f', { workspaceFolderCount: 0 }), null);

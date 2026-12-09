@@ -123,7 +123,7 @@ impl Default for OutlineSectionState {
 impl OutlineSectionState {
     pub fn new() -> Self {
         Self {
-            collapsed: false,
+            collapsed: true,
             symbols: Vec::new(),
             expanded_ids: HashSet::new(),
             selected_id: None,

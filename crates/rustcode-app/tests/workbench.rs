@@ -63,7 +63,7 @@ fn test_end_to_end_gpui_presentation_layer() {
     let files_icon = rustcode_platform::render::codicon("files").unwrap().to_string();
     assert!(scene.contains_text(&files_icon));
     // - Explorer tree items
-    assert!(scene.contains_text("workspace"));
+    assert!(scene.contains_text("WORKSPACE"));
     assert!(scene.contains_text("main.rs"));
     // - Editor buffer text & gutter
     assert!(scene.contains_text("fn main() {"));

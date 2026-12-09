@@ -631,7 +631,13 @@ fn test_end_to_end_breadcrumbs_minimap_and_settings_live_toggles() {
     window.sync_configuration();
 
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("workspace"));
+    assert!(!window
+        .view
+        .editor_area
+        .breadcrumbs
+        .items
+        .iter()
+        .any(|i| i.label == "workspace"));
     assert!(scene.contains_text("src"));
     assert!(scene.contains_text("lib.rs"));
     assert!(scene.contains_text("Engine"));
@@ -939,7 +945,7 @@ fn test_end_to_end_notebook_breadcrumbs_and_accessibility() {
         .iter()
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(bc_labels, vec!["workspace", "notebooks", "demo.ipynb"]);
+    assert_eq!(bc_labels, vec!["notebooks", "demo.ipynb"]);
     assert!(tree.find_by_id("notebook.cells").is_some());
     assert!(!tree.find_by_role(AccessibleRole::StatusBar).is_empty());
 }

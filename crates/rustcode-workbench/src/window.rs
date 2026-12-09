@@ -727,6 +727,7 @@ impl WorkbenchWindow {
             config.get_value("editor.semanticTokenColorCustomizations"),
         ));
 
+        let localizer = view.localizer.clone();
         let mut win = Self {
             view,
             config,
@@ -772,7 +773,7 @@ impl WorkbenchWindow {
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
             workspace_edit_undo: WorkspaceEditUndoStack::new(),
-            localizer: Localizer::default(),
+            localizer,
             argv_path: Some(AppPaths::default().argv_file()),
             synced_output_revision: 0,
             synced_terminal_revision: 0,
@@ -1803,6 +1804,9 @@ impl WorkbenchWindow {
         self.context_keys.set_bool("isWorkspaceTrusted", trusted);
         self.view.cached_context_keys = Some(self.context_keys.clone());
         self.view.is_restricted_mode = !trusted;
+        if trusted || prev_trusted != trusted {
+            self.view.trust_banner_dismissed = false;
+        }
 
         if trusted {
             self.view
@@ -6324,6 +6328,7 @@ impl WorkbenchWindow {
             .sync_breadcrumbs(Some(&self.view.workspace));
         self.view.focused_region = FocusedRegion::Editor;
         self.sync_focus_context_keys();
+        self.sync_live_context_keys();
         self.view.sync_scm_status_bar();
         Ok(())
     }
@@ -6390,6 +6395,7 @@ impl WorkbenchWindow {
                 self.configure_diff_editor_for_uri(&path_str, Some(resolved_path));
                 self.view.focused_region = FocusedRegion::Editor;
                 self.sync_focus_context_keys();
+                self.sync_live_context_keys();
             }
             ScmAction::InitializeRepository => {
                 if !self.view.scm_view.is_repo_active() {
@@ -8803,7 +8809,6 @@ impl WorkbenchWindow {
                                                 .snippet_session
                                                 .as_ref()
                                                 .is_some_and(|s| !s.finished)
-                                            || ed.cursor_state.has_multiple_cursors()
                                     });
                             if !defer_cancel_anchor_to_editor_widget
                                 && (!terminal_focused || self.terminal_should_skip_shell(&cmd_id))
@@ -10407,6 +10412,9 @@ impl WorkbenchWindow {
             "workbench.trust.grant" => {
                 let _ = self.grant_workspace_trust();
             }
+            "workbench.trust.learnMore" => {
+                let _ = self.open_external_url("https://aka.ms/vscode-workspace-trust");
+            }
             "workbench.action.importVSCodeSettings" => {
                 self.pending_migration_requests.push("prompt".to_string());
             }
@@ -11361,6 +11369,7 @@ impl WorkbenchWindow {
         self.sync_diagnostics();
         self.sync_active_editor_outline();
         self.sync_active_editor_git_gutter();
+        self.sync_live_context_keys();
         self.sync_window_title();
         self.sync_live_status_bar_items();
     }
@@ -15382,8 +15391,8 @@ mod tests {
             .await;
 
         let hidden_scene = window.render(&mut surface);
-        assert!(!hidden_scene.contains_text("Project Outline"));
-        assert!(!hidden_scene.contains_text("Bad When View"));
+        assert!(!hidden_scene.contains_text("PROJECT OUTLINE"));
+        assert!(!hidden_scene.contains_text("BAD WHEN VIEW"));
 
         window.context_keys.set_bool("hasProj", true);
         window.sync_tree_views();
@@ -15412,10 +15421,10 @@ mod tests {
         tokio::task::yield_now().await;
 
         let visible_scene = window.render(&mut surface);
-        assert!(visible_scene.contains_text("Project Outline"));
+        assert!(visible_scene.contains_text("PROJECT OUTLINE"));
         assert!(visible_scene.contains_text("pkg_root"));
         assert!(visible_scene.contains_text("win_file.rs"));
-        assert!(!visible_scene.contains_text("Bad When View"));
+        assert!(!visible_scene.contains_text("BAD WHEN VIEW"));
 
         // Click pkg_root -> executes command AND toggles expand -> triggers child fetch (id 2)
         let tree1 = window.accessibility_tree(bounds);
@@ -17000,11 +17009,28 @@ mod tests {
             .trust_views
             .contains_key("rustcode://trust"));
 
+        // Trust Learn More command opens VS Code Workspace Trust documentation URL
+        window.handle_builtin_command_effects("workbench.trust.learnMore");
+        assert!(window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == "builtin:externalUrl"
+                && n.message.contains("https://aka.ms/vscode-workspace-trust")));
+
+        // Dismissing banner stays dismissed while untrusted, then reappears after trust -> revoke
+        window.view.trust_banner_dismissed = true;
+        assert!(!window.view.is_trust_banner_visible());
+        window.sync_workspace_trust();
+        assert!(window.view.trust_banner_dismissed);
+
         // Grant trust clears banner, updates context key & removes status bar badge
         window.handle_builtin_command_effects("workbench.trust.grant");
         assert!(window.is_workspace_trusted());
         assert_eq!(window.context_keys.get_bool("isWorkspaceTrusted"), Some(true));
         assert!(!window.view.is_restricted_mode);
+        assert!(!window.view.trust_banner_dismissed);
         assert!(window
             .view
             .status_bar
@@ -17012,10 +17038,11 @@ mod tests {
             .item("workbench.status.workspaceTrust")
             .is_none());
 
-        // Revoke returns to Restricted Mode
+        // Revoke returns to Restricted Mode and shows banner again
         window.handle_builtin_command_effects("workbench.trust.revoke");
         assert!(!window.is_workspace_trusted());
         assert!(window.view.is_restricted_mode);
+        assert!(window.view.is_trust_banner_visible());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

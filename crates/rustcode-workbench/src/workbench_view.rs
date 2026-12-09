@@ -79,6 +79,15 @@ pub enum WorkbenchSash {
     Panel,
 }
 
+/// Hit-test rectangles for the full-width Restricted Mode banner beneath the title bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrustBannerRects {
+    pub banner: Rect,
+    pub manage: Rect,
+    pub learn_more: Rect,
+    pub close: Rect,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkbenchAction {
     ExecuteCommand(String),
@@ -185,7 +194,8 @@ pub struct WorkbenchView {
     pub(crate) cached_config: Option<ConfigurationService>,
     pub(crate) pending_ext_status_bar: RwLock<Option<Vec<StatusBarItem>>>,
     pub is_restricted_mode: bool,
-    pub trust_banner_rects: RwLock<Option<(Rect, Rect)>>,
+    pub trust_banner_dismissed: bool,
+    pub trust_banner_rects: RwLock<Option<TrustBannerRects>>,
     pub ui_font_metrics: Option<FontMetrics>,
     pub terminal_font_metrics: Option<FontMetrics>,
     last_editor_font: RwLock<FontMetrics>,
@@ -267,6 +277,7 @@ impl WorkbenchView {
             cached_config: None,
             pending_ext_status_bar: RwLock::new(None),
             is_restricted_mode: false,
+            trust_banner_dismissed: false,
             trust_banner_rects: RwLock::new(None),
             ui_font_metrics: None,
             terminal_font_metrics: None,
@@ -439,7 +450,7 @@ impl WorkbenchView {
                     .ime_cursor_area(content_rect, &eff_terminal)
             }
             FocusedRegion::Editor => {
-                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                let eff_editor_rect = regions.editor_area;
                 if let Some(tab) = self.editor_area.model.current_group_ref().active_tab() {
                     if let Some(nb) = self.editor_area.notebooks.get(&tab.uri) {
                         if let Some(area) = nb.active_ime_cursor_area() {
@@ -768,8 +779,7 @@ impl WorkbenchView {
             return CursorShape::Grab;
         }
         if self.editor_area.active_sash_drag.is_some() {
-            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-            return self.editor_area.cursor_shape_at(pos, eff_editor_rect);
+            return self.editor_area.cursor_shape_at(pos, regions.editor_area);
         }
 
         // Topmost overlays
@@ -875,6 +885,18 @@ impl WorkbenchView {
         if self.layout.title_bar_visible && regions.title_bar.contains(pos) {
             return self.title_bar.cursor_shape_at(pos, regions.title_bar, bounds);
         }
+        if regions.trust_banner.is_finite_positive() && regions.trust_banner.contains(pos) {
+            let rects = (*self.trust_banner_rects.read())
+                .filter(|r| r.banner == regions.trust_banner)
+                .unwrap_or_else(|| self.compute_trust_banner_rects(regions.trust_banner, &eff_ui));
+            if rects.manage.contains(pos)
+                || rects.learn_more.contains(pos)
+                || rects.close.contains(pos)
+            {
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
         if self.layout.activity_bar_visible && regions.activity_bar.contains(pos) {
             return self.activity_bar.cursor_shape_at(pos, regions.activity_bar);
         }
@@ -942,14 +964,8 @@ impl WorkbenchView {
             }
             return CursorShape::Default;
         }
-        if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read() {
-            if trust_rect.contains(pos) || manage_rect.contains(pos) {
-                return CursorShape::Pointer;
-            }
-        }
-        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-        if eff_editor_rect.contains(pos) {
-            return self.editor_area.cursor_shape_at(pos, eff_editor_rect);
+        if regions.editor_area.contains(pos) {
+            return self.editor_area.cursor_shape_at(pos, regions.editor_area);
         }
 
         CursorShape::Default
@@ -995,28 +1011,139 @@ impl WorkbenchView {
         self.focused_region = FocusedRegion::Editor;
     }
 
-    pub fn split_trust_banner_rect(&self, editor_rect: Rect) -> (Option<Rect>, Rect) {
-        const BANNER_H: f32 = 28.0;
-        if self.is_restricted_mode
-            && editor_rect.is_finite_positive()
-            && editor_rect.height() > 80.0
-        {
-            let banner = Rect::from_xywh(
-                editor_rect.min_x(),
-                editor_rect.min_y(),
-                editor_rect.width(),
-                BANNER_H,
-            );
-            let body = Rect::from_xywh(
-                editor_rect.min_x(),
-                editor_rect.min_y() + BANNER_H,
-                editor_rect.width(),
-                (editor_rect.height() - BANNER_H).max(0.0),
-            );
-            (Some(banner), body)
+    /// Returns `true` when the Restricted Mode banner is active and has not been dismissed for
+    /// the current session.
+    pub fn is_trust_banner_visible(&self) -> bool {
+        self.is_restricted_mode && !self.trust_banner_dismissed
+    }
+
+    fn active_banner_height(&self) -> f32 {
+        if self.is_trust_banner_visible() {
+            crate::layout::WorkbenchLayout::BANNER_HEIGHT
         } else {
-            (None, editor_rect)
+            0.0
         }
+    }
+
+    /// Returns the localized Restricted Mode banner message matching VS Code's folder,
+    /// workspace, or window wording (`workspace.contribution.ts`).
+    pub fn trust_banner_message(&self) -> String {
+        let specific_key = if self.workspace.is_multi_root()
+            || self.workspace.configuration_file.is_some()
+        {
+            "trust.bannerMessageWorkspace"
+        } else if !self.workspace.folders().is_empty() {
+            "trust.bannerMessageFolder"
+        } else {
+            "trust.bannerMessage"
+        };
+        if specific_key != "trust.bannerMessage" {
+            let specific = self.localizer.chrome(specific_key);
+            let default_specific = rustcode_platform::i18n::find_chrome_entry(specific_key)
+                .map(|e| e.default_en)
+                .unwrap_or("");
+            if specific != default_specific {
+                return specific;
+            }
+            // Honor translations registered on the generic `trust.bannerMessage` catalog key.
+            let generic = self.localizer.chrome("trust.bannerMessage");
+            let default_generic = rustcode_platform::i18n::find_chrome_entry("trust.bannerMessage")
+                .map(|e| e.default_en)
+                .unwrap_or("");
+            if generic != default_generic {
+                return generic;
+            }
+            return specific;
+        }
+        self.localizer.chrome("trust.bannerMessage")
+    }
+
+    pub fn trust_banner_manage_label(&self) -> String {
+        self.localizer.chrome("trust.manageAction")
+    }
+
+    pub fn trust_banner_learn_more_label(&self) -> String {
+        self.localizer.chrome("trust.learnMoreAction")
+    }
+
+    /// Compute exact hit-test rectangles for the Restricted Mode banner's links and close button.
+    pub fn compute_trust_banner_rects(
+        &self,
+        banner_rect: Rect,
+        ui_font: &FontMetrics,
+    ) -> TrustBannerRects {
+        let text_font_size = (ui_font.font_size * 0.88).max(1.0);
+        let icon_font_size = (ui_font.font_size * 0.96).max(1.0);
+        let close_size = 20.0f32.min(banner_rect.height());
+        let close_y = banner_rect.min_y() + ((banner_rect.height() - close_size) * 0.5).max(0.0);
+        let close = Rect::from_xywh(
+            (banner_rect.max_x() - close_size - 8.0).max(banner_rect.min_x()),
+            close_y,
+            close_size,
+            close_size,
+        );
+
+        let shield_x = banner_rect.min_x() + 12.0;
+        let shield_w = measure_label_width("$(shield)", ui_font, icon_font_size).max(14.0);
+        let msg_x = shield_x + shield_w + 8.0;
+
+        let msg = self.trust_banner_message();
+        let manage_label = self.trust_banner_manage_label();
+        let learn_more_label = self.trust_banner_learn_more_label();
+
+        let msg_w = ui_font.text_width_sized(&msg, text_font_size);
+        let manage_w = ui_font
+            .text_width_sized(&manage_label, text_font_size)
+            .max(36.0);
+        let learn_more_w = ui_font
+            .text_width_sized(&learn_more_label, text_font_size)
+            .max(52.0);
+        let link_gap = 12.0;
+        let msg_links_gap = 12.0;
+        let links_total_w = manage_w + link_gap + learn_more_w;
+
+        let right_limit = (close.min_x() - 10.0).max(msg_x);
+        let avail_for_msg = (right_limit - msg_x - msg_links_gap - links_total_w).max(0.0);
+        let rendered_msg_w = msg_w.min(avail_for_msg);
+
+        let link_h = banner_rect.height().min(22.0);
+        let link_y = banner_rect.min_y() + ((banner_rect.height() - link_h) * 0.5).max(0.0);
+
+        let manage_x = (msg_x
+            + rendered_msg_w
+            + if rendered_msg_w > 0.0 {
+                msg_links_gap
+            } else {
+                0.0
+            })
+        .min((right_limit - links_total_w).max(msg_x));
+        let manage = Rect::from_xywh(
+            manage_x,
+            link_y,
+            manage_w.min((right_limit - manage_x).max(0.0)),
+            link_h,
+        );
+        let learn_more_x = manage.max_x() + link_gap;
+        let learn_more = Rect::from_xywh(
+            learn_more_x,
+            link_y,
+            learn_more_w.min((right_limit - learn_more_x).max(0.0)),
+            link_h,
+        );
+
+        TrustBannerRects {
+            banner: banner_rect,
+            manage,
+            learn_more,
+            close,
+        }
+    }
+
+    /// Legacy helper preserved for callers expecting `(banner, editor_rect)`.
+    /// The Restricted Mode banner now spans the full window width directly beneath the title bar
+    /// via `compute_regions(bounds).trust_banner`, so `regions.editor_area` is already shifted.
+    pub fn split_trust_banner_rect(&self, editor_rect: Rect) -> (Option<Rect>, Rect) {
+        (None, editor_rect)
     }
 
     pub fn open_notebook(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
@@ -1475,7 +1602,7 @@ impl WorkbenchView {
 
     fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
         self.layout
-            .compute_sashes(bounds)
+            .compute_sashes_with_banner(bounds, self.active_banner_height())
             .into_iter()
             .map(|s| {
                 let kind = match s.kind {
@@ -1497,7 +1624,9 @@ impl WorkbenchView {
             WorkbenchSash::SecondarySidebar => LayoutSashKind::SecondarySidebar,
             WorkbenchSash::Panel => LayoutSashKind::Panel,
         };
-        self.layout.mutate(|l| l.apply_sash_drag(kind, pos, bounds));
+        let banner_h = self.active_banner_height();
+        self.layout
+            .mutate(|l| l.apply_sash_drag_with_banner(kind, pos, bounds, banner_h));
     }
 
     fn secondary_sidebar_outline_items(&self) -> Vec<(String, u32)> {
@@ -2492,6 +2621,7 @@ impl WorkbenchView {
             let zero = Rect::zero();
             return WorkbenchRegions {
                 title_bar: zero,
+                trust_banner: zero,
                 activity_bar: zero,
                 sidebar: zero,
                 secondary_sidebar: zero,
@@ -2509,7 +2639,9 @@ impl WorkbenchView {
             }
         };
 
-        let g = self.layout.compute_regions(bounds);
+        let g = self
+            .layout
+            .compute_regions_with_banner(bounds, self.active_banner_height());
         let use_centered = self.layout.centered_layout.enabled
             && (!self.layout.centered_layout.auto_resize
                 || self.editor_area.model.groups.len() <= 1);
@@ -2530,6 +2662,7 @@ impl WorkbenchView {
 
         WorkbenchRegions {
             title_bar: sanitize(g.title_bar),
+            trust_banner: sanitize(g.banner),
             activity_bar: sanitize(g.activity_bar),
             sidebar: sanitize(g.primary_sidebar_content),
             secondary_sidebar: sanitize(g.secondary_sidebar),
@@ -3496,6 +3629,7 @@ impl WorkbenchView {
 
 pub struct WorkbenchRegions {
     pub title_bar: Rect,
+    pub trust_banner: Rect,
     pub activity_bar: Rect,
     pub sidebar: Rect,
     pub secondary_sidebar: Rect,
@@ -3544,6 +3678,117 @@ impl View for WorkbenchView {
                 .render_bar(regions.title_bar, theme, ui_font, scene);
         }
 
+        // 1c. Restricted Mode banner (full window width directly under title bar)
+        if regions.trust_banner.is_finite_positive() {
+            let banner_rect = regions.trust_banner;
+            let rects = self.compute_trust_banner_rects(banner_rect, ui_font);
+            let text_font_size = (ui_font.font_size * 0.88).max(1.0);
+            let icon_font_size = (ui_font.font_size * 0.96).max(1.0);
+            let text_y =
+                banner_rect.min_y() + ((banner_rect.height() - ui_font.line_height) * 0.5).max(0.0);
+
+            scene.push_clip(banner_rect);
+            scene.push_finite_quad(
+                Quad::new(banner_rect)
+                    .with_background(theme.list_active_selection_bg)
+                    .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+            );
+
+            // Shield icon on the left
+            let shield_x = banner_rect.min_x() + 12.0;
+            let shield_w = measure_label_width("$(shield)", ui_font, icon_font_size).max(14.0);
+            let _ = push_label_glyph_runs(
+                scene,
+                "$(shield)",
+                Point::new(shield_x, text_y),
+                Rect::from_xywh(
+                    shield_x,
+                    banner_rect.min_y(),
+                    shield_w + 4.0,
+                    banner_rect.height(),
+                ),
+                ui_font,
+                icon_font_size,
+                theme.editor_info_foreground,
+                false,
+                false,
+                false,
+            );
+
+            // Localized Restricted Mode message (folder / workspace / window)
+            let msg = self.trust_banner_message();
+            let msg_x = shield_x + shield_w + 8.0;
+            let msg_clip_w = (rects.manage.min_x() - msg_x - 8.0).max(0.0);
+            if msg_clip_w > 4.0 {
+                let msg_clip = Rect::from_xywh(
+                    msg_x,
+                    banner_rect.min_y(),
+                    msg_clip_w,
+                    banner_rect.height(),
+                );
+                scene.push_clip(msg_clip);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        msg,
+                        Point::new(msg_x, text_y),
+                        msg_clip,
+                        theme.chrome.list_selection_fg,
+                        text_font_size,
+                    )
+                    .with_font_metrics(ui_font),
+                );
+                scene.pop_clip();
+            }
+
+            // "Manage" and "Learn More" links
+            let manage_label = self.trust_banner_manage_label();
+            let _ = push_label_glyph_runs(
+                scene,
+                &manage_label,
+                Point::new(rects.manage.min_x(), text_y),
+                rects.manage,
+                ui_font,
+                text_font_size,
+                theme.chrome.link_fg,
+                false,
+                false,
+                true,
+            );
+            let learn_more_label = self.trust_banner_learn_more_label();
+            let _ = push_label_glyph_runs(
+                scene,
+                &learn_more_label,
+                Point::new(rects.learn_more.min_x(), text_y),
+                rects.learn_more,
+                ui_font,
+                text_font_size,
+                theme.chrome.link_fg,
+                false,
+                false,
+                true,
+            );
+
+            // Right-aligned close button (× / $(close))
+            let close_w = measure_label_width("$(close)", ui_font, icon_font_size);
+            let close_x = rects.close.min_x() + ((rects.close.width() - close_w) * 0.5).max(0.0);
+            let _ = push_label_glyph_runs(
+                scene,
+                "$(close)",
+                Point::new(close_x, text_y),
+                rects.close,
+                ui_font,
+                icon_font_size,
+                theme.chrome.list_selection_fg,
+                false,
+                false,
+                false,
+            );
+            scene.pop_clip();
+            *self.trust_banner_rects.write() = Some(rects);
+        } else {
+            *self.trust_banner_rects.write() = None;
+        }
+
         // 2. Activity bar
         if self.layout.activity_bar_visible {
             self.activity_bar
@@ -3565,13 +3810,15 @@ impl View for WorkbenchView {
             );
         }
 
-        // 4. Editor area (with optional Centered Layout margins & Restricted Mode banner)
+        // 4. Editor area (with optional Centered Layout margins)
         if self.layout.centered_layout.enabled
             && (!self.layout.centered_layout.auto_resize
                 || self.editor_area.model.groups.len() <= 1)
             && regions.editor_area.is_finite_positive()
         {
-            let g = self.layout.compute_regions(bounds);
+            let g = self
+                .layout
+                .compute_regions_with_banner(bounds, self.active_banner_height());
             if g.centered_left_margin.is_finite_positive() {
                 scene.push_finite_quad(
                     Quad::new(g.centered_left_margin)
@@ -3587,79 +3834,7 @@ impl View for WorkbenchView {
                 );
             }
         }
-        let (banner_opt, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-        if let Some(banner_rect) = banner_opt {
-            scene.push_finite_quad(
-                Quad::new(banner_rect)
-                    .with_background(theme.panel_bg)
-                    .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
-            );
-            let btn_font_size = ui_font.font_size * 0.82;
-            let manage_w = (ui_font.text_width_sized("Manage", btn_font_size) + 16.0).max(66.0);
-            let trust_w = (ui_font.text_width_sized("Trust", btn_font_size) + 16.0).max(58.0);
-            let manage_rect = Rect::from_xywh(
-                banner_rect.max_x() - manage_w - 8.0,
-                banner_rect.min_y() + 4.0,
-                manage_w,
-                20.0,
-            );
-            let trust_rect = Rect::from_xywh(
-                manage_rect.min_x() - trust_w - 6.0,
-                banner_rect.min_y() + 4.0,
-                trust_w,
-                20.0,
-            );
-            let text_w = (trust_rect.min_x() - banner_rect.min_x() - 18.0).max(20.0);
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "Restricted Mode is intended for safe code browsing.".to_string(),
-                    Point::new(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0),
-                    Rect::from_xywh(
-                        banner_rect.min_x() + 10.0,
-                        banner_rect.min_y() + 5.0,
-                        text_w,
-                        ui_font.line_height,
-                    ),
-                    theme.editor_warning_foreground,
-                    ui_font.font_size * 0.86,
-                )
-                .with_font_metrics(ui_font),
-            );
-            scene.push_finite_quad(
-                Quad::new(trust_rect)
-                    .with_background(theme.command_palette_selected_bg)
-                    .with_corner_radius(2.0),
-            );
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "Trust".to_string(),
-                    Point::new(trust_rect.min_x() + 8.0, trust_rect.min_y() + 2.0),
-                    trust_rect,
-                    theme.activity_bar_fg,
-                    btn_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
-            scene.push_finite_quad(
-                Quad::new(manage_rect)
-                    .with_background(theme.editor_background)
-                    .with_border(theme.panel_border, 1.0)
-                    .with_corner_radius(2.0),
-            );
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "Manage".to_string(),
-                    Point::new(manage_rect.min_x() + 8.0, manage_rect.min_y() + 2.0),
-                    manage_rect,
-                    theme.editor_foreground,
-                    btn_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
-            *self.trust_banner_rects.write() = Some((trust_rect, manage_rect));
-        } else {
-            *self.trust_banner_rects.write() = None;
-        }
+        let eff_editor_rect = regions.editor_area;
 
         self.editor_area
             .render_with_fonts(eff_editor_rect, theme, ui_font, &eff_editor_font, scene);
@@ -4170,7 +4345,7 @@ impl View for WorkbenchView {
 
         // A file dragged from the Explorer: mark the target group and label the pointer.
         if let Some(drag) = self.explorer.drag_state.as_ref().filter(|d| d.active) {
-            let (_, editors) = self.split_trust_banner_rect(regions.editor_area);
+            let editors = regions.editor_area;
             if !drag.is_dir && editors.contains(drag.current_pos) {
                 let target = self
                     .editor_area
@@ -4393,32 +4568,28 @@ impl View for WorkbenchView {
 
         // Inline Peek Hierarchy & Git Gutter Diff Peek & Debug Hover overlays
         if self.peek_hierarchy.is_open {
-            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let peek_rect = Self::compute_inline_peek_rect(regions.editor_area);
             let res = self.peek_hierarchy.handle_event(event, peek_rect);
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
             }
         }
         if self.gutter_diff_peek.is_open {
-            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let peek_rect = Self::compute_inline_peek_rect(regions.editor_area);
             let res = self.gutter_diff_peek.handle_event(event, peek_rect);
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
             }
         }
         if self.testing_view.is_peek_open() {
-            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let peek_rect = Self::compute_inline_peek_rect(regions.editor_area);
             let res = self.testing_view.handle_peek_event(event, peek_rect);
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
             }
         }
         if self.debug_hover.is_visible {
-            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-            let res = self.debug_hover.handle_event(event, eff_editor_rect);
+            let res = self.debug_hover.handle_event(event, regions.editor_area);
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
             }
@@ -4460,9 +4631,7 @@ impl View for WorkbenchView {
                 }
                 if res == EventResult::Consumed {
                     if matches!(event, InputEvent::MouseMove(_)) {
-                        let (_, eff_editor_rect) =
-                            self.split_trust_banner_rect(regions.editor_area);
-                        let _ = self.clear_editor_tab_hover(eff_editor_rect);
+                        let _ = self.clear_editor_tab_hover(regions.editor_area);
                     }
                     return EventResult::Consumed;
                 }
@@ -4473,6 +4642,34 @@ impl View for WorkbenchView {
 
         match event {
             InputEvent::MouseDown(mouse) => {
+                // Full-width Restricted Mode banner directly beneath the title bar
+                if regions.trust_banner.is_finite_positive()
+                    && regions.trust_banner.contains(mouse.position)
+                {
+                    if mouse.button == MouseButton::Left {
+                        let base_font = self.last_editor_font.read().clone();
+                        let eff_ui = self.effective_ui_font_metrics(&base_font);
+                        let rects = (*self.trust_banner_rects.read())
+                            .filter(|r| r.banner == regions.trust_banner)
+                            .unwrap_or_else(|| {
+                                self.compute_trust_banner_rects(regions.trust_banner, &eff_ui)
+                            });
+                        if rects.manage.contains(mouse.position) {
+                            self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                "workbench.trust.manage".to_string(),
+                            ));
+                        } else if rects.learn_more.contains(mouse.position) {
+                            self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                "workbench.trust.learnMore".to_string(),
+                            ));
+                        } else if rects.close.contains(mouse.position) {
+                            self.trust_banner_dismissed = true;
+                            *self.trust_banner_rects.write() = None;
+                        }
+                    }
+                    return EventResult::Consumed;
+                }
+
                 // Priority 0: Draggable Workbench sashes (±4px hit margin)
                 if mouse.button == MouseButton::Left {
                     for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
@@ -4608,7 +4805,7 @@ impl View for WorkbenchView {
                         }
                         return EventResult::Consumed;
                     } else if regions.editor_area.contains(mouse.position) {
-                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                        let eff_editor_rect = regions.editor_area;
                         self.focused_region = FocusedRegion::Editor;
                         self.secondary_sidebar_focused = false;
                         if self.editor_area.tab_bar_contains(eff_editor_rect, mouse.position) {
@@ -4823,25 +5020,7 @@ impl View for WorkbenchView {
                     }
                     EventResult::Consumed
                 } else if regions.editor_area.contains(mouse.position) {
-                    let (banner_opt, eff_editor_rect) =
-                        self.split_trust_banner_rect(regions.editor_area);
-                    if let Some(banner_rect) = banner_opt {
-                        if banner_rect.contains(mouse.position) {
-                            if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read()
-                            {
-                                if trust_rect.contains(mouse.position) {
-                                    self.last_action = Some(WorkbenchAction::ExecuteCommand(
-                                        "workbench.trust.grant".to_string(),
-                                    ));
-                                } else if manage_rect.contains(mouse.position) {
-                                    self.last_action = Some(WorkbenchAction::ExecuteCommand(
-                                        "workbench.trust.manage".to_string(),
-                                    ));
-                                }
-                            }
-                            return EventResult::Consumed;
-                        }
-                    }
+                    let eff_editor_rect = regions.editor_area;
                     self.focused_region = FocusedRegion::Editor;
                     self.secondary_sidebar_focused = false;
                     self.sync_chrome_focus();
@@ -4954,7 +5133,7 @@ impl View for WorkbenchView {
 
                 match self.focused_region {
                     FocusedRegion::Editor => {
-                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                        let eff_editor_rect = regions.editor_area;
                         if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect)
                         {
                             return res;
@@ -5037,7 +5216,7 @@ impl View for WorkbenchView {
                     let active_tab = self.layout.active_panel_tab.clone();
                     self.handle_placed_view_event(&active_tab, event, content_rect, false)
                 } else {
-                    let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                    let eff_editor_rect = regions.editor_area;
                     if eff_editor_rect.contains(scroll.position) {
                         if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect)
                         {
@@ -5050,7 +5229,7 @@ impl View for WorkbenchView {
                 }
             }
             InputEvent::MouseMove(mouse) => {
-                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                let eff_editor_rect = regions.editor_area;
                 if let Some(sash) = self.active_sash {
                     let _ = self.clear_editor_tab_hover(eff_editor_rect);
                     self.update_sash_drag(sash, mouse.position, bounds);
@@ -5137,7 +5316,7 @@ impl View for WorkbenchView {
                     self.process_extensions_action();
                     return res;
                 }
-                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                let eff_editor_rect = regions.editor_area;
                 if self.explorer.drag_state.is_some() {
                     if eff_editor_rect.contains(mouse.position) {
                         if let Some(drag) = self.explorer.take_active_drag() {
@@ -5188,8 +5367,7 @@ impl View for WorkbenchView {
             InputEvent::ImeEnabled | InputEvent::ImeDisabled | InputEvent::ImePreedit { .. } => {
                 match self.focused_region {
                     FocusedRegion::Editor => {
-                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-                        self.editor_area.handle_event(event, eff_editor_rect)
+                        self.editor_area.handle_event(event, regions.editor_area)
                     }
                     FocusedRegion::Sidebar
                         if self.layout.sidebar_visible
@@ -5232,8 +5410,7 @@ impl View for WorkbenchView {
                     res
                 }
                 FocusedRegion::Editor => {
-                    let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
-                    let res = self.editor_area.handle_event(event, eff_editor_rect);
+                    let res = self.editor_area.handle_event(event, regions.editor_area);
                     if res == EventResult::Consumed && !text.is_empty() {
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     }
@@ -7011,7 +7188,7 @@ mod tests {
         wb.render(bounds, &theme, &mono_font, &mut Scene::new());
 
         let regions = wb.compute_regions(bounds);
-        let (_, eff_editor_rect) = wb.split_trust_banner_rect(regions.editor_area);
+        let eff_editor_rect = regions.editor_area;
         let ui_font = wb.effective_ui_font_metrics(&mono_font);
         let tab_rects = wb
             .editor_area
@@ -7268,5 +7445,185 @@ mod tests {
         assert!(wb.is_input_focused());
         assert!(!wb.is_files_explorer_focused());
         wb.is_command_palette_open = false;
+    }
+
+    #[test]
+    fn test_restricted_mode_banner_full_width_links_icons_i18n_and_dismiss() {
+        use rustcode_platform::render::MouseEvent;
+
+        let mut wb = WorkbenchView::new();
+        wb.layout.mutate(|l| {
+            l.title_bar_visible = true;
+            l.sidebar_visible = true;
+            l.secondary_sidebar_visible = true;
+        });
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Untrusted empty window -> "Trust this window" wording
+        wb.is_restricted_mode = true;
+        let reg = wb.compute_regions(bounds);
+        assert_eq!(reg.trust_banner.min_x(), 0.0);
+        assert_eq!(reg.trust_banner.width(), 1280.0);
+        assert_eq!(reg.trust_banner.min_y(), reg.title_bar.max_y());
+        assert!(reg.trust_banner.height() > 0.0);
+        assert_eq!(reg.activity_bar.min_y(), reg.trust_banner.max_y());
+        assert_eq!(reg.sidebar.min_y(), reg.trust_banner.max_y());
+        assert_eq!(reg.editor_area.min_y(), reg.trust_banner.max_y());
+        assert_eq!(reg.secondary_sidebar.min_y(), reg.trust_banner.max_y());
+
+        let mut scene_win = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_win);
+        assert!(scene_win.contains_text(
+            "Restricted Mode is intended for safe code browsing. Trust this window to enable all features."
+        ));
+        assert!(scene_win.contains_text("Manage"));
+        assert!(scene_win.contains_text("Learn More"));
+        assert!(
+            !scene_win.glyph_runs().iter().any(|g| g.text == "Trust"),
+            "Restricted Mode banner should not render a standalone Trust button"
+        );
+        assert!(
+            scene_win.contains_text("\u{eb53}"),
+            "expected shield codicon in Restricted Mode banner"
+        );
+        assert!(
+            scene_win.contains_text("\u{ea76}"),
+            "expected close codicon in Restricted Mode banner"
+        );
+
+        // Single-folder workspace -> "Trust this folder" wording
+        wb.workspace = Workspace::from_folder(PathBuf::from("/sample-repo"));
+        let mut scene_folder = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_folder);
+        assert!(scene_folder.contains_text(
+            "Restricted Mode is intended for safe code browsing. Trust this folder to enable all features."
+        ));
+
+        // Multi-root workspace -> "Trust this workspace" wording
+        wb.workspace = Workspace::from_folders(vec![
+            PathBuf::from("/repo-a"),
+            PathBuf::from("/repo-b"),
+        ]);
+        let mut scene_ws = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_ws);
+        assert!(scene_ws.contains_text(
+            "Restricted Mode is intended for safe code browsing. Trust this workspace to enable all features."
+        ));
+
+        // Localized `trust.bannerMessage` flows from Localizer
+        let loc = Localizer::new("de");
+        loc.insert_translation(
+            "de",
+            "trust.bannerMessage",
+            "Eingeschraenkter Modus fuer sicheres Durchsuchen.",
+        );
+        wb.set_localizer(loc);
+        let mut scene_loc = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_loc);
+        assert!(scene_loc.contains_text("Eingeschraenkter Modus fuer sicheres Durchsuchen."));
+        wb.set_localizer(Localizer::default());
+
+        // Hit-testing & cursor shapes for Manage, Learn More, and Close
+        let mut scene_hit = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene_hit);
+        let banner_rects = (*wb.trust_banner_rects.read()).expect("banner rects cached");
+        assert!(banner_rects.banner.contains(Point::new(
+            banner_rects.manage.min_x() + 2.0,
+            banner_rects.manage.min_y() + 4.0
+        )));
+        assert!(banner_rects.manage.max_x() < banner_rects.learn_more.min_x());
+        assert!(banner_rects.learn_more.max_x() < banner_rects.close.min_x());
+
+        let manage_pt = Point::new(
+            banner_rects.manage.min_x() + banner_rects.manage.width() * 0.5,
+            banner_rects.manage.min_y() + banner_rects.manage.height() * 0.5,
+        );
+        let learn_pt = Point::new(
+            banner_rects.learn_more.min_x() + banner_rects.learn_more.width() * 0.5,
+            banner_rects.learn_more.min_y() + banner_rects.learn_more.height() * 0.5,
+        );
+        let close_pt = Point::new(
+            banner_rects.close.min_x() + banner_rects.close.width() * 0.5,
+            banner_rects.close.min_y() + banner_rects.close.height() * 0.5,
+        );
+        let text_pt = Point::new(
+            banner_rects.banner.min_x() + 40.0,
+            banner_rects.banner.min_y() + banner_rects.banner.height() * 0.5,
+        );
+
+        assert_eq!(wb.cursor_shape_at(manage_pt, bounds), CursorShape::Pointer);
+        assert_eq!(wb.cursor_shape_at(learn_pt, bounds), CursorShape::Pointer);
+        assert_eq!(wb.cursor_shape_at(close_pt, bounds), CursorShape::Pointer);
+        assert_eq!(wb.cursor_shape_at(text_pt, bounds), CursorShape::Default);
+
+        // Clicking Manage emits `workbench.trust.manage`
+        wb.last_action = None;
+        assert_eq!(
+            wb.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(manage_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            wb.last_action,
+            Some(WorkbenchAction::ExecuteCommand(
+                "workbench.trust.manage".to_string()
+            ))
+        );
+
+        // Clicking Learn More emits `workbench.trust.learnMore`
+        wb.last_action = None;
+        assert_eq!(
+            wb.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(learn_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            wb.last_action,
+            Some(WorkbenchAction::ExecuteCommand(
+                "workbench.trust.learnMore".to_string()
+            ))
+        );
+
+        // Clicking shifted sidebar and editor below the banner routes cleanly
+        let sidebar_pt = Point::new(reg.sidebar.min_x() + 20.0, reg.sidebar.min_y() + 10.0);
+        let _ = wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(sidebar_pt, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(wb.focused_region, FocusedRegion::Sidebar);
+
+        let editor_pt = Point::new(reg.editor_area.min_x() + 20.0, reg.editor_area.min_y() + 10.0);
+        let _ = wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(editor_pt, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(wb.focused_region, FocusedRegion::Editor);
+
+        // Clicking Close dismisses banner for the session and shifts all regions back up
+        wb.last_action = None;
+        assert_eq!(
+            wb.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(close_pt, MouseButton::Left)),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(wb.trust_banner_dismissed);
+        assert!(!wb.is_trust_banner_visible());
+        let reg_after = wb.compute_regions(bounds);
+        assert_eq!(reg_after.trust_banner, Rect::zero());
+        assert_eq!(reg_after.activity_bar.min_y(), reg_after.title_bar.max_y());
+        assert_eq!(reg_after.sidebar.min_y(), reg_after.title_bar.max_y());
+        assert_eq!(reg_after.editor_area.min_y(), reg_after.title_bar.max_y());
+        assert_eq!(
+            reg_after.secondary_sidebar.min_y(),
+            reg_after.title_bar.max_y()
+        );
     }
 }

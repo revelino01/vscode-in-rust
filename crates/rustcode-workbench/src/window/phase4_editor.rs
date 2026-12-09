@@ -2,7 +2,7 @@
 //! - `AutoSaveService` registration, edit notifications, default `"off"`, and unregister/close on tab close
 //! - Full Phase 4 editor settings sync (`ConfigurationService` with `[language]` overrides -> `EditorView`)
 //! - Extension `LanguageConfiguration`, TextMate grammars, and user/extension `SnippetRegistry` sync
-//! - Editable `DiffEditorView` live editing, save, inline hunk stage/revert, `F7`/`Shift+F7`, Compare Saved/Clipboard
+//! - Editable `DiffEditorView` live editing, save, inline hunk stage/revert, `Alt+F5`/`Shift+Alt+F5`, Compare Saved/Clipboard
 //! - Binary/hex read-only viewer fallback on binary file open
 //! - Cross-file `WorkspaceUndoStack` integration (Rename / Apply WorkspaceEdit / Replace All)
 //! - Complete M4.2/M4.4 editor navigation, multi-cursor, editing, folding & peek command dispatch
@@ -261,8 +261,16 @@ impl WorkbenchWindow {
             ("ctrl+k ctrl+.", "editor.removeManualFoldingRanges", Some("editorTextFocus")),
             ("alt+f5", "workbench.action.compareEditor.nextChange", Some("textCompareEditorVisible")),
             ("shift+alt+f5", "workbench.action.compareEditor.previousChange", Some("textCompareEditorVisible")),
-            ("f7", "workbench.action.compareEditor.nextChange", Some("isInDiffEditor")),
-            ("shift+f7", "workbench.action.compareEditor.previousChange", Some("isInDiffEditor")),
+            (
+                "alt+f5",
+                "workbench.action.editor.nextChange",
+                Some("editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'"),
+            ),
+            (
+                "shift+alt+f5",
+                "workbench.action.editor.previousChange",
+                Some("editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'"),
+            ),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
             ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
             ("ctrl+k ctrl+x", "editor.action.trimTrailingWhitespace", Some("editorTextFocus")),
@@ -1033,7 +1041,29 @@ impl WorkbenchWindow {
         true
     }
 
-    /// Handle diff editor commands (`F7`/`Shift+F7`, stage/revert hunk, compare with saved/clipboard).
+    fn active_or_visible_diff_uri(&self) -> Option<String> {
+        self.view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+            .filter(|u| self.view.editor_area.diff_editors.contains_key(u))
+            .or_else(|| {
+                self.view
+                    .editor_area
+                    .model
+                    .groups
+                    .iter()
+                    .find_map(|g| {
+                        g.active_tab()
+                            .map(|t| t.uri.clone())
+                            .filter(|u| self.view.editor_area.diff_editors.contains_key(u))
+                    })
+            })
+    }
+
+    /// Handle diff editor commands (`Alt+F5`/`Shift+Alt+F5`, stage/revert hunk, compare with saved/clipboard).
     pub(super) fn handle_diff_editor_command(&mut self, command_id: &str) -> bool {
         match command_id {
             "workbench.action.files.compareWithSaved"
@@ -1086,14 +1116,7 @@ impl WorkbenchWindow {
                 true
             }
             "workbench.action.compareEditor.nextChange" => {
-                if let Some(uri) = self
-                    .view
-                    .editor_area
-                    .model
-                    .current_group_ref()
-                    .active_tab()
-                    .map(|t| t.uri.clone())
-                {
+                if let Some(uri) = self.active_or_visible_diff_uri() {
                     if let Some(dv) = self.view.editor_area.diff_editors.get_mut(&uri) {
                         dv.next_hunk();
                     }
@@ -1101,14 +1124,7 @@ impl WorkbenchWindow {
                 true
             }
             "workbench.action.compareEditor.previousChange" => {
-                if let Some(uri) = self
-                    .view
-                    .editor_area
-                    .model
-                    .current_group_ref()
-                    .active_tab()
-                    .map(|t| t.uri.clone())
-                {
+                if let Some(uri) = self.active_or_visible_diff_uri() {
                     if let Some(dv) = self.view.editor_area.diff_editors.get_mut(&uri) {
                         dv.prev_hunk();
                     }
@@ -1902,7 +1918,7 @@ mod tests {
             .clone();
         assert!(diff_uri.starts_with("diff://saved/"));
 
-        // Verify DiffEditorView is editable on the modified side and F7/Shift+F7 navigate hunks
+        // Verify DiffEditorView is editable on the modified side and compareEditor change commands navigate hunks
         {
             let dv = win.view.editor_area.diff_editors.get_mut(&diff_uri).unwrap();
             assert!(dv.modified_editable);
@@ -2295,14 +2311,30 @@ mod tests {
             win.keybindings
                 .when_clause("workbench.action.compareEditor.nextChange")
                 .as_deref(),
-            Some("isInDiffEditor")
+            Some("textCompareEditorVisible")
+        );
+        assert_eq!(
+            win.keybindings
+                .when_clause("workbench.action.editor.nextChange")
+                .as_deref(),
+            Some("editorTextFocus && !textCompareEditorActive && quickDiffDecorationCount != '0'")
         );
         let empty_ctx = ContextKeyService::new();
         let compare_ctx = ContextKeyService::new();
         compare_ctx.set_bool("textCompareEditorVisible", true);
+        let editor_change_ctx = ContextKeyService::new();
+        editor_change_ctx.set_bool("editorTextFocus", true);
+        editor_change_ctx.set_bool("textCompareEditorActive", false);
+        editor_change_ctx.set_i64("quickDiffDecorationCount", 2);
+        let editor_clean_ctx = ContextKeyService::new();
+        editor_clean_ctx.set_bool("editorTextFocus", true);
+        editor_clean_ctx.set_bool("textCompareEditorActive", false);
+        editor_clean_ctx.set_i64("quickDiffDecorationCount", 0);
         let alt_f5 = rustcode_platform::keybindings::KeyChord::parse("alt+f5").unwrap();
         let shift_alt_f5 =
             rustcode_platform::keybindings::KeyChord::parse("shift+alt+f5").unwrap();
+        let f7 = rustcode_platform::keybindings::KeyChord::parse("f7").unwrap();
+        let shift_f7 = rustcode_platform::keybindings::KeyChord::parse("shift+f7").unwrap();
         assert!(
             active_before.iter().any(|(b, src)| {
                 *src == KeybindingSource::Default
@@ -2324,6 +2356,43 @@ mod tests {
                         .is_some_and(|w| w.evaluate(&compare_ctx) && !w.evaluate(&empty_ctx))
             }),
             "shift+alt+f5 compareEditor.previousChange default fallback must match textCompareEditorVisible"
+        );
+        assert!(
+            !active_before.iter().any(|(b, _)| {
+                (b.chord == f7 || b.chord == shift_f7)
+                    && matches!(
+                        b.command.as_str(),
+                        "workbench.action.compareEditor.nextChange"
+                            | "workbench.action.compareEditor.previousChange"
+                    )
+            }),
+            "f7/shift+f7 must not bind compareEditor change navigation"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "workbench.action.editor.nextChange"
+                    && b.chord == alt_f5
+                    && b.when.as_ref().is_some_and(|w| {
+                        w.evaluate(&editor_change_ctx)
+                            && !w.evaluate(&editor_clean_ctx)
+                            && !w.evaluate(&empty_ctx)
+                    })
+            }),
+            "alt+f5 editor.nextChange default fallback must match non-empty quick diff in normal editor"
+        );
+        assert!(
+            active_before.iter().any(|(b, src)| {
+                *src == KeybindingSource::Default
+                    && b.command == "workbench.action.editor.previousChange"
+                    && b.chord == shift_alt_f5
+                    && b.when.as_ref().is_some_and(|w| {
+                        w.evaluate(&editor_change_ctx)
+                            && !w.evaluate(&editor_clean_ctx)
+                            && !w.evaluate(&empty_ctx)
+                    })
+            }),
+            "shift+alt+f5 editor.previousChange default fallback must match non-empty quick diff in normal editor"
         );
 
         // Reload empty user keybindings (as happens on keybindings.json load or ResetKeybinding)

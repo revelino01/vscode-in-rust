@@ -44,8 +44,8 @@ use rustcode_protocols::dap::{
     LaunchVariableContext,
 };
 use rustcode_protocols::git::{
-    GitAskPassCredentials, GitCloneOptions, GitFetchOptions, GitGutterChangeKind, GitMergeOptions,
-    GitPullOptions, GitPushOptions, GitRebaseOptions, GitResetMode,
+    GitAskPassCredentials, GitCloneOptions, GitError, GitFetchOptions, GitGutterChangeKind,
+    GitMergeOptions, GitPullOptions, GitPushOptions, GitRebaseOptions, GitResetMode,
 };
 use rustcode_protocols::lsp::{
     ApplyWorkspaceEditResponse, DocumentHighlight, DocumentHighlightKind, FileChangeType,
@@ -2643,6 +2643,19 @@ impl WorkbenchWindow {
             });
     }
 
+    /// Refresh SCM/Git caches and gutter decorations after an index-only mutation (such as
+    /// staging/unstaging ranges from an in-memory buffer) without reloading open editors from disk.
+    fn after_git_index_mutation(&mut self) {
+        let _ = self.view.refresh_scm();
+        self.view.scm_view.refresh_graph_and_sync_status();
+        self.view.sync_scm_status_bar();
+        self.invalidate_git_caches();
+        self.sync_active_editor_git_gutter();
+        self.sync_live_context_keys();
+        self.sync_git_blame_and_timeline();
+        self.sync_live_status_bar_items();
+    }
+
     /// Open `GutterDiffPeekView` at the active editor's cursor (or clicked gutter) line.
     pub fn open_gutter_diff_peek_at_line(&mut self, line_1based: usize) -> bool {
         let Some(backend) = self.view.scm_view.git_backend.clone() else {
@@ -3138,12 +3151,21 @@ impl WorkbenchWindow {
                     .active_tab()
                     .cloned()
                 {
-                    let res = if let Some(ed) = self.view.editor_area.active_editor() {
-                        if !rustcode_platform::is_file_uri(&tab.uri)
-                            && (tab.uri.contains("://") || tab.uri.starts_with("untitled:"))
+                    enum SelectedRangeOutcome {
+                        Updated,
+                        NoChanges,
+                        Error(String),
+                    }
+                    let outcome: Option<SelectedRangeOutcome> = if let Some(ed) =
+                        self.view.editor_area.active_editor()
+                    {
+                        if (!rustcode_platform::is_file_uri(&tab.uri)
+                            && (tab.uri.contains("://") || tab.uri.starts_with("untitled:")))
+                            || self.view.scm_view.git_backend.is_none()
                         {
                             None
                         } else {
+                            let mut selected_ranges: Vec<(usize, usize)> = Vec::new();
                             let mut line_set = std::collections::BTreeSet::new();
                             for sel in &ed.cursor_state.selections {
                                 let start = sel.start();
@@ -3153,10 +3175,12 @@ impl WorkbenchWindow {
                                 } else {
                                     end.line
                                 };
+                                selected_ranges.push((start.line + 1, end_zero + 1));
                                 for ln in (start.line + 1)..=(end_zero + 1) {
                                     line_set.insert(ln);
                                 }
                             }
+                            let buffer_text = ed.text();
                             let lines: Vec<usize> = line_set.into_iter().collect();
                             let abs = rustcode_platform::file_uri_to_path(&tab.uri);
                             let rel = self
@@ -3167,14 +3191,34 @@ impl WorkbenchWindow {
                                 .and_then(|b| rustcode_platform::path_strip_prefix(&abs, b.root()))
                                 .unwrap_or(abs);
                             Some(if stage {
-                                self.view.scm_view.stage_lines(&rel, &lines)
+                                match self.view.scm_view.stage_buffer_ranges(
+                                    &rel,
+                                    &buffer_text,
+                                    &selected_ranges,
+                                ) {
+                                    Ok(true) => SelectedRangeOutcome::Updated,
+                                    Ok(false) => SelectedRangeOutcome::NoChanges,
+                                    Err(err) => SelectedRangeOutcome::Error(err.to_string()),
+                                }
                             } else {
-                                self.view.scm_view.unstage_lines(&rel, &lines)
+                                match self.view.scm_view.unstage_lines(&rel, &lines) {
+                                    Ok(()) => SelectedRangeOutcome::Updated,
+                                    Err(GitError::CommandFailed { ref stderr, .. })
+                                        if stderr.contains("No staged diff found")
+                                            || stderr.contains(
+                                                "did not match any staged changed lines",
+                                            ) =>
+                                    {
+                                        SelectedRangeOutcome::NoChanges
+                                    }
+                                    Err(err) => SelectedRangeOutcome::Error(err.to_string()),
+                                }
                             })
                         }
                     } else if let Some(dv) = self.view.editor_area.diff_editors.get(&tab.uri) {
                         let cursor_line = dv.modified_cursor_position().line + 1;
                         let active_hunk = dv.active_hunk;
+                        let modified_text = dv.modified_text.clone();
                         let cursor_in_active_hunk = active_hunk
                             .and_then(|idx| dv.model.hunks.get(idx))
                             .is_some_and(|h| {
@@ -3190,40 +3234,99 @@ impl WorkbenchWindow {
                                 .as_ref()
                                 .and_then(|b| rustcode_platform::path_strip_prefix(&abs, b.root()))
                                 .unwrap_or(abs);
-                            if let Some(hunk_idx) = active_hunk.filter(|_| !cursor_in_active_hunk) {
-                                if stage {
-                                    self.view.scm_view.stage_hunk(&rel, hunk_idx)
+                            if stage {
+                                if let Some(hunk_idx) =
+                                    active_hunk.filter(|_| !cursor_in_active_hunk)
+                                {
+                                    match self.view.scm_view.stage_hunk(&rel, hunk_idx) {
+                                        Ok(()) => SelectedRangeOutcome::Updated,
+                                        Err(err) => SelectedRangeOutcome::Error(err.to_string()),
+                                    }
                                 } else {
-                                    self.view.scm_view.unstage_hunk(&rel, hunk_idx)
+                                    match self.view.scm_view.stage_buffer_ranges(
+                                        &rel,
+                                        &modified_text,
+                                        &[(cursor_line, cursor_line)],
+                                    ) {
+                                        Ok(true) => SelectedRangeOutcome::Updated,
+                                        Ok(false) => {
+                                            if let Some(hunk_idx) = active_hunk {
+                                                match self.view.scm_view.stage_hunk(&rel, hunk_idx)
+                                                {
+                                                    Ok(()) => SelectedRangeOutcome::Updated,
+                                                    Err(_) => SelectedRangeOutcome::NoChanges,
+                                                }
+                                            } else {
+                                                SelectedRangeOutcome::NoChanges
+                                            }
+                                        }
+                                        Err(err) => SelectedRangeOutcome::Error(err.to_string()),
+                                    }
                                 }
                             } else {
-                                let line_res = if stage {
-                                    self.view.scm_view.stage_lines(&rel, &[cursor_line])
+                                let res = if let Some(hunk_idx) =
+                                    active_hunk.filter(|_| !cursor_in_active_hunk)
+                                {
+                                    self.view.scm_view.unstage_hunk(&rel, hunk_idx)
                                 } else {
-                                    self.view.scm_view.unstage_lines(&rel, &[cursor_line])
-                                };
-                                match (line_res, active_hunk) {
-                                    (Err(_), Some(hunk_idx)) => {
-                                        if stage {
-                                            self.view.scm_view.stage_hunk(&rel, hunk_idx)
-                                        } else {
+                                    let line_res =
+                                        self.view.scm_view.unstage_lines(&rel, &[cursor_line]);
+                                    match (line_res, active_hunk) {
+                                        (Err(_), Some(hunk_idx)) => {
                                             self.view.scm_view.unstage_hunk(&rel, hunk_idx)
                                         }
+                                        (other, _) => other,
                                     }
-                                    (other, _) => other,
+                                };
+                                match res {
+                                    Ok(()) => SelectedRangeOutcome::Updated,
+                                    Err(GitError::CommandFailed { ref stderr, .. })
+                                        if stderr.contains("No staged diff")
+                                            || stderr.contains(
+                                                "did not match any staged changed lines",
+                                            ) =>
+                                    {
+                                        SelectedRangeOutcome::NoChanges
+                                    }
+                                    Err(err) => SelectedRangeOutcome::Error(err.to_string()),
                                 }
                             }
                         })
                     } else {
                         None
                     };
-                    if let Some(outcome) = res {
-                        if let Err(err) = outcome {
-                            self.view.scm_view.status_message = Some(err.to_string());
-                        } else {
-                            self.after_git_ref_mutation();
-                            self.sync_active_editor_git_gutter();
+                    match outcome {
+                        Some(SelectedRangeOutcome::Updated) => {
+                            self.after_git_index_mutation();
                         }
+                        Some(SelectedRangeOutcome::NoChanges) => {
+                            let msg = "The selection range does not contain any changes.";
+                            self.view.scm_view.status_message = Some(msg.to_string());
+                            self.view.notifications.push_builtin_info(
+                                if stage {
+                                    "builtin:git.stageSelectedRanges"
+                                } else {
+                                    "builtin:git.unstageSelectedRanges"
+                                },
+                                msg,
+                                &[],
+                            );
+                        }
+                        Some(SelectedRangeOutcome::Error(err_msg)) => {
+                            self.view.scm_view.status_message = Some(err_msg.clone());
+                            self.view.notifications.push_builtin_toast(
+                                if stage {
+                                    "builtin:git.stageSelectedRanges.error"
+                                } else {
+                                    "builtin:git.unstageSelectedRanges.error"
+                                },
+                                NotificationSeverity::Error,
+                                &err_msg,
+                                None,
+                                &[],
+                            );
+                        }
+                        None => {}
                     }
                 }
             }

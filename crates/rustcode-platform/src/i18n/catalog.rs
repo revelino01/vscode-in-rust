@@ -215,7 +215,11 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "trust.noRestrict", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspaceTrust", vscode_key: "noRestrict", default_en: "No, I don't trust the authors" },
     ChromeStringEntry { key: "trust.manageTitle", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspaceTrustEditor", vscode_key: "workspaceTrustEditor", default_en: "Workspace Trust" },
     ChromeStringEntry { key: "trust.bannerMessage", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspaceTrust", vscode_key: "restrictedModeBanner", default_en: "Restricted Mode is intended for safe code browsing. Trust this window to enable all features." },
+    ChromeStringEntry { key: "trust.bannerMessageFolder", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspace.contribution", vscode_key: "restrictedModeBannerFolderMessage", default_en: "Restricted Mode is intended for safe code browsing. Trust this folder to enable all features." },
+    ChromeStringEntry { key: "trust.bannerMessageWorkspace", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspace.contribution", vscode_key: "restrictedModeBannerWorkspaceMessage", default_en: "Restricted Mode is intended for safe code browsing. Trust this workspace to enable all features." },
     ChromeStringEntry { key: "trust.manageAction", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspaceTrust", vscode_key: "manage", default_en: "Manage" },
+    ChromeStringEntry { key: "trust.learnMoreAction", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspace.contribution", vscode_key: "restrictedModeBannerLearnMore", default_en: "Learn More" },
+    ChromeStringEntry { key: "trust.bannerClose", domain: "trust", vscode_section: "vs/workbench/browser/parts/banner/bannerPart", vscode_key: "closeBanner", default_en: "Close Banner" },
     ChromeStringEntry { key: "trust.revokeAction", domain: "trust", vscode_section: "vs/workbench/contrib/workspace/browser/workspaceTrustEditor", vscode_key: "dontTrust", default_en: "Don't Trust" },
 
     // --- Dialogs ---

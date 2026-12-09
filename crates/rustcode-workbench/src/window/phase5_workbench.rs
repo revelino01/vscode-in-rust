@@ -225,7 +225,16 @@ impl WorkbenchWindow {
     /// Register default Phase 5 keybindings when not already bound.
     pub(super) fn register_phase5_default_keybindings(&self) {
         const BINDINGS: &[(&str, &str, Option<&str>)] = &[
-            ("ctrl+shift+.", "breadcrumbs.focusAndSelect", Some("editorIsOpen")),
+            (
+                "ctrl+shift+.",
+                "breadcrumbs.focusAndSelect",
+                Some("breadcrumbsPossible && breadcrumbsVisible"),
+            ),
+            (
+                "ctrl+shift+.",
+                "breadcrumbs.toggleToOn",
+                Some("!config.breadcrumbs.enabled"),
+            ),
             ("ctrl+k z", "workbench.action.toggleZenMode", None),
             ("ctrl+k shift+enter", "workbench.action.pinEditor", Some("!activeEditorIsPinned")),
             ("ctrl+k shift+enter", "workbench.action.unpinEditor", Some("activeEditorIsPinned")),
@@ -2195,12 +2204,10 @@ impl WorkbenchWindow {
 
         // Focus keys
         let in_editor = self.view.focused_region == FocusedRegion::Editor;
+        let has_editor_tab = editor_open || is_diff || is_merge || active_tab.is_some();
         let find_focused = in_editor && active_editor.is_some_and(|e| e.find_replace.is_visible);
-        let editor_text_focus = in_editor && !find_focused;
-        keys.set_bool(
-            "editorFocus",
-            in_editor && (editor_open || is_diff || is_merge || active_tab.is_some()),
-        );
+        let editor_text_focus = in_editor && !find_focused && has_editor_tab;
+        keys.set_bool("editorFocus", in_editor && has_editor_tab);
         keys.set_bool("editorTextFocus", editor_text_focus);
         keys.set_bool(
             "textInputFocus",
@@ -2213,9 +2220,44 @@ impl WorkbenchWindow {
         keys.set_bool("findInputFocussed", find_focused);
         keys.set_bool("findWidgetVisible", find_focused);
         keys.set_bool("editorIsOpen", editor_open || is_diff || is_merge || is_notebook);
+        let any_visible_diff = is_diff
+            || self.view.editor_area.model.groups.iter().any(|g| {
+                g.active_tab()
+                    .is_some_and(|t| self.view.editor_area.diff_editors.contains_key(&t.uri))
+            });
         keys.set_bool("isInDiffEditor", is_diff);
         keys.set_bool("isInDiffRightEditor", is_diff_right);
-        keys.set_bool("textCompareEditorVisible", is_diff);
+        keys.set_bool("textCompareEditorVisible", any_visible_diff);
+        keys.set_bool("textCompareEditorActive", is_diff);
+        let quick_diff_count: usize = active_editor.map_or(0, |ed| {
+            let mut hunks = 0usize;
+            let mut prev_line: Option<usize> = None;
+            for &line in ed.git_diff_lines.keys() {
+                if prev_line.is_none_or(|p| line > p + 1) {
+                    hunks += 1;
+                }
+                prev_line = Some(line);
+            }
+            hunks
+        });
+        keys.set_i64("quickDiffDecorationCount", quick_diff_count as i64);
+        let active_resource_path = active_uri.as_deref().and_then(|u| {
+            if rustcode_platform::is_file_uri(u) || !u.contains("://") {
+                Some(rustcode_platform::file_uri_to_path(u))
+            } else {
+                None
+            }
+        });
+        let config_breadcrumbs_enabled = self
+            .config
+            .get_for_resource::<bool>("breadcrumbs.enabled", active_resource_path.as_deref())
+            .unwrap_or(true);
+        let breadcrumbs_possible = self.view.editor_area.breadcrumbs_possible();
+        let breadcrumbs_visible =
+            config_breadcrumbs_enabled && self.view.editor_area.breadcrumbs_visible();
+        keys.set_bool("config.breadcrumbs.enabled", config_breadcrumbs_enabled);
+        keys.set_bool("breadcrumbsPossible", breadcrumbs_possible);
+        keys.set_bool("breadcrumbsVisible", breadcrumbs_visible);
         if let Some(scheme) = active_uri
             .as_deref()
             .and_then(|u| resource_scheme_for_tab(u, active_diff_pane))
@@ -2518,15 +2560,7 @@ impl WorkbenchWindow {
                 self.persist_user_setting("workbench.editor.wrapTabs", serde_json::json!(next));
             }
             "breadcrumbs.focusAndSelect" => {
-                let gid = self.view.editor_area.model.active_group_id();
-                let bc = self
-                    .view
-                    .editor_area
-                    .group_breadcrumbs
-                    .entry(gid)
-                    .or_default();
-                let last_idx = bc.items.len().checked_sub(1);
-                bc.focus_and_open_picker(last_idx);
+                self.view.editor_area.focus_and_select_breadcrumbs();
             }
 
             // M5.1 Status Bar interactive pickers
@@ -2625,8 +2659,9 @@ impl WorkbenchWindow {
             "explorer.view.toggleOutline" => {
                 self.view.explorer.show_outline = !self.view.explorer.show_outline;
                 if self.view.explorer.show_outline {
-                    self.sync_active_editor_outline();
+                    self.view.explorer.outline.collapsed = false;
                 }
+                self.sync_active_editor_outline();
             }
 
             // M5.3 Settings JSON, Keybindings JSON, Snippets, Search Editor, QuickOpen View
@@ -2927,8 +2962,9 @@ mod tests {
         assert!(win.remove_folder_from_workspace(&f3));
         assert_eq!(win.view.workspace.folders().len(), 2);
 
-        // Open file -> Explorer Outline populated when visible, save records Local History snapshot, diagnostics bubble
+        // Open file -> Explorer Outline populated when visible and expanded, save records Local History snapshot, diagnostics bubble
         win.view.explorer.show_outline = true;
+        win.view.explorer.outline.collapsed = false;
         assert!(win.open_path(&src_file, false));
         win.sync_active_editor_outline();
         assert!(!win.view.explorer.outline.symbols.is_empty());
@@ -3076,6 +3112,7 @@ mod tests {
     fn test_phase5_status_bar_selection_outline_cache_and_large_file_guards() {
         let mut win = WorkbenchWindow::default();
         win.view.explorer.show_outline = true;
+        win.view.explorer.outline.collapsed = false;
         win.open_file(
             "file:///workspace/perf.rs",
             "perf.rs",
@@ -3146,50 +3183,27 @@ mod tests {
     #[test]
     fn outline_sync_skips_hidden_or_collapsed_and_refreshes_on_expand() {
         let mut win = WorkbenchWindow::default();
-        assert!(!win.view.explorer.show_outline);
+        assert!(win.view.explorer.show_outline);
+        assert!(win.view.explorer.outline.collapsed);
         win.open_file(
             "file:///workspace/lazy_outline.rs",
             "lazy_outline.rs",
             "fn initial_symbol() {}\n",
             false,
         );
-        // Hidden by default: no buffer parse or cache entry populated.
+        // Shown but collapsed by default: no buffer parse or cache entry populated.
         assert!(win.outline_sync_cache.is_none());
         assert!(win.view.explorer.outline.symbols.is_empty());
 
-        // Edit while hidden still skips parsing.
+        // Edit while collapsed still skips parsing.
         if let Some(ed) = win.view.editor_area.active_editor_mut() {
-            ed.insert_text("fn edited_while_hidden() {}\n");
+            ed.insert_text("fn edited_while_collapsed() {}\n");
         }
         win.sync_active_editor_outline();
         assert!(win.outline_sync_cache.is_none());
         assert!(win.view.explorer.outline.symbols.is_empty());
 
-        // Toggling Explorer Outline visible immediately parses the latest symbols.
-        assert!(win.handle_phase5_command("explorer.view.toggleOutline"));
-        assert!(win.view.explorer.show_outline);
-        assert!(win.outline_sync_cache.is_some());
-        assert!(win
-            .view
-            .explorer
-            .outline
-            .symbols
-            .iter()
-            .any(|s| s.name == "edited_while_hidden"));
-
-        // Collapsing clears stale symbols and skips parsing during edits.
-        win.view.explorer.outline.collapsed = true;
-        win.sync_active_editor_outline();
-        assert!(win.outline_sync_cache.is_none());
-        assert!(win.view.explorer.outline.symbols.is_empty());
-        if let Some(ed) = win.view.editor_area.active_editor_mut() {
-            ed.insert_text("fn added_while_collapsed() {}\n");
-        }
-        win.sync_active_editor_outline();
-        assert!(win.outline_sync_cache.is_none());
-        assert!(win.view.explorer.outline.symbols.is_empty());
-
-        // Re-expanding immediately syncs the new symbol.
+        // Expanding immediately parses the latest symbols.
         win.view.explorer.outline.collapsed = false;
         win.sync_active_editor_outline();
         assert!(win.outline_sync_cache.is_some());
@@ -3199,7 +3213,33 @@ mod tests {
             .outline
             .symbols
             .iter()
-            .any(|s| s.name == "added_while_collapsed"));
+            .any(|s| s.name == "edited_while_collapsed"));
+
+        // Toggling Explorer Outline off hides it, clears stale cache/symbols, and skips parsing during edits.
+        assert!(win.handle_phase5_command("explorer.view.toggleOutline"));
+        assert!(!win.view.explorer.show_outline);
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.insert_text("fn added_while_hidden() {}\n");
+        }
+        win.sync_active_editor_outline();
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+
+        // Toggling Explorer Outline back on shows+expands it and immediately re-syncs the new symbol.
+        win.view.explorer.outline.collapsed = true;
+        assert!(win.handle_phase5_command("explorer.view.toggleOutline"));
+        assert!(win.view.explorer.show_outline);
+        assert!(!win.view.explorer.outline.collapsed);
+        assert!(win.outline_sync_cache.is_some());
+        assert!(win
+            .view
+            .explorer
+            .outline
+            .symbols
+            .iter()
+            .any(|s| s.name == "added_while_hidden"));
     }
 
     #[test]
@@ -3217,7 +3257,11 @@ mod tests {
         assert_eq!(pin_binding.1, KeybindingSource::Default);
         assert_eq!(
             win.keybindings.when_clause("breadcrumbs.focusAndSelect").as_deref(),
-            Some("editorIsOpen")
+            Some("breadcrumbsPossible && breadcrumbsVisible")
+        );
+        assert_eq!(
+            win.keybindings.when_clause("breadcrumbs.toggleToOn").as_deref(),
+            Some("!config.breadcrumbs.enabled")
         );
         assert_eq!(
             win.keybindings.when_clause("explorer.openFilter").as_deref(),
@@ -3231,6 +3275,10 @@ mod tests {
         assert!(win
             .keybindings
             .effective_keybinding("breadcrumbs.focusAndSelect")
+            .is_some());
+        assert!(win
+            .keybindings
+            .effective_keybinding("breadcrumbs.toggleToOn")
             .is_some());
 
         // 2. Clicking Panel Maximize button via `WorkbenchWindow::dispatch_event()` toggles ONCE!

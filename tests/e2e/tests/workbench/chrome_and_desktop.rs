@@ -3439,19 +3439,18 @@ fn secondary_sidebar_panel_positions_titlebar_context_menu_zoom_zen() {
     dispatch(&mut win, &key_down(KeyCode::Escape, Modifiers::none()), bounds);
     assert!(!win.view.context_menu.is_open);
 
-    let base = FontMetrics::default_monospace();
     dispatch(&mut win, &key_down(KeyCode::Char('='), mods_ctrl), bounds);
-    assert!(win.view.effective_font_metrics(&base).font_size > base.font_size);
+    assert!(win.view.layout.zoom_factor() > 1.0);
     // VS Code: Ctrl+0 focuses the Primary Side Bar; Ctrl+Numpad0 resets zoom.
     dispatch(&mut win, &key_down(KeyCode::Char('0'), mods_ctrl), bounds);
     assert_eq!(win.view.focused_region, FocusedRegion::Sidebar);
-    assert!(win.view.effective_font_metrics(&base).font_size > base.font_size);
+    assert!(win.view.layout.zoom_factor() > 1.0);
     win.dispatch_event_with_scan_code(
         &key_down(KeyCode::Char('0'), mods_ctrl),
         Some("Numpad0"),
         bounds,
     );
-    assert_eq!(win.view.effective_font_metrics(&base), base);
+    assert_eq!(win.view.layout.zoom_factor(), 1.0);
 
     dispatch(&mut win, &key_down(KeyCode::Char('k'), mods_ctrl), bounds);
     dispatch(&mut win, &key_down(KeyCode::Char('z'), Modifiers::none()), bounds);

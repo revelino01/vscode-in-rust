@@ -6,6 +6,13 @@ All notable changes to RustCode are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-10
+
+### Fixed
+
+- Release packaging: Windows release asset collection and Linux `.rpm` build no longer fail.
+- Stale test expectation and Windows golden baselines updated for the 2.1.0 UI.
+
 ## [2.1.0] - 2026-12-09
 
 Minor release delivering extensive VS Code 1.149 keymap and workbench UX parity improvements, in-memory Git selected-range staging and reversion, an Accessible Diff Viewer, and a stat-validated per-directory search content cache.

@@ -5,6 +5,7 @@ use crate::output_panel::ansi::{parse_ansi_line, strip_ansi};
 use crate::testing::diff_peek::{parse_test_failure_message, TestFailureDetail, TestStackFrame};
 use parking_lot::RwLock;
 use rustcode_ext_host::testing::{ExtHostTestManager, ExtTestItemState, ExtTestRunState};
+use rustcode_platform::render::codicons::push_label_glyph_runs;
 use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene,
     View, WorkbenchThemeStyles,
@@ -290,71 +291,50 @@ impl View for TestResultsPanelView {
         let mut hits = Vec::new();
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.panel_bg));
 
-        let toolbar_h = 26.0f32.min(bounds.height());
+        // The panel tab already names this view; the action row exists only with runs.
+        let toolbar_h = if self.runs.is_empty() {
+            0.0
+        } else {
+            22.0f32.min(bounds.height())
+        };
         let toolbar = Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), toolbar_h);
-        scene.push_finite_quad(
-            Quad::new(toolbar)
-                .with_background(theme.sidebar_bg)
-                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
-        );
-        scene.push_finite_text(GlyphRun::new(
-            format!("TEST RESULTS ({})", self.runs.len()),
-            Point::new(toolbar.min_x() + 8.0, toolbar.min_y() + 4.0),
-            toolbar,
-            theme.sidebar_header_fg,
-            font.font_size * 0.82,
-        ));
-
-        let clear_w = 52.0f32.min((toolbar.width() * 0.25).max(0.0));
-        let btn_h = (toolbar_h - 6.0).max(0.0);
-        let clear_r = Rect::from_xywh(
-            (toolbar.max_x() - 6.0 - clear_w).max(toolbar.min_x()),
-            toolbar.min_y() + 3.0,
-            clear_w,
-            btn_h,
-        );
-        if clear_r.width() > 4.0 {
-            scene.push_finite_quad(
-                Quad::new(clear_r)
-                    .with_background(theme.tab_inactive_bg)
-                    .with_border(theme.panel_border, 1.0)
-                    .with_corner_radius(3.0),
+        let button = |right: f32| {
+            Rect::from_xywh(
+                (right - 22.0).max(toolbar.min_x()),
+                toolbar.min_y(),
+                22.0f32.min(toolbar.width()),
+                toolbar_h,
+            )
+        };
+        let mut push_action = |rect: Rect, icon: &str, color: Rgba, hit: ResultsHit| {
+            let size = font.font_size.min(rect.width());
+            let _ = push_label_glyph_runs(
+                scene,
+                icon,
+                Point::new(
+                    rect.min_x() + (rect.width() - size) / 2.0,
+                    rect.min_y() + (rect.height() - font.line_height) / 2.0,
+                ),
+                rect,
+                font,
+                size,
+                color,
+                false,
+                false,
+                false,
             );
-            scene.push_finite_text(GlyphRun::new(
-                "Clear".to_string(),
-                Point::new(clear_r.min_x() + 8.0, clear_r.min_y() + 2.0),
-                clear_r,
-                theme.tab_active_fg,
-                font.font_size * 0.8,
-            ));
-            hits.push((clear_r, ResultsHit::ClearHistory));
-        }
-
-        if let Some(active) = self.active_run() {
-            if !active.is_ended {
-                let cancel_w = 54.0f32.min((toolbar.width() * 0.25).max(0.0));
-                let cancel_r = Rect::from_xywh(
-                    (clear_r.min_x() - 4.0 - cancel_w).max(toolbar.min_x()),
-                    toolbar.min_y() + 3.0,
-                    cancel_w,
-                    btn_h,
+            hits.push((rect, hit));
+        };
+        if !self.runs.is_empty() {
+            let clear_r = button(toolbar.max_x() - 8.0);
+            push_action(clear_r, "$(clear-all)", theme.tab_active_fg, ResultsHit::ClearHistory);
+            if self.active_run().is_some_and(|run| !run.is_ended) {
+                push_action(
+                    button(clear_r.min_x() - 4.0),
+                    "$(debug-stop)",
+                    theme.editor_error_foreground,
+                    ResultsHit::CancelActive,
                 );
-                if cancel_r.width() > 4.0 {
-                    scene.push_finite_quad(
-                        Quad::new(cancel_r)
-                            .with_background(theme.editor_error_foreground.with_alpha(0.3))
-                            .with_border(theme.editor_error_foreground, 1.0)
-                            .with_corner_radius(3.0),
-                    );
-                    scene.push_finite_text(GlyphRun::new(
-                        "Cancel".to_string(),
-                        Point::new(cancel_r.min_x() + 6.0, cancel_r.min_y() + 2.0),
-                        cancel_r,
-                        theme.tab_active_fg,
-                        font.font_size * 0.8,
-                    ));
-                    hits.push((cancel_r, ResultsHit::CancelActive));
-                }
             }
         }
 
@@ -365,13 +345,16 @@ impl View for TestResultsPanelView {
             (bounds.height() - toolbar_h).max(0.0),
         );
         if self.runs.is_empty() {
-            scene.push_finite_text(GlyphRun::new(
-                "No test runs recorded.".to_string(),
-                Point::new(body.min_x() + 12.0, body.min_y() + 10.0),
-                body,
-                theme.tab_inactive_fg,
-                font.font_size * 0.88,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "No test results yet.".to_string(),
+                    Point::new(body.min_x() + 20.0, body.min_y() + 8.0),
+                    body,
+                    theme.tab_active_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
             *self.hits.write() = hits;
             return;
         }
@@ -433,13 +416,16 @@ impl View for TestResultsPanelView {
                 run.passed + run.failed + run.skipped,
                 run.total_duration_ms
             );
-            scene.push_finite_text(GlyphRun::new(
-                summary,
-                Point::new(rr.min_x() + 6.0, rr.min_y() + 2.0),
-                rr,
-                color,
-                font.font_size * 0.8,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    summary,
+                    Point::new(rr.min_x() + 6.0, rr.min_y() + 2.0),
+                    rr,
+                    color,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
             hits.push((rr, ResultsHit::SelectRun(run.run_id.clone())));
             ly += row_h;
 
@@ -460,13 +446,16 @@ impl View for TestResultsPanelView {
                         "skipped" => theme.editor_warning_foreground,
                         _ => theme.sidebar_fg,
                     };
-                    scene.push_finite_text(GlyphRun::new(
-                        format!("[{}] {}{}", item.state, item.label, dur),
-                        Point::new(tr.min_x() + 4.0, tr.min_y() + 2.0),
-                        tr,
-                        tcolor,
-                        font.font_size * 0.78,
-                    ));
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            format!("[{}] {}{}", item.state, item.label, dur),
+                            Point::new(tr.min_x() + 4.0, tr.min_y() + 2.0),
+                            tr,
+                            tcolor,
+                            font.font_size * 0.9,
+                        )
+                        .with_font_metrics(font),
+                    );
                     hits.push((tr, ResultsHit::SelectTest(item.test_id.clone())));
                     ly += row_h;
 
@@ -488,8 +477,9 @@ impl View for TestResultsPanelView {
                                     Point::new(fr.min_x(), fr.min_y() + 2.0),
                                     fr,
                                     Rgba::rgb(0.35, 0.68, 0.98),
-                                    font.font_size * 0.75,
+                                    font.font_size * 0.85,
                                 )
+                                .with_font_metrics(font)
                                 .with_style(false, false, true),
                             );
                             hits.push((fr, ResultsHit::StackFrame(frame.clone())));

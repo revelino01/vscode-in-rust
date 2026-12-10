@@ -5,7 +5,7 @@
 
 A ground-up, high-performance Rust rewrite of Visual Studio Code. **RustCode** aims to deliver a **1:1 Visual Studio Code experience in Rust with original, unmodified VS Code extension compatibility**, while avoiding Electron/Chromium overhead through a native GPU scene-graph architecture.
 
-**Current release: `v2.1.1`** — see [CHANGELOG.md](CHANGELOG.md) for release notes (including archived v1.0 history). Start with the [User Guide](docs/user-guide.md); extension authors should read [Writing Extensions for RustCode](docs/extension-authors.md). See also [Architecture](docs/architecture.md), the [Extension Compatibility Matrix](docs/extension-compat-matrix.md), the [UX Parity Audit](docs/ux-audit.md), [Security](docs/security.md), and the [Release Process](docs/release.md).
+**Current release: `v2.1.2`** — see [CHANGELOG.md](CHANGELOG.md) for release notes (including archived v1.0 history). Start with the [User Guide](docs/user-guide.md); extension authors should read [Writing Extensions for RustCode](docs/extension-authors.md). See also [Architecture](docs/architecture.md), the [Extension Compatibility Matrix](docs/extension-compat-matrix.md), the [UX Parity Audit](docs/ux-audit.md), [Security](docs/security.md), and the [Release Process](docs/release.md).
 
 ---
 

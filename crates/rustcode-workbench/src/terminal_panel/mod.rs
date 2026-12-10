@@ -2381,13 +2381,14 @@ impl TerminalPanelView {
             (bounds.height() - header_h).max(0.0),
         );
 
-        let sidebar_toggle_w = 20.0;
-        let kill_w = 34.0;
-        let clear_w = 40.0;
-        let split_w = 38.0;
-        let profile_w = 15.0;
+        // Icon buttons sized like VS Code's view title actions.
+        let sidebar_toggle_w = 22.0;
+        let kill_w = 22.0;
+        let clear_w = 22.0;
+        let split_w = 22.0;
+        let profile_w = 16.0;
         let new_w = 22.0;
-        let gap = 3.0;
+        let gap = 4.0;
         let pad_r = 5.0;
 
         let sidebar_toggle_x =
@@ -3313,46 +3314,51 @@ impl TerminalPanelView {
                     false,
                 );
             }
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "x".to_string(),
-                    Point::new(close_rect.min_x() + 3.0, close_rect.min_y() + 1.0),
-                    *close_rect,
-                    theme.sidebar_header_fg,
-                    ui_font.font_size * 0.8,
-                )
-                .with_font_metrics(ui_font),
+            let _ = push_label_glyph_runs(
+                scene,
+                "$(close)",
+                Point::new(close_rect.min_x() + 1.0, close_rect.min_y()),
+                *close_rect,
+                ui_font,
+                ui_font.font_size * 0.85,
+                theme.sidebar_header_fg,
+                false,
+                false,
+                false,
             );
         }
 
         let sidebar_on = layout.sidebar_rect.is_some();
-        for (btn_rect, label, highlighted) in [
-            (layout.new_btn_rect, "+", false),
-            (layout.profile_btn_rect, "v", self.profile_dropdown.open),
-            (layout.split_btn_rect, "Split", false),
-            (layout.clear_btn_rect, "Clear", false),
-            (layout.kill_btn_rect, "Kill", false),
-            (layout.sidebar_toggle_rect, "||", sidebar_on),
+        for (btn_rect, icon, highlighted) in [
+            (layout.new_btn_rect, "$(add)", false),
+            (layout.profile_btn_rect, "$(chevron-down)", self.profile_dropdown.open),
+            (layout.split_btn_rect, "$(split-horizontal)", false),
+            (layout.clear_btn_rect, "$(clear-all)", false),
+            (layout.kill_btn_rect, "$(trash)", false),
+            (layout.sidebar_toggle_rect, "$(layout-sidebar-right)", sidebar_on),
         ] {
-            scene.push_finite_quad(
-                Quad::new(btn_rect)
-                    .with_background(if highlighted {
-                        theme.activity_bar_active_border.with_alpha(0.3)
-                    } else {
-                        theme.tab_inactive_bg
-                    })
-                    .with_border(theme.panel_border, 1.0)
-                    .with_corner_radius(3.0),
-            );
-            scene.push_finite_text(
-                GlyphRun::new(
-                    label.to_string(),
-                    Point::new(btn_rect.min_x() + 4.0, btn_rect.min_y() + 3.0),
-                    btn_rect,
-                    theme.tab_active_fg,
-                    ui_font.font_size * 0.78,
-                )
-                .with_font_metrics(ui_font),
+            if highlighted {
+                scene.push_finite_quad(
+                    Quad::new(btn_rect)
+                        .with_background(theme.activity_bar_active_border.with_alpha(0.3))
+                        .with_corner_radius(5.0),
+                );
+            }
+            let icon_size = ui_font.font_size.min(btn_rect.width());
+            let _ = push_label_glyph_runs(
+                scene,
+                icon,
+                Point::new(
+                    btn_rect.min_x() + (btn_rect.width() - icon_size) / 2.0,
+                    btn_rect.min_y() + (btn_rect.height() - ui_font.line_height) / 2.0,
+                ),
+                btn_rect,
+                ui_font,
+                icon_size,
+                theme.tab_active_fg,
+                false,
+                false,
+                false,
             );
         }
 

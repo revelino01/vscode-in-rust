@@ -341,7 +341,8 @@ impl WorkbenchWindow {
                 bounds.min_x(),
                 regions.title_bar.max_y(),
                 bounds.width(),
-                360.0f32.min((bounds.height() - regions.title_bar.height()).max(0.0)),
+                (360.0 * self.view.layout.title_scale())
+                    .min((bounds.height() - regions.title_bar.height()).max(0.0)),
             );
             self.webview_occlusion
                 .register_overlay("menubar_dropdown", OverlayKind::MenuBar, menu_r);

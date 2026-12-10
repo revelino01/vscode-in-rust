@@ -6,6 +6,19 @@ All notable changes to RustCode are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-10
+
+### Fixed
+
+- Extensions signed by Open VSX install again: the registry public key is used and the raw `.vsix` bytes are verified (`strict` still requires your own keyring).
+- Single click opens an italic preview tab; double-click or Enter keeps it open.
+- `window.zoomLevel` scales the whole UI, not just fonts. The title bar keeps its size when zoomed out.
+- Terminal actions are icons, and the Test Results panel no longer has a duplicate header or monospace text.
+
+### Added
+
+- Slow file opens and explorer clicks report the responsible step on stderr.
+
 ## [2.1.1] - 2026-12-10
 
 ### Fixed

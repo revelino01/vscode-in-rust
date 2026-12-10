@@ -552,7 +552,11 @@ impl WorkbenchWindow {
             return None;
         }
         let regions = self.view.compute_regions(bounds);
-        self.view.title_bar.maximize_button_rect(regions.title_bar)
+        let k = self.view.layout.title_scale();
+        self.view
+            .title_bar
+            .maximize_button_rect(regions.title_bar.scaled_by(1.0 / k))
+            .map(|r| r.scaled_by(k))
     }
 
     /// Toggle Zen Mode, syncing OS fullscreen request, line numbers, DND notifications, and context keys.

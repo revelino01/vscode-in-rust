@@ -1233,6 +1233,31 @@ fn reset_caret_blink(win: &mut ManagedDesktopWindow) {
     win.window.view.set_caret_blink_visible(true);
 }
 
+/// Logical-to-physical scale: the OS scale times `window.zoomLevel`, so zoom resizes the whole
+/// UI (containers, icons and text) rather than the fonts alone.
+fn zoomed_scale(os_scale: f64, window: &WorkbenchWindow) -> f32 {
+    sanitize_scale_factor(os_scale as f32 * window.view.layout.zoom_factor())
+}
+
+/// Re-lays out the window when the zoom level changed since the last frame.
+fn apply_zoom(win: &mut ManagedDesktopWindow) {
+    let scale = zoomed_scale(win.os_window.scale_factor(), &win.window);
+    if (scale - win.scale_factor).abs() < 1e-4 {
+        return;
+    }
+    win.scale_factor = scale;
+    win.accesskit_bridge.set_scale_factor(scale);
+    let phys = win.os_window.inner_size();
+    if let Some(surface) = &mut win.surface {
+        surface.resize(phys.width, phys.height, scale);
+    }
+    win.bounds = safe_logical_bounds(phys.width, phys.height, scale);
+    win.window
+        .sync_webview_presentation(win.bounds, can_present_window(win), true);
+    sync_native_window_state(win);
+    sync_ime_state(win);
+}
+
 fn flush_coalesced_resize(win: &mut ManagedDesktopWindow) {
     let Some((width, height)) = win.coalescer.take_resize() else {
         return;
@@ -3650,7 +3675,7 @@ impl DesktopApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                aux_win.scale_factor = sanitize_scale_factor(scale_factor as f32);
+                aux_win.scale_factor = zoomed_scale(scale_factor, &aux_win.host_window);
                 let phys = aux_win.os_window.inner_size();
                 aux_win.minimized = phys.width == 0 || phys.height == 0;
                 aux_win.bounds = safe_logical_bounds(phys.width, phys.height, aux_win.scale_factor);
@@ -3760,6 +3785,16 @@ impl DesktopApp {
                 aux_win.damage.mark_damaged();
             }
             WindowEvent::RedrawRequested => {
+                let scale =
+                    zoomed_scale(aux_win.os_window.scale_factor(), &aux_win.host_window);
+                if (scale - aux_win.scale_factor).abs() >= 1e-4 {
+                    aux_win.scale_factor = scale;
+                    let phys = aux_win.os_window.inner_size();
+                    aux_win.bounds = safe_logical_bounds(phys.width, phys.height, scale);
+                    if let Some(surface) = &mut aux_win.surface {
+                        surface.resize(phys.width, phys.height, scale);
+                    }
+                }
                 aux_win.damage.begin_paint();
                 if let Some(pos) = aux_win.coalescer.take_cursor_move() {
                     let mv = InputEvent::MouseMove(MouseMoveEvent { position: pos });
@@ -4145,7 +4180,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 update_normal_window_bounds(win);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                win.scale_factor = sanitize_scale_factor(scale_factor as f32);
+                win.scale_factor = zoomed_scale(scale_factor, &win.window);
                 win.accesskit_bridge.set_scale_factor(win.scale_factor);
                 let _ = win.coalescer.take_resize();
                 let phys = win.os_window.inner_size();
@@ -4428,6 +4463,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 mark_schedule_dirty = true;
             }
             WindowEvent::RedrawRequested => {
+                apply_zoom(win);
                 let frame_start = Instant::now();
                 win.damage.begin_paint();
                 if flush_coalesced_input(win) {

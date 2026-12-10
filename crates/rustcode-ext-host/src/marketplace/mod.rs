@@ -1295,6 +1295,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_open_vsx_registry_signed_install() {
+        use ed25519_dalek::Signer as _;
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockHttpClient::new());
+        let base = "https://open-vsx.org/api";
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x22u8; 32]);
+        let vsix = create_test_vsix(
+            r#"{"name":"demo","publisher":"acme","version":"1.0.0"}"#,
+            None,
+        );
+
+        // Open VSX layout: raw Ed25519 signature over the `.vsix` bytes.
+        let mut sigzip = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut sigzip);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file(".signature.sig", opts).unwrap();
+            zw.write_all(&signing_key.sign(&vsix).to_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut der = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        der.extend_from_slice(&signing_key.verifying_key().to_bytes());
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der)
+        );
+
+        transport.set_response(
+            format!("{base}/acme/demo"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "demo",
+                "version": "1.0.0",
+                "files": {
+                    "download": format!("{base}/files/demo.vsix"),
+                    "signature": format!("{base}/files/demo.sigzip"),
+                    "publicKey": format!("{base}/-/public-key/k")
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(format!("{base}/files/demo.vsix"), vsix.clone());
+        transport.set_response(format!("{base}/files/demo.sigzip"), sigzip.into_inner());
+        transport.set_response(format!("{base}/-/public-key/k"), pem);
+
+        let client = Arc::new(MarketplaceClient::new(base, transport.clone()));
+        let installer = ExtensionInstaller::new(client, tmp.path()).with_signature_verification(
+            SignatureVerificationPolicy::Warn,
+            Arc::new(PublisherKeyring::new()),
+        );
+        installer
+            .install_from_marketplace("acme", "demo", None)
+            .await
+            .unwrap();
+
+        let mut tampered = vsix;
+        tampered.push(0);
+        transport.set_response(format!("{base}/files/demo.vsix"), tampered);
+        assert!(matches!(
+            installer.install_from_marketplace("acme", "demo", None).await,
+            Err(MarketplaceError::SignatureInvalid(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_workspace_enablement_pack_progress_bisect_and_signed_install() {
         let tmp = tempfile::tempdir().unwrap();
         let transport = Arc::new(MockHttpClient::new());

@@ -240,6 +240,14 @@ impl ExtensionMetadata {
             .filter(|s| !s.is_empty())
     }
 
+    pub fn public_key_url(&self) -> Option<&str> {
+        self.files
+            .as_ref()
+            .and_then(|f| f.public_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn primary_download_size(&self) -> Option<u64> {
         let sizes = self.download_sizes.as_ref()?;
         let platform = self

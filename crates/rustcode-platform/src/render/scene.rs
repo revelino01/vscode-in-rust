@@ -803,6 +803,62 @@ impl Scene {
         self.nodes.push(SceneNode::Path(path));
     }
 
+    /// Append `other` with every length multiplied by `k`, text included. Used to draw a part
+    /// at a different zoom than the window. Transforms are copied unchanged.
+    pub fn append_scaled(&mut self, other: &Scene, k: f32) {
+        let point = |p: Point| Point::new(p.x * k, p.y * k);
+        let rect = |r: Rect| r.scaled_by(k);
+        let corners = |c: Corners| {
+            Corners::new(
+                c.top_left * k,
+                c.top_right * k,
+                c.bottom_right * k,
+                c.bottom_left * k,
+            )
+        };
+        let shadow = |s: &mut Shadow| {
+            s.bounds = rect(s.bounds);
+            s.offset = point(s.offset);
+            s.blur *= k;
+            s.spread *= k;
+        };
+        for node in &other.nodes {
+            let mut node = node.clone();
+            match &mut node {
+                SceneNode::Quad(q) => {
+                    q.bounds = rect(q.bounds);
+                    let e = q.border_width;
+                    q.border_width = Edges::new(e.top * k, e.right * k, e.bottom * k, e.left * k);
+                    q.corner_radii = corners(q.corner_radii);
+                }
+                SceneNode::GlyphRun(run) => {
+                    run.origin = point(run.origin);
+                    run.bounds = rect(run.bounds);
+                    run.font_size *= k;
+                    run.letter_spacing *= k;
+                    run.line_height = run.line_height.map(|h| h * k);
+                }
+                SceneNode::Shadow(s) => shadow(s),
+                SceneNode::RoundedShadow(s) => {
+                    shadow(&mut s.shadow);
+                    s.corner_radii = corners(s.corner_radii);
+                }
+                SceneNode::Image(img) => {
+                    img.bounds = rect(img.bounds);
+                    img.corner_radii = corners(img.corner_radii);
+                }
+                SceneNode::Path(path) => {
+                    path.points.iter_mut().for_each(|p| *p = point(*p));
+                    path.stroke_width *= k;
+                    path.corner_radii = corners(path.corner_radii);
+                }
+                SceneNode::PushClip(r) => *r = rect(*r),
+                SceneNode::PopClip | SceneNode::PushTransform(_) | SceneNode::PopTransform => {}
+            }
+            self.nodes.push(node);
+        }
+    }
+
     pub fn push_transform(&mut self, transform: Transform2D) {
         self.nodes.push(SceneNode::PushTransform(transform));
     }

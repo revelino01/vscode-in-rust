@@ -303,6 +303,24 @@ pub enum InputEvent {
     ImeCommit(String),
 }
 
+impl InputEvent {
+    /// The same event with its pointer position divided by `k`, for a part drawn `k` times larger.
+    pub fn unscaled(&self, k: f32) -> Self {
+        let mut event = self.clone();
+        let position = match &mut event {
+            InputEvent::MouseDown(m) | InputEvent::MouseUp(m) => Some(&mut m.position),
+            InputEvent::MouseMove(m) => Some(&mut m.position),
+            InputEvent::ScrollWheel(s) => Some(&mut s.position),
+            _ => None,
+        };
+        if let Some(p) = position {
+            p.x /= k;
+            p.y /= k;
+        }
+        event
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventResult {
     Consumed,

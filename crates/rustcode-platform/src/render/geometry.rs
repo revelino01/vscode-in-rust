@@ -236,6 +236,16 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Origin and size multiplied by `k`.
+    pub fn scaled_by(self, k: f32) -> Self {
+        Self::from_xywh(
+            self.min_x() * k,
+            self.min_y() * k,
+            self.width() * k,
+            self.height() * k,
+        )
+    }
+
     pub fn new(origin: Point, size: Size) -> Self {
         Self { origin, size }
     }

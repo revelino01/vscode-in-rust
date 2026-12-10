@@ -231,6 +231,25 @@ fn canonical_signing_message(publisher: &str, sha256_hex: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Extract the 32-byte key from an Ed25519 SubjectPublicKeyInfo PEM, as served by Open VSX.
+pub fn parse_ed25519_public_key_pem(pem: &[u8]) -> Result<[u8; 32], MarketplaceError> {
+    const SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let body: String = String::from_utf8_lossy(pem)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    BASE64
+        .decode(body)
+        .ok()
+        .and_then(|der| der.strip_prefix(&SPKI_PREFIX)?.try_into().ok())
+        .ok_or_else(|| {
+            MarketplaceError::SignatureInvalid("Invalid Ed25519 public key PEM".to_string())
+        })
+}
+
 /// Compute lowercase hex SHA-256 digest of `data` using audited `sha2::Sha256`.
 pub fn compute_sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -507,7 +526,9 @@ pub fn verify_vsix_signature(
     let canonical_msg = canonical_signing_message(publisher, &actual_sha256);
     for trusted in candidates {
         let vk = trusted.verifying_key()?;
-        if vk.verify_strict(&digest_bytes, &sig).is_ok()
+        // Open VSX signs the raw `.vsix` bytes.
+        if vk.verify_strict(vsix_bytes, &sig).is_ok()
+            || vk.verify_strict(&digest_bytes, &sig).is_ok()
             || vk.verify_strict(&canonical_msg, &sig).is_ok()
         {
             return Ok(SignatureVerificationResult::Verified {

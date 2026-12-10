@@ -787,20 +787,24 @@ impl WorkbenchView {
         }
 
         // Topmost overlays
+        let k = self.layout.title_scale();
+        let title_pos = Point::new(pos.x / k, pos.y / k);
+        let title_rect = regions.title_bar.scaled_by(1.0 / k);
+        let title_window = bounds.scaled_by(1.0 / k);
         if self.layout.title_bar_visible && self.title_bar.is_dropdown_open() {
             if self
                 .title_bar
-                .submenu_rect(regions.title_bar, bounds, &eff_ui)
-                .is_some_and(|r| r.contains(pos))
+                .submenu_rect(title_rect, title_window, &eff_ui)
+                .is_some_and(|r| r.contains(title_pos))
             {
                 return CursorShape::Pointer;
             }
             if let Some(menu_idx) = self.title_bar.open_menu_index {
                 if let Some(dd_rect) =
                     self.title_bar
-                        .dropdown_rect(regions.title_bar, bounds, menu_idx, &eff_ui)
+                        .dropdown_rect(title_rect, title_window, menu_idx, &eff_ui)
                 {
-                    if dd_rect.contains(pos) {
+                    if dd_rect.contains(title_pos) {
                         return CursorShape::Pointer;
                     }
                 }
@@ -887,7 +891,9 @@ impl WorkbenchView {
         }
 
         if self.layout.title_bar_visible && regions.title_bar.contains(pos) {
-            return self.title_bar.cursor_shape_at(pos, regions.title_bar, bounds);
+            return self
+                .title_bar
+                .cursor_shape_at(title_pos, title_rect, title_window);
         }
         if regions.trust_banner.is_finite_positive() && regions.trust_banner.contains(pos) {
             let rects = (*self.trust_banner_rects.read())
@@ -1446,10 +1452,23 @@ impl WorkbenchView {
         self.scm_view.context_group()
     }
 
+    /// Double-clicking a file in the explorer keeps its preview tab open.
+    fn keep_selected_explorer_file_open(&mut self) {
+        let Some(path) = self.explorer.model.selected_path.as_deref() else {
+            return;
+        };
+        let selected = self.editor_area.find_open_tab_uri_for_path(path);
+        let active = self.editor_area.model.current_group_ref().active_tab();
+        if selected.is_some_and(|uri| active.is_some_and(|tab| tab.uri == uri)) {
+            self.editor_area.keep_editor_open(None);
+        }
+    }
+
     fn process_explorer_action(&mut self) {
         if let Some(action) = self.explorer.last_action.take() {
             match action {
                 ExplorerAction::OpenFile(path) => {
+                    let started = std::time::Instant::now();
                     let target_uri = self
                         .editor_area
                         .find_open_tab_uri_for_path(&path)
@@ -1462,8 +1481,13 @@ impl WorkbenchView {
                     } else {
                         std::fs::read_to_string(&path).unwrap_or_default()
                     };
+                    crate::window::report_slow("open: read file", started);
+                    let started = std::time::Instant::now();
                     self.editor_area.open_file(&target_uri, title, &content, true);
+                    crate::window::report_slow("open: create editor", started);
+                    let started = std::time::Instant::now();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                    crate::window::report_slow("open: breadcrumbs", started);
                     self.last_action = Some(WorkbenchAction::OpenFile(path));
                 }
                 ExplorerAction::CreateFile(path) => {
@@ -1599,9 +1623,10 @@ impl WorkbenchView {
 
     // --- Layout Region Calculations ---
 
+    /// `window.zoomLevel` scales the whole window through the surface scale factor, so fonts
+    /// keep their configured size here.
     pub fn effective_font_metrics(&self, base: &FontMetrics) -> FontMetrics {
-        let factor = self.layout.zoom_factor();
-        base.scaled(factor)
+        base.clone()
     }
 
     pub fn effective_ui_font_metrics(&self, fallback: &FontMetrics) -> FontMetrics {
@@ -2010,8 +2035,13 @@ impl WorkbenchView {
         let norm = ViewPlacementRegistry::normalize_view_id(view_id);
         match norm {
             "explorer" => {
+                let started = std::time::Instant::now();
                 let res = self.explorer.handle_event(event, rect);
+                crate::window::report_slow("explorer tree event", started);
                 self.process_explorer_action();
+                if matches!(event, InputEvent::MouseDown(m) if m.is_double_click()) {
+                    self.keep_selected_explorer_file_open();
+                }
                 res
             }
             "scm" => {
@@ -3686,8 +3716,11 @@ impl View for WorkbenchView {
                 panel_visible: self.layout.panel_visible,
                 secondary_visible: self.layout.secondary_sidebar_visible,
             };
+            let k = self.layout.title_scale();
+            let mut bar = Scene::new();
             self.title_bar
-                .render_bar(regions.title_bar, theme, ui_font, scene);
+                .render_bar(regions.title_bar.scaled_by(1.0 / k), theme, ui_font, &mut bar);
+            scene.append_scaled(&bar, k);
         }
 
         // 1c. Restricted Mode banner (full window width directly under title bar)
@@ -4413,8 +4446,16 @@ impl View for WorkbenchView {
                 .render_overlay(bounds, theme, ui_font, scene);
         }
         if self.layout.title_bar_visible {
-            self.title_bar
-                .render_dropdown(regions.title_bar, bounds, theme, ui_font, scene);
+            let k = self.layout.title_scale();
+            let mut menu = Scene::new();
+            self.title_bar.render_dropdown(
+                regions.title_bar.scaled_by(1.0 / k),
+                bounds.scaled_by(1.0 / k),
+                theme,
+                ui_font,
+                &mut menu,
+            );
+            scene.append_scaled(&menu, k);
         }
         if self.context_menu.is_open {
             self.context_menu.render(bounds, theme, ui_font, scene);
@@ -4618,10 +4659,11 @@ impl View for WorkbenchView {
                 _ => false,
             };
             if self.title_bar.is_dropdown_open() || pointer_in_title {
+                let k = self.layout.title_scale();
                 let res = self.title_bar.dispatch_event_with_overlay(
-                    event,
-                    regions.title_bar,
-                    bounds,
+                    &event.unscaled(k),
+                    regions.title_bar.scaled_by(1.0 / k),
+                    bounds.scaled_by(1.0 / k),
                 );
                 if let Some(act) = self.title_bar.take_action() {
                     match act {
@@ -6737,12 +6779,13 @@ mod tests {
         );
         assert!((wb.layout.sidebar_width - (orig_sb_w + 40.0)).abs() < 1.0);
 
-        // Zoom scales effective font metrics
+        // Zoom leaves fonts alone; zooming out keeps the title bar's on-screen size
         let base_font = FontMetrics::default_monospace();
+        wb.layout.zoom_out();
         assert_eq!(wb.effective_font_metrics(&base_font), base_font);
+        let title_h = wb.compute_regions(bounds).title_bar.height();
+        assert!((title_h * wb.layout.zoom_factor() - TitleBarView::HEIGHT).abs() < 1e-3);
         wb.layout.zoom_in();
-        let zoomed_font = wb.effective_font_metrics(&base_font);
-        assert!(zoomed_font.font_size > base_font.font_size);
 
         // Zen Mode hides chrome, applies default centered layout, and restores on exit
         wb.layout.toggle_zen_mode();

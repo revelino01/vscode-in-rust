@@ -686,6 +686,12 @@ impl WorkbenchLayout {
         self.title_bar_visible = !self.title_bar_visible;
     }
 
+    /// Extra scale of the title bar. As in VS Code it does not shrink when zoomed out, so the
+    /// window controls keep their size.
+    pub fn title_scale(&self) -> f32 {
+        (1.0 / self.zoom_factor()).max(1.0)
+    }
+
     pub fn zoom_factor(&self) -> f32 {
         if self.zoom_level == 0.0 {
             1.0
@@ -811,7 +817,7 @@ impl WorkbenchLayout {
         }
 
         let title_h = if self.title_bar_visible {
-            Self::TITLE_BAR_HEIGHT.min(bounds.height())
+            (Self::TITLE_BAR_HEIGHT * self.title_scale()).min(bounds.height())
         } else {
             0.0
         };

@@ -4,11 +4,12 @@ use super::bisect::{BisectResponse, ExtensionBisectSession};
 use super::client::MarketplaceClient;
 use super::downloader::ExtensionDownloader;
 use super::signature::{
-    verify_vsix_signature, PublisherKeyring, SignatureVerificationPolicy,
-    SignatureVerificationResult,
+    parse_ed25519_public_key_pem, verify_vsix_signature, PublisherKeyring,
+    SignatureVerificationPolicy, SignatureVerificationResult, TrustedPublisherKey,
 };
 use super::types::{
-    ExtensionEnablementState, MarketplaceError, PackInstallProgress, PackInstallStage,
+    ExtensionEnablementState, ExtensionMetadata, MarketplaceError, PackInstallProgress,
+    PackInstallStage,
 };
 use super::updater::select_rollback_version;
 use crate::manifest::{ExtensionLoader, LoadedExtension};
@@ -473,6 +474,58 @@ impl ExtensionInstaller {
         Ok(())
     }
 
+    /// Verify a downloaded `.vsix` against the registry signature under the configured policy.
+    ///
+    /// Open VSX signs with a registry-wide key advertised in the extension metadata. Under
+    /// `Warn` that key is accepted when the keyring has none for the publisher, which proves
+    /// download integrity only. `Strict` trusts keyring entries exclusively.
+    async fn verify_marketplace_signature(
+        &self,
+        meta: &ExtensionMetadata,
+        namespace: &str,
+        vsix_bytes: &[u8],
+    ) -> Result<(), MarketplaceError> {
+        if self.signature_policy == SignatureVerificationPolicy::Off {
+            return Ok(());
+        }
+        let sig_bytes = match meta.signature_url() {
+            Some(url) => match self.client.download_signature(url).await {
+                Ok(b) => Some(b),
+                Err(MarketplaceError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
+
+        let mut keyring = PublisherKeyring::clone(&self.keyring);
+        let has_trusted_key = keyring
+            .keys
+            .iter()
+            .any(|k| k.publisher == "*" || k.publisher.eq_ignore_ascii_case(namespace));
+        if self.signature_policy == SignatureVerificationPolicy::Warn
+            && sig_bytes.is_some()
+            && !has_trusted_key
+        {
+            if let Some(url) = meta.public_key_url() {
+                let pem = self.client.download_signature(url).await?;
+                keyring.add_key(TrustedPublisherKey::from_raw_bytes(
+                    "*",
+                    url,
+                    &parse_ed25519_public_key_pem(&pem)?,
+                ));
+            }
+        }
+
+        verify_vsix_signature(
+            vsix_bytes,
+            namespace,
+            sig_bytes.as_deref(),
+            &keyring,
+            self.signature_policy,
+        )?;
+        Ok(())
+    }
+
     /// Download and install an extension from Open VSX by namespace and extension name.
     pub async fn install_from_marketplace(
         &self,
@@ -523,24 +576,8 @@ impl ExtensionInstaller {
                 ExtensionDownloader::verify_sha256(&vsix_bytes, &expected_hex)?;
             }
         }
-        if self.signature_policy != SignatureVerificationPolicy::Off {
-            let sig_bytes = if let Some(sig_url) = meta.signature_url() {
-                match self.client.download_signature(sig_url).await {
-                    Ok(b) => Some(b),
-                    Err(MarketplaceError::NotFound(_)) => None,
-                    Err(err) => return Err(err),
-                }
-            } else {
-                None
-            };
-            let _ = verify_vsix_signature(
-                &vsix_bytes,
-                namespace,
-                sig_bytes.as_deref(),
-                &self.keyring,
-                self.signature_policy,
-            )?;
-        }
+        self.verify_marketplace_signature(&meta, namespace, &vsix_bytes)
+            .await?;
 
         let folder_name = Self::sanitized_install_dir_name(namespace, name, &meta.version)?;
         let target_dir = self.validate_target_dir(&folder_name)?;
@@ -594,24 +631,8 @@ impl ExtensionInstaller {
                 ExtensionDownloader::verify_sha256(&vsix_bytes, &expected_hex)?;
             }
         }
-        if self.signature_policy != SignatureVerificationPolicy::Off {
-            let sig_bytes = if let Some(sig_url) = meta.signature_url() {
-                match self.client.download_signature(sig_url).await {
-                    Ok(b) => Some(b),
-                    Err(MarketplaceError::NotFound(_)) => None,
-                    Err(err) => return Err(err),
-                }
-            } else {
-                None
-            };
-            let _ = verify_vsix_signature(
-                &vsix_bytes,
-                namespace,
-                sig_bytes.as_deref(),
-                &self.keyring,
-                self.signature_policy,
-            )?;
-        }
+        self.verify_marketplace_signature(&meta, namespace, &vsix_bytes)
+            .await?;
 
         let folder_name = Self::sanitized_install_dir_name(namespace, name, &meta.version)?;
         let target_dir = self.validate_target_dir(&folder_name)?;

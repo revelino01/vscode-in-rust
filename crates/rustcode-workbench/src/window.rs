@@ -9531,7 +9531,10 @@ impl WorkbenchWindow {
                 } else {
                     std::fs::read_to_string(&path).unwrap_or_default()
                 };
-                self.open_file(&uri, title, &content, false);
+                // Already open in the view, so this must not pin a preview tab. Opening
+                // by keyboard does pin; `open_file` never demotes a pinned tab.
+                let is_preview = !matches!(event, InputEvent::KeyDown(_));
+                self.open_file(&uri, title, &content, is_preview);
                 if keep_sidebar_focus {
                     self.view.focused_region =
                         crate::workbench_view::FocusedRegion::Sidebar;
@@ -11505,6 +11508,12 @@ impl WorkbenchWindow {
             self.sync_closed_webview_panels();
         }
         self.view.focused_region = crate::workbench_view::FocusedRegion::Editor;
+        // Times each follow-up step so a slow click names its cause on stderr.
+        let mut lap = std::time::Instant::now();
+        let mut step = |name: &str| {
+            report_slow(name, lap);
+            lap = std::time::Instant::now();
+        };
         if let Some(lang_id) =
             self.detect_contributed_language_for_file(uri, content.lines().next())
         {
@@ -11518,23 +11527,34 @@ impl WorkbenchWindow {
             });
         }
         self.sync_editor_language_and_snippets(uri);
+        step("open: language and snippets");
         self.apply_decorations_to_open_editors();
         self.apply_comments_to_open_editors();
+        step("open: decorations and comments");
         self.validate_json_document_if_applicable(uri);
+        step("open: JSON validation");
         self.refresh_builtin_language_intel_for_uri(uri);
+        step("open: built-in language intel");
         self.sync_focus_context_keys();
         self.sync_configuration();
+        step("open: configuration sync");
         self.wire_clipboard_on_open_editors();
         self.sync_document_lifecycle();
+        step("open: document lifecycle");
         if let Some((opened_uri, opened_lang)) = self.active_editor_uri_and_lang() {
             self.ensure_lsp_for_language_and_open(&opened_uri, &opened_lang);
         }
+        step("open: language server start");
         self.sync_diagnostics();
+        step("open: diagnostics");
         self.sync_active_editor_outline();
+        step("open: outline");
         self.sync_active_editor_git_gutter();
+        step("open: git gutter");
         self.sync_live_context_keys();
         self.sync_window_title();
         self.sync_live_status_bar_items();
+        step("open: context keys, title and status bar");
     }
 
     pub fn save_active_file(&mut self) -> bool {
@@ -17379,12 +17399,12 @@ mod tests {
         });
         let has_editor_run = scene.glyph_runs().iter().any(|r| {
             r.font_family == "'Fira Code', monospace"
-                && (r.font_size - 16.0 * 1.2).abs() < 0.05
+                && (r.font_size - 16.0).abs() < 0.05
                 && r.font_weight == 600
                 && r.font_ligatures == FontLigatures::Enabled
         });
         assert!(has_ui_run, "Expected UI tab text with system UI font");
-        assert!(has_editor_run, "Expected editor code run with zoomed Fira Code");
+        assert!(has_editor_run, "Expected editor code run with configured Fira Code");
 
         // User zoom command (Ctrl+=) is preserved across sync_configuration() when config unchanged
         win.view.layout.zoom_in();

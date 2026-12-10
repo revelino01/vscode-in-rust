@@ -1322,10 +1322,10 @@ mod tests {
         let window = app.create_window();
 
         let mut surface = MockRenderSurface::new(1024.0, 768.0);
-        assert!(!window.render(&mut surface).contains_text("Demo Outline"));
+        assert!(!window.render(&mut surface).contains_text("DEMO OUTLINE"));
 
         app.context_keys.set_bool("hasOutline", true);
-        assert!(window.render(&mut surface).contains_text("Demo Outline"));
+        assert!(window.render(&mut surface).contains_text("DEMO OUTLINE"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

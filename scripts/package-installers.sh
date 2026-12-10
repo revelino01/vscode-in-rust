@@ -70,6 +70,8 @@ if [ ! -x "${BUNDLE_DIR}/bin/rustcode" ]; then
     echo "Error: ${BUNDLE_DIR}/bin/rustcode not found; run scripts/package.sh --build first" >&2
     exit 1
 fi
+# rpmbuild changes directory, so a relative --bundle-dir would not resolve.
+BUNDLE_DIR="$(cd "${BUNDLE_DIR}" && pwd)"
 if [ -z "${FORMATS}" ]; then
     if [ "${OS}" = "linux" ]; then FORMATS="deb,rpm,appimage"; else FORMATS="app,dmg"; fi
 fi

@@ -178,7 +178,8 @@ jobs:
             mv release-assets/SHA256SUMS "release-assets/SHA256SUMS-${{ matrix.platform }}.part"
           fi
           # Per-platform portable archive used by the update feed.
-          pkg="$(ls dist/*.zip dist/*.tar.gz 2>/dev/null | head -n 1)"
+          pkg="$(ls dist/*.zip dist/*.tar.gz 2>/dev/null | head -n 1 || true)"
+          test -n "${pkg}"
           echo "${{ matrix.platform }}=$(basename "${pkg}")" > release-assets/update-package-${{ matrix.platform }}.txt
           ls -la release-assets
 

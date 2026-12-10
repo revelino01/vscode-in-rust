@@ -392,7 +392,8 @@ jobs:
             platform="$(cut -d= -f1 "${map}")"; pkg="$(cut -d= -f2 "${map}")"
             platform_args+=(--platform "${platform}=assets/${pkg}")
           done
-          read -r -a delta_args < <(tr '\n' ' ' < assets/delta-args.txt)
+          # read returns 1 at EOF without a newline, which bash -e treats as failure.
+          read -r -a delta_args < <(tr '\n' ' ' < assets/delta-args.txt) || true
           git log -1 --format=%B > notes.md
           "${tool}" manifest --version "${version}" --pub-date "$(date -u +%Y-%m-%d)" \
             --base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}" \

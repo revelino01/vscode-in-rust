@@ -868,7 +868,7 @@ __vsc_precmd() {
 }
 
 if [[ "$PROMPT" != *"633;B"* ]]; then
-  PROMPT="%{\e]633;A\a%}${PROMPT}%{\e]633;B\a%}"
+  PROMPT=$'%{\e]633;A\a%}'"${PROMPT}"$'%{\e]633;B\a%}'
 fi
 add-zsh-hook precmd __vsc_precmd
 add-zsh-hook preexec __vsc_preexec

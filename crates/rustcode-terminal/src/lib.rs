@@ -93,6 +93,17 @@ pub fn default_shell() -> String {
     }
     #[cfg(not(windows))]
     {
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            let trimmed = env_shell.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return trimmed.to_string();
+            }
+        }
+        // GUI-launched macOS apps may not inherit $SHELL; zsh is the system default there.
+        #[cfg(target_os = "macos")]
+        if Path::new("/bin/zsh").is_file() {
+            return "/bin/zsh".to_string();
+        }
         "/bin/sh".to_string()
     }
 }

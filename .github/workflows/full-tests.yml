@@ -1,13 +1,12 @@
-# Nightly and manual full verification matrix across Linux, Windows, and macOS:
+# Manual full verification matrix across Linux, Windows, and macOS:
 # headless + desktop workspace tests (unit, crate integration, tests/e2e), JS tests,
 # clippy (incl. Intel macOS cross-check), release desktop packaging, benchmarks
 # (perf_budgets, soak, editor_perf), native installers, build-size gate, and live GUI E2E
 # with golden screenshot comparison.
 name: Full tests
 
+# Runs only when started by hand (Actions tab > Full tests > Run workflow).
 on:
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
 
 env:

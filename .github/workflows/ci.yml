@@ -1,15 +1,13 @@
-# Automated CI gate on every push/PR: fast Linux lint/JS parity/GUI syntax checks, 3-OS desktop
+# Automated CI gate on every push (and manual runs): fast Linux lint/JS parity/GUI syntax checks, 3-OS desktop
 # clippy + unified workspace tests + live GUI driver & golden suite (<= 0.1% pixel tolerance),
 # 3-OS Top-50 unmodified Open VSX .vsix compatibility matrix (>= 95% pass rate), canonical
 # performance budget + < 80 MB binary size enforcement, and release packaging + GUI smoke
 # screenshots on main/prerelease pushes, manual dispatch, and PRs labeled `release-build`.
-# Extended nightly verification, full cross-OS benchmarks, and native installers run in full-tests.yml.
+# Extended manual verification, full cross-OS benchmarks, and native installers run in full-tests.yml.
 name: CI
 
 on:
   push:
-    branches: [main, prerelease]
-  pull_request:
     branches: [main, prerelease]
   workflow_dispatch:
     inputs:

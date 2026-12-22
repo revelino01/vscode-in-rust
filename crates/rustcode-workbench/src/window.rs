@@ -9010,6 +9010,10 @@ impl WorkbenchWindow {
                     && !skip_keybindings_for_shell
                     && !defer_escape_to_accessible_diff_viewer
                 {
+                    // Like VS Code, once a chord has started in the terminal every key goes
+                    // to the keybinding service, not the shell.
+                    let in_terminal_chord = terminal_focused
+                        && !self.keybindings.pending_chord_sequence().is_empty();
                     match self.resolve_keybinding_with_scan_code(&key_ev.to_key_combo()) {
                         rustcode_platform::keybindings::KeyDispatchResult::Command {
                             command: cmd_id,
@@ -9030,7 +9034,9 @@ impl WorkbenchWindow {
                                                 .is_some_and(|s| !s.finished)
                                     });
                             if !defer_cancel_anchor_to_editor_widget
-                                && (!terminal_focused || self.terminal_should_skip_shell(&cmd_id))
+                                && (!terminal_focused
+                                    || in_terminal_chord
+                                    || self.terminal_should_skip_shell(&cmd_id))
                             {
                                 if self.is_command_enabled(&cmd_id) {
                                     if let Some(arg_val) = args {
@@ -9066,13 +9072,19 @@ impl WorkbenchWindow {
                             pending,
                         } => {
                             if !terminal_focused
-                                || self.terminal_chord_prefix_has_skip_shell_candidate(&pending)
+                                || (!is_plain_escape
+                                    && self.terminal_captures_chord_prefix(&pending))
                             {
                                 return EventResult::Consumed;
                             }
                             self.keybindings.clear_pending_chords();
                         }
-                        rustcode_platform::keybindings::KeyDispatchResult::NoMatch => {}
+                        rustcode_platform::keybindings::KeyDispatchResult::NoMatch => {
+                            if in_terminal_chord {
+                                // An unknown second key ends the chord; it never reaches the shell.
+                                return EventResult::Consumed;
+                            }
+                        }
                     }
                 }
             }
@@ -18024,7 +18036,7 @@ mod tests {
                   {"key":"ctrl+w","command":"workbench.action.closeActiveEditor"},
                   {"key":"ctrl+b","command":"workbench.action.toggleSidebarVisibility"},
                   {"key":"ctrl+g","command":"workbench.action.gotoLine"},
-                  {"key":"ctrl+e x","command":"undo"}
+                  {"key":"ctrl+e x","command":"workbench.action.showCommands"}
                 ]"#,
             )
             .unwrap();
@@ -18085,14 +18097,42 @@ mod tests {
         assert_eq!(win.view.layout.sidebar_visible, initial_sidebar);
         assert!(!win.view.is_command_palette_open);
 
-        // Chord prefix whose only matching binding is non-skip-shell (`ctrl+e x` -> `undo`)
-        // must clear pending chords and pass Ctrl+E (`0x05`) straight to the shell.
+        // With `allowChords` on (the default) the terminal holds any chord prefix, even when
+        // the command it leads to is not in `commandsToSkipShell` (`ctrl+e x`), and the second
+        // key runs the command instead of reaching the shell.
         win.dispatch_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('e'), ctrl)),
             bounds,
         );
+        assert!(!win.keybindings.pending_chord_sequence().is_empty());
+        assert!(pty.drain_input().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), Modifiers::none())),
+            bounds,
+        );
         assert!(win.keybindings.pending_chord_sequence().is_empty());
-        assert_eq!(pty.drain_input().concat(), "\x05");
+        assert!(win.view.is_command_palette_open);
+        assert!(pty.drain_input().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        win.view.focused_region = FocusedRegion::Panel;
+        win.view.terminal_panel.is_focused = true;
+
+        // Default `Ctrl+K ...` chords start from the terminal too; a second key that finishes
+        // no chord ends it without typing into the shell.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('k'), ctrl)),
+            bounds,
+        );
+        assert!(!win.keybindings.pending_chord_sequence().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('q'), Modifiers::none())),
+            bounds,
+        );
+        assert!(win.keybindings.pending_chord_sequence().is_empty());
+        assert!(pty.drain_input().is_empty());
 
         // Skip-shell default `Ctrl+P` (`workbench.action.quickOpen`) intercepts and opens Quick Open.
         win.dispatch_event(

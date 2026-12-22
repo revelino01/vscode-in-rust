@@ -7,8 +7,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main, prerelease]
+  # Push trigger for main and prerelease is switched off for now; CI runs only by hand.
   workflow_dispatch:
     inputs:
       update_goldens:

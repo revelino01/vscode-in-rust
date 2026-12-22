@@ -882,6 +882,25 @@ impl FileExplorer {
         }
     }
 
+    /// Open folders, parents first, so a saved session can bring them back.
+    pub fn expanded_folder_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.expanded_paths.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
+    /// Open the folders of a saved session that still exist on disk.
+    pub fn restore_expanded_folders(&mut self, paths: &[PathBuf]) {
+        let mut sorted = paths.to_vec();
+        sorted.sort_by_key(|p| p.components().count());
+        for path in sorted {
+            if workspace_fs::is_dir(&path) && !self.expanded_paths.contains(&path) {
+                self.expanded_paths.insert(path.clone());
+                self.load_lazy_children(&path);
+            }
+        }
+    }
+
     /// Load children of a remote directory that was beyond the eager depth.
     fn load_lazy_children(&mut self, target: &Path) {
         if !workspace_fs::is_mounted_path(target) {

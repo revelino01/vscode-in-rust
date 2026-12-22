@@ -373,6 +373,13 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .set_workspace(Some(&self.view.workspace));
+        self.view.problems_panel.workspace_roots = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
 
         // 4. Explorer M5.2 settings (`files.exclude`, `files.enableTrash`, `explorer.autoReveal`,
         //    `explorer.sortOrder`, `workbench.tree.renderIndentGuides`)

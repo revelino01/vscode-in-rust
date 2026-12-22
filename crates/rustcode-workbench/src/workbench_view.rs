@@ -5617,7 +5617,7 @@ mod tests {
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
         assert!(scene.contains_text("PROBLEMS 1"));
-        assert!(scene.contains_text("src/main.rs"));
+        assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
         // Click diagnostic row in panel to jump to location

@@ -9542,6 +9542,20 @@ impl WorkbenchWindow {
                             {
                                 self.trigger_completions_at(pos, typed_char);
                             }
+                        } else if typed_char.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                            // editor.quickSuggestions: ask the language service when a word starts
+                            // (or the list is closed), like VS Code; typing on filters the list.
+                            let quick = self.view.editor_area.active_editor().and_then(|ed| {
+                                let (_, word) = ed.completion_word_before_cursor();
+                                let starts_word = word.chars().count() == 1;
+                                (ed.quick_suggestions_enabled
+                                    && ed.quick_suggest_allowed_at_cursor()
+                                    && (starts_word || !ed.autocomplete.is_visible))
+                                    .then(|| ed.primary_position())
+                            });
+                            if let Some(pos) = quick {
+                                self.trigger_completions_at(pos, None);
+                            }
                         }
                         if matches!(typed_char, Some('(') | Some(',')) {
                             if let Some(pos) = self
@@ -14134,6 +14148,42 @@ mod tests {
         assert_eq!(window.pending_restricted_file_opens.len(), 1);
         let other_uri = rustcode_platform::path_to_file_uri(&other);
         assert!(window.view.editor_area.any_editor_for_uri(&other_uri).is_none());
+    }
+
+    #[test]
+    fn typing_a_css_property_name_suggests_it() {
+        use rustcode_platform::render::MockRenderSurface;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.css");
+        std::fs::write(&path, "a {\n  \n}\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        assert!(window.open_path(&path, false));
+        window.render(&mut surface);
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .jump_to_position_and_unfold(Position::new(1, 2));
+        for ch in ['d', 'i', 's'] {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+            window.drain_pending_lsp_results();
+        }
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(editor.text(), "a {\n  dis\n}\n");
+        assert!(editor.autocomplete.is_visible);
+        let labels: Vec<&str> = editor
+            .autocomplete
+            .filtered_items
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        assert_eq!(labels.first().copied(), Some("display"), "{labels:?}");
     }
 
     #[test]

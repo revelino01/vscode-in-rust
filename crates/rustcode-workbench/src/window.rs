@@ -1015,6 +1015,8 @@ impl WorkbenchWindow {
             "workbench.panel.testResults.view.focus",
             "simpleBrowser.show",
             "simpleBrowser.api.open",
+            "markdown.showPreview",
+            "markdown.showPreviewToSide",
         ];
         let all_ids = phase4_editor::PHASE4_COMMAND_IDS
             .iter()
@@ -13756,6 +13758,22 @@ mod tests {
             .unwrap()
             .primary_position();
         assert_eq!(pos.column, text.len());
+    }
+
+    /// Hand-test note F2: Markdown preview is reachable from the palette and opens.
+    #[test]
+    fn test_markdown_preview_command_is_registered_and_opens() {
+        let mut window = WorkbenchWindow::default();
+        assert!(window.commands.has_command("markdown.showPreview"));
+        assert!(window.commands.has_command("markdown.showPreviewToSide"));
+        window.open_file("file:///notes/readme.md", "readme.md", "# Title\n\nHello\n", false);
+        window.handle_builtin_command_effects("markdown.showPreview");
+        assert!(window
+            .view
+            .editor_area
+            .markdown_previews
+            .keys()
+            .any(|k| k.ends_with("file:///notes/readme.md")));
     }
 
     #[test]

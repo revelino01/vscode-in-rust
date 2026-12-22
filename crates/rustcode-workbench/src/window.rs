@@ -12560,7 +12560,24 @@ impl WorkbenchWindow {
     fn sync_git_blame_and_timeline_reporting_change(&mut self) -> bool {
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
             self.view.status_bar.model.set_git_blame(None, None);
-            self.view.explorer.set_timeline(None, Vec::new());
+            // Without git the Timeline still lists the file's local history, as in VS Code.
+            let file = self
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.uri.as_str())
+                .filter(|uri| rustcode_platform::is_file_uri(uri))
+                .map(rustcode_platform::file_uri_to_path);
+            if self.last_timeline_file != file || !self.view.explorer.timeline.commits.is_empty() {
+                self.last_timeline_file = file.clone();
+                if file.is_some() {
+                    self.ensure_local_history_store();
+                }
+                self.view.explorer.set_timeline(file, Vec::new());
+                return true;
+            }
             return false;
         };
 
@@ -12615,6 +12632,7 @@ impl WorkbenchWindow {
         }
         if self.last_timeline_file.as_ref() != Some(&file_path) {
             self.last_timeline_file = Some(file_path.clone());
+            self.ensure_local_history_store();
             let commits = if self.background_git {
                 let (query, path) = (Arc::clone(&backend), rel_path.clone());
                 let wake = self.wake_callback.clone();

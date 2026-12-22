@@ -507,12 +507,11 @@ impl WorkbenchWindow {
         self.terminal_wiring.send_keybindings_to_shell
     }
 
-    /// Returns `true` if `pending` is the prefix of at least one currently active, enabled
-    /// keybinding whose command skips the terminal shell (and `allowChords` is enabled).
-    pub(super) fn terminal_chord_prefix_has_skip_shell_candidate(
-        &mut self,
-        pending: &[KeyCombo],
-    ) -> bool {
+    /// Returns `true` when the focused terminal should hold `pending` as a chord prefix
+    /// instead of sending it to the shell: `terminal.integrated.allowChords` is on and some
+    /// active keybinding continues the chord. Like VS Code, this does not depend on
+    /// `commandsToSkipShell`, so `Ctrl+K Ctrl+O` works from the terminal.
+    pub(super) fn terminal_captures_chord_prefix(&mut self, pending: &[KeyCombo]) -> bool {
         self.refresh_terminal_skip_shell_cache();
         if self.terminal_wiring.send_keybindings_to_shell || !self.terminal_wiring.allow_chords {
             return false;
@@ -541,11 +540,7 @@ impl WorkbenchWindow {
             {
                 continue;
             }
-            if self.terminal_wiring.should_skip_shell(&binding.command)
-                && self.is_command_enabled(&binding.command)
-            {
-                return true;
-            }
+            return true;
         }
         false
     }
@@ -1707,13 +1702,21 @@ mod tests {
         assert_eq!(win.view.focused_region, FocusedRegion::Panel);
         assert_eq!(win.view.layout.active_sidebar_view, initial_sidebar_view);
 
-        // Chord prefix leading only to removed `toggleZenMode` clears pending chord and reaches PTY.
+        // Chord prefixes ignore `commandsToSkipShell` (only `allowChords` lets them through, as in
+        // VS Code): a prefix leading to removed `toggleZenMode` is still held, and Escape ends it
+        // without reaching the PTY.
         win.dispatch_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('e'), ctrl)),
             bounds,
         );
+        assert!(!win.keybindings.pending_chord_sequence().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
         assert!(win.keybindings.pending_chord_sequence().is_empty());
-        assert_eq!(pty.drain_input().concat(), "\x05");
+        assert!(!win.view.layout.zen_mode);
+        assert!(pty.drain_input().is_empty());
 
         // Added skip-shell commands intercept keybindings and do not leak bytes to the PTY.
         assert!(!win.tab_focus_mode);

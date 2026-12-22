@@ -1625,6 +1625,92 @@ fn render_debug_section_header(
     );
 }
 
+impl DebugSidebarView {
+    /// VS Code's Run and Debug welcome content shows while nothing is configured or running.
+    pub fn shows_start_view(&self) -> bool {
+        !self.session.is_active
+            && self.ext_sessions.is_empty()
+            && self.launch_configurations.is_empty()
+            && self.launch_compounds.is_empty()
+    }
+
+    /// Draws the "Run and Debug" button and the "create a launch.json file" link, returning the
+    /// y where the sections below start.
+    #[allow(clippy::too_many_arguments)]
+    fn render_start_view(
+        &self,
+        bounds: Rect,
+        top: f32,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+        targets: &mut Vec<(Rect, DebugViewAction)>,
+        ui_targets: &mut Vec<(Rect, SidebarUiTarget)>,
+    ) -> f32 {
+        let pad = 20.0;
+        let width = (bounds.width() - pad * 2.0).max(60.0);
+        let text_size = font.font_size * 0.85;
+        let mut y = top + 12.0;
+
+        let button = Rect::from_xywh(bounds.min_x() + pad, y, width, 26.0);
+        scene.push_finite_quad(
+            Quad::new(button)
+                .with_background(theme.widgets.button_bg)
+                .with_corner_radius(2.0),
+        );
+        let label = "Run and Debug";
+        let label_w = font.text_width_sized(label, text_size);
+        scene.push_text(
+            GlyphRun::new(
+                label.to_string(),
+                Point::new(
+                    button.min_x() + ((button.width() - label_w) * 0.5).max(0.0),
+                    button.min_y() + ((button.height() - font.line_height) * 0.5).max(0.0),
+                ),
+                button,
+                theme.chrome.button_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        targets.push((button, DebugViewAction::StartDebugging { config_index: None }));
+        y += button.height() + 12.0;
+
+        let line_h = font.line_height.max(16.0);
+        let intro = "To customize Run and Debug,";
+        scene.push_text(
+            GlyphRun::new(
+                intro.to_string(),
+                Point::new(bounds.min_x() + pad, y),
+                Rect::from_xywh(bounds.min_x() + pad, y, width, line_h),
+                theme.sidebar_header_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        y += line_h;
+        let link = "create a launch.json file.";
+        let link_rect = Rect::from_xywh(
+            bounds.min_x() + pad,
+            y,
+            font.text_width_sized(link, text_size).min(width),
+            line_h,
+        );
+        scene.push_text(
+            GlyphRun::new(
+                link.to_string(),
+                Point::new(link_rect.min_x(), y),
+                link_rect,
+                theme.chrome.link_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        ui_targets.push((link_rect, SidebarUiTarget::AddLaunchConfigItem));
+        y + line_h + 12.0
+    }
+}
+
 impl View for DebugSidebarView {
     fn render(
         &self,
@@ -1653,10 +1739,14 @@ impl View for DebugSidebarView {
             format!("RUN AND DEBUG: [Compound] {cname} ▾")
         } else {
             match self.active_launch_configuration() {
-                Some(cfg) => self.localizer.localize(
-                    "debug.titleConfig",
-                    "RUN AND DEBUG: {0}",
-                    &[cfg.name.as_str()],
+                // The ▾ shows the title is the launch configuration dropdown.
+                Some(cfg) => format!(
+                    "{} ▾",
+                    self.localizer.localize(
+                        "debug.titleConfig",
+                        "RUN AND DEBUG: {0}",
+                        &[cfg.name.as_str()],
+                    )
                 ),
                 None => self.localizer.t("debug.title", "RUN AND DEBUG"),
             }
@@ -1736,6 +1826,10 @@ impl View for DebugSidebarView {
         }
         let body_targets_start = targets.len();
         let body_ui_targets_start = ui_targets.len();
+
+        if self.shows_start_view() {
+            cur_y = self.render_start_view(bounds, cur_y, theme, font, scene, &mut targets, &mut ui_targets);
+        }
 
         // 3. Section: VARIABLES
         let var_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
@@ -3146,6 +3240,71 @@ mod tests {
         DapCompletionItem, DataBreakpointAccessType, DisassembledInstruction,
         EvaluateResponseBody, ReadMemoryResponseBody,
     };
+
+    #[test]
+    fn run_view_shows_start_content_until_something_is_configured() {
+        let mut sidebar = DebugSidebarView::empty();
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Run and Debug"));
+        assert!(scene.contains_text("create a launch.json file."));
+
+        let start_rect = sidebar
+            .click_targets
+            .read()
+            .iter()
+            .find(|(r, a)| {
+                r.min_y() > 28.0 && *a == DebugViewAction::StartDebugging { config_index: None }
+            })
+            .map(|(r, _)| *r)
+            .expect("Run and Debug button");
+        sidebar.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(start_rect.min_x() + 4.0, start_rect.min_y() + 4.0), MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            sidebar.last_action,
+            Some(DebugViewAction::StartDebugging { config_index: None })
+        );
+
+        let link_rect = sidebar
+            .ui_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, SidebarUiTarget::AddLaunchConfigItem))
+            .map(|(r, _)| *r)
+            .expect("create a launch.json file link");
+        sidebar.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(link_rect.min_x() + 4.0, link_rect.min_y() + 4.0), MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            sidebar.pending_extended_actions.last(),
+            Some(&DebugExtendedAction::AddLaunchConfiguration)
+        );
+
+        sidebar.launch_configurations.push(LaunchConfiguration {
+            name: "Launch".to_string(),
+            adapter_type: "lldb".to_string(),
+            request: "launch".to_string(),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::new(),
+            stop_on_entry: None,
+            pre_launch_task: None,
+            extra: serde_json::Map::new(),
+        });
+        sidebar.active_launch_config_index = Some(0);
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.contains_text("create a launch.json file."));
+        // The title doubles as the launch configuration dropdown.
+        assert!(scene.contains_text("RUN AND DEBUG: Launch ▾"));
+    }
 
     #[test]
     fn test_debug_toolbar_clicks_and_keybindings() {

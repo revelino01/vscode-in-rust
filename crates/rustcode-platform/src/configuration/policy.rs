@@ -145,11 +145,14 @@ pub fn parse_windows_reg_query_output(output: &str) -> Map<String, Value> {
 pub fn load_windows_registry_policies() -> Result<Option<Value>, String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut combined = Map::new();
         // Query HKCU first, then HKLM so machine policy (HKLM) overrides user policy (HKCU).
         for reg_key in WINDOWS_POLICY_REGISTRY_KEYS.iter().rev() {
             let output = std::process::Command::new("reg")
                 .args(["query", reg_key])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             if let Ok(out) = output {
                 if out.status.success() {

@@ -3461,7 +3461,7 @@ impl WorkbenchWindow {
         true
     }
 
-    fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
+    pub(super) fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
         let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) else {
             self.view.notifications.push_builtin_info(
                 "builtin:launchJsonNoFolder",
@@ -6667,6 +6667,18 @@ mod tests {
         );
         win.dispatch_event(&esc, bounds);
         assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+    }
+
+    #[test]
+    fn run_view_add_configuration_writes_a_starter_launch_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let mut win = WorkbenchWindow::default();
+        win.view.workspace.add_folder(dir.path().to_path_buf(), None);
+        win.handle_debug_extended_action(DebugExtendedAction::AddLaunchConfiguration);
+        let written = std::fs::read_to_string(dir.path().join(".vscode/launch.json")).unwrap();
+        assert!(written.contains("\"lldb\""));
+        assert!(!written.contains("\"configurations\": []"));
     }
 
     /// Hand-test note T2: Add Configuration offers a starter entry, not an empty list.

@@ -35,12 +35,28 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                 b'[' => {
                     // CSI: ESC [ params intermediates final (0x40..=0x7E)
                     i += 1;
+                    let params_start = i;
+                    let mut final_byte = None;
                     while i < bytes.len() {
                         let b = bytes[i];
                         i += 1;
                         if (0x40..=0x7e).contains(&b) {
+                            final_byte = Some(b);
                             break;
                         }
+                    }
+                    // Windows ConPTY repaints text with cursor moves instead of spaces and
+                    // newlines, so keep their effect on the plain text.
+                    match final_byte {
+                        Some(b'C') => {
+                            let params = &input[params_start..i - 1];
+                            let count = params.parse::<usize>().unwrap_or(1).clamp(1, 512);
+                            out.extend(std::iter::repeat_n(' ', count));
+                        }
+                        Some(b'H' | b'f' | b'E') if !out.is_empty() && !out.ends_with('\n') => {
+                            out.push('\n');
+                        }
+                        _ => {}
                     }
                 }
                 b']' => {
@@ -437,14 +453,14 @@ impl ProblemMatcherRegistry {
                 severity: Some("error".to_string()),
                 pattern: Some(ProblemPatternSpec::MultiLine(vec![
                     ProblemPattern {
-                        regexp: r"^(error|warning|note)(?:\[([A-Z]\d+)\])?:\s+(.*)$".to_string(),
+                        regexp: r"^(error|warning|warn|note)(?:\[(.*?)\])?:\s+(.*?)\s*$".to_string(),
                         severity: Some(1),
                         code: Some(2),
                         message: Some(3),
                         ..Default::default()
                     },
                     ProblemPattern {
-                        regexp: r"^\s*-->\s+(.+):(\d+):(\d+)$".to_string(),
+                        regexp: r"^\s*-->\s+(.+?):(\d+):(\d+)\s*$".to_string(),
                         file: Some(1),
                         line: Some(2),
                         column: Some(3),
@@ -1018,6 +1034,44 @@ fn resolve_problem_file_uri(file_str: &str, workspace_root: Option<&Path>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustc_matcher_reads_cargo_output_from_a_windows_terminal() {
+        let reg = ProblemMatcherRegistry::new();
+        let ws = Path::new("/repo");
+        let main_uri = rustcode_platform::path_to_file_uri(&ws.join("src/main.rs"));
+        // The same E0308 build failure as a TTY shows it: coloured, with trailing padding,
+        // and repainted by ConPTY with cursor moves instead of spaces and newlines.
+        let outputs = [
+            "   Compiling demo v0.1.0 (/repo)\r\nerror[E0308]: mismatched types\r\n --> src/main.rs:4:18   \r\n  |\r\n",
+            "\x1b[0m\x1b[1m\x1b[38;5;9merror[E0308]\x1b[0m\x1b[0m\x1b[1m: mismatched types\x1b[0m\n\x1b[0m \x1b[0m\x1b[0m\x1b[1m\x1b[38;5;12m--> \x1b[0m\x1b[0msrc/main.rs:4:18\x1b[0m\n",
+            "error[E0308]:\x1b[1Cmismatched\x1b[1Ctypes\r\n\x1b[1C-->\x1b[1Csrc/main.rs:4:18\r\n",
+            "\x1b[H\x1b[2Jerror[E0308]: mismatched types\x1b[2;1H --> src/main.rs:4:18\x1b[3;1H  |",
+        ];
+        for output in outputs {
+            let (_, by_uri) = reg.parse_output("$rustc", Some(ws), output).unwrap();
+            let diags = by_uri.get(&main_uri).unwrap_or_else(|| panic!("no match in {output:?}"));
+            assert_eq!(diags.len(), 1);
+            assert_eq!(diags[0].message, "mismatched types");
+            assert_eq!(diags[0].code, Some(DiagnosticCode::String("E0308".into())));
+            assert_eq!(diags[0].range.start.line, 3);
+            assert_eq!(diags[0].range.start.character, 17);
+        }
+
+        // Clippy and plain warnings have no `[code]`.
+        let (_, by_uri) = reg
+            .parse_output("$rustc", Some(ws), "warning: unused variable: `x`\n --> src/main.rs:2:9\n")
+            .unwrap();
+        assert_eq!(by_uri[&main_uri][0].severity, Some(DiagnosticSeverity::Warning));
+    }
+
+    #[test]
+    fn strip_ansi_keeps_cursor_moves_as_spaces_and_line_breaks() {
+        assert_eq!(strip_ansi_sequences("a\x1b[3Cb"), "a   b");
+        assert_eq!(strip_ansi_sequences("a\x1b[Cb"), "a b");
+        assert_eq!(strip_ansi_sequences("\x1b[Hone\x1b[2;1Htwo"), "one\ntwo");
+        assert_eq!(strip_ansi_sequences("one\r\n\x1b[2;1Htwo"), "one\r\ntwo");
+    }
 
     #[test]
     fn test_builtin_problem_matchers_feed_diagnostics() {

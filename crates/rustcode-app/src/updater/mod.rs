@@ -429,14 +429,28 @@ pub trait UpdateTransport: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, UpdateError>;
 }
 
+/// The app has no console of its own on Windows; keep helper tools from opening one.
+fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// `curl` subprocess transport.
 #[derive(Debug, Default, Clone)]
 pub struct CurlTransport;
 
 impl UpdateTransport for CurlTransport {
     fn fetch(&self, url: &str) -> Result<Vec<u8>, UpdateError> {
-        let output = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "600", "--retry", "2", url])
+        let mut curl = std::process::Command::new("curl");
+        curl.args(["-fsSL", "--max-time", "600", "--retry", "2", url]);
+        hide_console_window(&mut curl);
+        let output = curl
             .output()
             .map_err(|e| UpdateError::Network(format!("failed to run curl: {e}")))?;
         if output.status.success() {
@@ -464,11 +478,10 @@ pub struct TarExtractor;
 impl ArchiveExtractor for TarExtractor {
     fn extract(&self, archive: &Path, dest: &Path) -> Result<(), UpdateError> {
         std::fs::create_dir_all(dest).map_err(|e| io_err("create extraction dir", e))?;
-        let status = std::process::Command::new("tar")
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(dest)
+        let mut tar = std::process::Command::new("tar");
+        tar.arg("-xf").arg(archive).arg("-C").arg(dest);
+        hide_console_window(&mut tar);
+        let status = tar
             .status()
             .map_err(|e| UpdateError::Io(format!("failed to run tar: {e}")))?;
         if status.success() {

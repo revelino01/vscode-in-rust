@@ -886,7 +886,17 @@ pub fn translate_winit_key_event_for_platform(
             .or_else(|| winit_key_to_keycode(logical_key, physical_key, effective_modifiers))
     } else {
         winit_key_to_keycode(logical_key, physical_key, effective_modifiers)
-    }?;
+    };
+    // Text that arrives without a key behind it, such as Windows `VK_PACKET` input sent by
+    // AutoHotkey, on-screen keyboards, dictation or remote-control tools (winit reports an
+    // unidentified key with the `WM_CHAR` text), is typed like any other character.
+    let key = match key {
+        Some(key) => key,
+        None if is_non_named_key && !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+            KeyCode::Char(printable_text?.chars().next()?)
+        }
+        None => return None,
+    };
 
     let mut key_ev = KeyEvent::new(key, effective_modifiers);
     if is_altgr_text
@@ -5198,6 +5208,62 @@ mod tests {
         // Solid cursor setting -> zero wakeups
         assert!(!should_blink_caret(true, true, true, true));
         assert_eq!(next_caret_blink_deadline(true, true, true, true, now), None);
+    }
+
+    #[test]
+    fn test_text_only_key_events_type_their_text() {
+        use winit::keyboard::{NativeKey, NativeKeyCode};
+        // Windows `VK_PACKET` (0xE7): no identified key, only the `WM_CHAR` text.
+        let packet = Key::Unidentified(NativeKey::Windows(0xE7));
+        let no_physical = Some(PhysicalKey::Unidentified(NativeKeyCode::Windows(0)));
+        for ch in ["a", "é", "你", ":"] {
+            let ev = translate_winit_key_event_for_platform(
+                &packet,
+                no_physical,
+                Some(ch),
+                ElementState::Pressed,
+                Modifiers::none(),
+                false,
+            );
+            match ev {
+                Some(InputEvent::KeyDown(ke)) => {
+                    assert_eq!(ke.key, KeyCode::Char(ch.chars().next().unwrap()));
+                    assert_eq!(ke.text.as_deref(), Some(ch));
+                    assert_eq!(ke.modifiers, Modifiers::none());
+                }
+                other => panic!("text-only input {ch:?} was dropped: {other:?}"),
+            }
+        }
+        // The release carries no text and a key with no text is still ignored.
+        for (text, state) in [(None, ElementState::Released), (None, ElementState::Pressed)] {
+            assert_eq!(
+                translate_winit_key_event_for_platform(
+                    &packet,
+                    no_physical,
+                    text,
+                    state,
+                    Modifiers::none(),
+                    false
+                ),
+                None
+            );
+        }
+        // Text-only input with Ctrl held is not turned into a shortcut.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        assert_eq!(
+            translate_winit_key_event_for_platform(
+                &packet,
+                no_physical,
+                Some("a"),
+                ElementState::Pressed,
+                ctrl,
+                false
+            ),
+            None
+        );
     }
 
     #[test]

@@ -2282,6 +2282,8 @@ pub struct EditorAreaView {
     pub keybindings_views: HashMap<String, KeybindingsView>,
     pub extension_detail_views: HashMap<String, ExtensionDetailView>,
     pub markdown_previews: HashMap<String, MarkdownPreviewView>,
+    /// Picture previews (PNG and friends) keyed by their `file://` URI.
+    pub image_previews: HashMap<String, crate::image_preview::ImagePreview>,
     pub title_menu_anchor: Point,
     /// `(group_id, tab_index)` currently under the pointer.
     pub hovered_tab: Option<(usize, usize)>,
@@ -2362,6 +2364,7 @@ impl EditorAreaView {
             keybindings_views: HashMap::new(),
             extension_detail_views: HashMap::new(),
             markdown_previews: HashMap::new(),
+            image_previews: HashMap::new(),
             title_menu_anchor: Point::zero(),
             hovered_tab: None,
             hovered_close_button: None,
@@ -4745,6 +4748,21 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    /// Open `path` in the image preview instead of a text editor.
+    pub fn open_image_preview(&mut self, uri: &str, title: &str, path: &Path, is_preview: bool) {
+        let gid = self.model.resolve_open_target_group(uri);
+        self.group_breadcrumbs.entry(gid).or_default();
+        self.model
+            .current_group()
+            .open_tab(uri, title, is_preview && self.preview_enabled);
+        self.image_previews
+            .entry(uri.to_string())
+            .or_insert_with(|| crate::image_preview::ImagePreview::load(path, title));
+        self.retain_open_resources();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn open_markdown_preview(
         &mut self,
         uri: &str,
@@ -5461,6 +5479,7 @@ impl EditorAreaView {
         self.keybindings_views.retain(|u, _| open_uris.contains(u));
         self.extension_detail_views.retain(|u, _| open_uris.contains(u));
         self.markdown_previews.retain(|u, _| open_uris.contains(u));
+        self.image_previews.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -5686,6 +5705,10 @@ impl EditorAreaView {
     ) -> Result<(), FileSystemError> {
         if self.any_editor_for_uri(uri).is_some() {
             self.open_file(uri, title, "", is_preview);
+            return Ok(());
+        }
+        if crate::image_preview::is_image_path(path) && path.is_file() {
+            self.open_image_preview(uri, title, path, is_preview);
             return Ok(());
         }
         let fs = FileSystemService::new();
@@ -6587,6 +6610,8 @@ impl EditorAreaView {
                     detail.render(content_rect, theme, font, scene);
                 } else if let Some(preview) = self.markdown_previews.get(&tab.uri) {
                     preview.render(content_rect, theme, font, scene);
+                } else if let Some(image) = self.image_previews.get(&tab.uri) {
+                    image.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(split) = self

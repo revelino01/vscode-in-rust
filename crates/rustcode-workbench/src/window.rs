@@ -5773,6 +5773,14 @@ impl WorkbenchWindow {
             self.open_file(uri, title, "", is_preview);
             return true;
         }
+        if crate::image_preview::is_image_path(path) && path.is_file() {
+            self.view
+                .editor_area
+                .open_image_preview(uri, title, path, is_preview);
+            self.view.focused_region = crate::workbench_view::FocusedRegion::Editor;
+            self.sync_window_title();
+            return true;
+        }
         let auto_guess = self
             .config
             .get_for_resource::<bool>("files.autoGuessEncoding", Some(path))
@@ -13686,9 +13694,18 @@ mod tests {
             rustcode_editor::TextEncoding::Utf16Le
         );
 
+        // A picture opens in the image preview (F1), never as an editable text buffer.
         let png_uri = rustcode_platform::path_to_file_uri(&png);
         assert!(window.view.open_path_in_editor(&png_uri, "pic.png", &png, false));
-        let doc = window.view.editor_area.any_editor_for_uri(&png_uri).unwrap();
+        assert!(window.view.editor_area.any_editor_for_uri(&png_uri).is_none());
+        assert!(window.view.editor_area.image_previews.contains_key(&png_uri));
+
+        // Other binary files open in the read-only hex viewer.
+        let bin = dir.path().join("binary.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 3, 0xFF, 0]).unwrap();
+        let bin_uri = rustcode_platform::path_to_file_uri(&bin);
+        assert!(window.view.open_path_in_editor(&bin_uri, "binary.bin", &bin, false));
+        let doc = window.view.editor_area.any_editor_for_uri(&bin_uri).unwrap();
         let doc = doc.document.as_ref().unwrap().read();
         assert!(doc.is_binary && doc.is_read_only);
         drop(doc);

@@ -100,6 +100,59 @@ pub struct LspHoverInfo {
     pub position: Position,
 }
 
+/// Guess a document's indentation like VS Code's `editor.detectIndentation`: returns
+/// `(insert_spaces, tab_size)` from the first lines of `buf`, or `None` when the text
+/// doesn't show one (hand-test note E3).
+pub fn guess_indentation(buf: &crate::model::PieceTable) -> Option<(bool, usize)> {
+    const MAX_LINES: usize = 10_000;
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut deltas = [0usize; 9];
+    let mut prev_spaces: Option<usize> = None;
+    let mut line = String::new();
+    for idx in 0..buf.line_count().min(MAX_LINES) {
+        if !buf.copy_line_content_into(idx, &mut line) || line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > 10_000 {
+            continue;
+        }
+        let first = line.as_bytes()[0];
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if first == b'\t' {
+            tab_lines += 1;
+            prev_spaces = None;
+            continue;
+        }
+        if spaces > 0 {
+            space_lines += 1;
+        }
+        if let Some(prev) = prev_spaces {
+            let d = spaces.abs_diff(prev);
+            if (2..=8).contains(&d) {
+                deltas[d] += 1;
+            }
+        }
+        prev_spaces = Some(spaces);
+    }
+    if tab_lines > space_lines {
+        return Some((false, 0));
+    }
+    if space_lines == 0 {
+        return None;
+    }
+    // Most frequent step between neighbouring lines; on a tie prefer the smaller one, since a
+    // two-space file also has four-space jumps.
+    let (best, count) = (2..=8).map(|d| (d, deltas[d])).fold((0, 0), |acc, cur| {
+        if cur.1 > acc.1 {
+            cur
+        } else {
+            acc
+        }
+    });
+    (count > 0).then_some((true, best))
+}
+
 /// Name of the opening tag that `line_before_cursor` just finished (`...<p class="x">`), if it
 /// should get a closing tag.
 pub fn html_tag_to_auto_close(line_before_cursor: &str) -> Option<String> {
@@ -445,6 +498,9 @@ pub struct EditorView {
     pub find_replace: FindReplaceWidget,
     pub tab_size: usize,
     pub insert_spaces: bool,
+    /// `editor.detectIndentation` result for this document, guessed once: `Some(None)` means
+    /// the text gave no clear answer (use the settings).
+    pub detected_indentation: Option<Option<(bool, usize)>>,
     pub auto_closing_brackets: bool,
     pub context_menu: EditorContextMenu,
     pub custom_comment_config: Option<CommentConfig>,
@@ -602,6 +658,7 @@ impl EditorView {
             find_replace: FindReplaceWidget::new(),
             tab_size: 4,
             insert_spaces: true,
+            detected_indentation: None,
             auto_closing_brackets: true,
             context_menu: EditorContextMenu::new(),
             custom_comment_config: None,
@@ -13910,6 +13967,18 @@ mod tests {
     use crate::cursor::Range;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::MouseEvent;
+
+    /// Hand-test note E3: a two-space CSS file is detected as `Spaces: 2`.
+    #[test]
+    fn test_guess_indentation() {
+        let css = "a {\n  color: red;\n  b {\n    x: 1;\n  }\n}\n";
+        let pt = |t: &str| crate::model::PieceTable::from_str(t);
+        assert_eq!(guess_indentation(&pt(css)), Some((true, 2)));
+        let four = "fn a() {\n    let x = 1;\n    if x {\n        y();\n    }\n}\n";
+        assert_eq!(guess_indentation(&pt(four)), Some((true, 4)));
+        assert_eq!(guess_indentation(&pt("a\n\tb\n\tc\n")), Some((false, 0)));
+        assert_eq!(guess_indentation(&pt("one\ntwo\n")), None);
+    }
 
     /// Hand-test notes E6 / L1: typing `<p>` in HTML adds `</p>` after the cursor.
     #[test]

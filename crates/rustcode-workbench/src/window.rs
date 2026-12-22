@@ -5122,6 +5122,7 @@ impl WorkbenchWindow {
                 let current = self.view.scm_view.git_backend.as_ref();
                 if current.is_some_and(|backend| backend.root() == repo.root) {
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.apply_untracked_mode();
                     self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
                     self.sync_active_editor_git_gutter();
@@ -5139,6 +5140,7 @@ impl WorkbenchWindow {
                 {
                     self.view.scm_view.set_git_backend(backend);
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.apply_untracked_mode();
                     self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
                     self.invalidate_git_caches();
@@ -16285,7 +16287,16 @@ mod tests {
         window.handle_builtin_command_effects("git.init");
         assert!(window.view.scm_view.is_repo_active());
         assert!(tmp.join(".git").exists());
-        assert_eq!(window.view.scm_view.repo.untracked.len(), 2);
+        // Untracked files are listed in Changes, as with VS Code's default.
+        let untracked_in_changes = window
+            .view
+            .scm_view
+            .repo
+            .changes
+            .iter()
+            .filter(|e| e.status == rustcode_protocols::git::GitStatusKind::Untracked)
+            .count();
+        assert_eq!(untracked_in_changes, 2);
         assert_eq!(window.view.activity_bar.model.items[2].badge, Some(2));
         let branch_item = window
             .view
@@ -16298,7 +16309,8 @@ mod tests {
 
         let active_scene = window.build_scene(bounds.size);
         assert!(active_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(active_scene.contains_text("UNTRACKED (2)"));
+        assert!(active_scene.contains_text("CHANGES (2)"));
+        assert!(!active_scene.contains_text("UNTRACKED"));
         assert!(!active_scene.contains_text("Initialize Repository"));
 
         // 4. Stage all, paste commit message via Ctrl+V through WorkbenchWindow, test missing identity error toast

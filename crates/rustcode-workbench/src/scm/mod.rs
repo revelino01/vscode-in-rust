@@ -205,6 +205,28 @@ pub(crate) enum ScmClickTarget {
     ExtResource(String, usize, usize),
 }
 
+/// VS Code's `git.untrackedChanges`: where files git does not track yet are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UntrackedChangesMode {
+    /// In Changes, beside edited files (VS Code's default).
+    #[default]
+    Mixed,
+    /// In their own Untracked Changes group.
+    Separate,
+    /// Not listed.
+    Hidden,
+}
+
+impl UntrackedChangesMode {
+    pub fn from_config_str(value: &str) -> Self {
+        match value {
+            "separate" => Self::Separate,
+            "hidden" => Self::Hidden,
+            _ => Self::Mixed,
+        }
+    }
+}
+
 pub struct ScmView {
     pub repo: ScmRepository,
     pub git_backend: Option<Arc<dyn GitBackend>>,
@@ -215,6 +237,8 @@ pub struct ScmView {
     pub commit_options: GitCommitOptions,
     /// Where to open the commit menu, set when its arrow is pressed.
     pub commit_menu_request: Option<Point>,
+    /// Where untracked files are listed (`git.untrackedChanges`).
+    pub untracked_mode: UntrackedChangesMode,
     pub view_mode: ScmViewMode,
     pub collapsed_tree_dirs: HashSet<String>,
     pub pending_discard_confirm: Option<PendingDiscardConfirm>,
@@ -290,6 +314,7 @@ impl ScmView {
             cursor_blink_visible: true,
             commit_options: GitCommitOptions::default(),
             commit_menu_request: None,
+            untracked_mode: UntrackedChangesMode::default(),
             view_mode: ScmViewMode::List,
             collapsed_tree_dirs: HashSet::new(),
             pending_discard_confirm: None,
@@ -388,6 +413,7 @@ impl ScmView {
             self.recompute_upstream_remote_read_only();
             self.pending_discard_confirm = None;
             self.last_extended_action = Some(ScmExtendedAction::RepositorySelected(root));
+            self.apply_untracked_mode();
             return true;
         }
         false
@@ -670,6 +696,7 @@ impl ScmView {
                     let branch_changed =
                         self.repo.current_branch.name != refreshed.current_branch.name;
                     self.repo = refreshed;
+                    self.apply_untracked_mode();
                     self.repo_state = ScmRepoState::Repository;
                     if branch_changed {
                         self.upstream_remote_name = None;
@@ -694,6 +721,7 @@ impl ScmView {
                     let mut refreshed = ScmRepository::empty(arc_backend.root());
                     refreshed.refresh_from_backend(arc_backend.as_ref())?;
                     self.repo = refreshed;
+                    self.apply_untracked_mode();
                     self.upstream_remote_name = None;
                     self.ahead_behind.upstream = self.repo.current_branch.upstream.clone();
                     self.refresh_extended_metadata(arc_backend.as_ref());
@@ -1004,8 +1032,49 @@ impl ScmView {
         Ok(peek)
     }
 
+    /// List untracked files where `untracked_mode` puts them. Call after the repository
+    /// state is replaced by a new read of `git status`.
+    pub fn apply_untracked_mode(&mut self) {
+        match self.untracked_mode {
+            UntrackedChangesMode::Separate => {}
+            UntrackedChangesMode::Hidden => self.repo.untracked.clear(),
+            UntrackedChangesMode::Mixed => {
+                if self.repo.untracked.is_empty() {
+                    return;
+                }
+                let untracked = std::mem::take(&mut self.repo.untracked);
+                self.repo.changes.extend(untracked);
+                self.repo.changes.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+        }
+    }
+
+    /// Change `git.untrackedChanges` and list the files again to match.
+    pub fn set_untracked_mode(&mut self, mode: UntrackedChangesMode) {
+        if self.untracked_mode == mode {
+            return;
+        }
+        self.untracked_mode = mode;
+        if self.git_backend.is_some() {
+            if let Err(err) = self.refresh_from_git() {
+                self.record_op_error(&err);
+            }
+        } else {
+            self.apply_untracked_mode();
+        }
+    }
+
+    /// Whether `path` is listed in Changes as a file git does not track yet.
+    fn is_untracked_change(&self, path: &Path) -> bool {
+        self.repo
+            .changes
+            .iter()
+            .any(|e| e.path == path && e.status == GitStatusKind::Untracked)
+    }
+
     /// Request discard confirmation without modifying disk (UI clicks ALWAYS go through this).
     pub fn request_discard(&mut self, path: PathBuf, is_untracked: bool) {
+        let is_untracked = is_untracked || self.is_untracked_change(&path);
         let confirm = PendingDiscardConfirm { path, is_untracked };
         self.pending_discard_confirm = Some(confirm.clone());
         self.last_extended_action = Some(ScmExtendedAction::DiscardPendingConfirmation(confirm));
@@ -1035,6 +1104,7 @@ impl ScmView {
             self.refresh_from_git()?;
         } else if pending.is_untracked {
             self.repo.untracked.retain(|e| e.path != pending.path);
+            self.repo.changes.retain(|e| e.path != pending.path);
         } else {
             self.repo.discard_file(&pending.path);
         }
@@ -1051,7 +1121,8 @@ impl ScmView {
         let tracked_entry = self.find_entry(path, Some("workingTree"));
         let untracked_entry = self.find_entry(path, Some("untracked"));
         let (target, is_untracked) = if let Some(entry) = tracked_entry {
-            (entry.path, false)
+            let untracked = entry.status == GitStatusKind::Untracked;
+            (entry.path, untracked)
         } else if let Some(entry) = untracked_entry {
             (entry.path, true)
         } else {
@@ -1066,6 +1137,7 @@ impl ScmView {
             self.refresh_from_git()?;
         } else if is_untracked {
             self.repo.untracked.retain(|e| e.path != target);
+            self.repo.changes.retain(|e| e.path != target);
         } else {
             self.repo.discard_file(&target);
         }
@@ -1130,6 +1202,13 @@ impl ScmView {
         if tracked.is_empty() && untracked.is_empty() {
             return Ok(Vec::new());
         }
+        // Untracked files listed in Changes are deleted, not checked out.
+        let (moved, tracked): (Vec<PathBuf>, Vec<PathBuf>) = tracked
+            .iter()
+            .cloned()
+            .partition(|p| self.is_untracked_change(p));
+        let untracked: Vec<PathBuf> = untracked.iter().cloned().chain(moved).collect();
+        let (tracked, untracked) = (tracked.as_slice(), untracked.as_slice());
         let mut discarded = Vec::with_capacity(tracked.len() + untracked.len());
         if let Some(backend) = self.git_backend.as_ref().cloned() {
             for p in tracked {
@@ -1158,9 +1237,10 @@ impl ScmView {
                 }
             }
             for p in untracked {
-                let before = self.repo.untracked.len();
+                let before = self.repo.untracked.len() + self.repo.changes.len();
                 self.repo.untracked.retain(|e| &e.path != p);
-                if self.repo.untracked.len() < before {
+                self.repo.changes.retain(|e| &e.path != p);
+                if self.repo.untracked.len() + self.repo.changes.len() < before {
                     discarded.push(p.clone());
                 }
             }
@@ -3011,56 +3091,58 @@ impl View for ScmView {
             }
             y += 6.0;
 
-            // 7. UNTRACKED (with stage + confirmed discard/delete buttons)
-            let untracked_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
-            push_tree_target(&mut targets, untracked_hdr_rect, ScmClickTarget::ToggleUntracked);
-            render_section_header(
-                scene,
-                untracked_hdr_rect,
-                self.untracked_collapsed,
-                &format!("UNTRACKED ({})", self.repo.untracked.len()),
-                theme,
-                font,
-            );
-            y += section_h;
+            // 7. UNTRACKED (only when `git.untrackedChanges` is "separate")
+            if self.untracked_mode == UntrackedChangesMode::Separate {
+                let untracked_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                push_tree_target(&mut targets, untracked_hdr_rect, ScmClickTarget::ToggleUntracked);
+                render_section_header(
+                    scene,
+                    untracked_hdr_rect,
+                    self.untracked_collapsed,
+                    &format!("UNTRACKED ({})", self.repo.untracked.len()),
+                    theme,
+                    font,
+                );
+                y += section_h;
 
-            if !self.untracked_collapsed {
-                for (idx, entry) in self.repo.untracked.iter().enumerate() {
-                    let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
-                    if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y()
-                    {
-                        push_tree_target(&mut targets, row_rect, ScmClickTarget::RowUntracked(idx));
-                        let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(
-                            &mut targets,
-                            btn_stage,
-                            ScmClickTarget::StageUntrackedItem(idx),
-                        );
-                        push_centered_icon(
-                            scene,
-                            "$(add)",
-                            btn_stage,
-                            theme.sidebar_header_fg,
-                            font,
-                            font.font_size * 0.85,
-                        );
-                        let btn_del = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(
-                            &mut targets,
-                            btn_del,
-                            ScmClickTarget::DiscardUntrackedItem(idx),
-                        );
-                        push_centered_icon(
-                            scene,
-                            "$(discard)",
-                            btn_del,
-                            theme.sidebar_header_fg,
-                            font,
-                            font.font_size * 0.85,
-                        );
-                        Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
+                if !self.untracked_collapsed {
+                    for (idx, entry) in self.repo.untracked.iter().enumerate() {
+                        let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                        if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y()
+                        {
+                            push_tree_target(&mut targets, row_rect, ScmClickTarget::RowUntracked(idx));
+                            let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
+                            push_tree_target(
+                                &mut targets,
+                                btn_stage,
+                                ScmClickTarget::StageUntrackedItem(idx),
+                            );
+                            push_centered_icon(
+                                scene,
+                                "$(add)",
+                                btn_stage,
+                                theme.sidebar_header_fg,
+                                font,
+                                font.font_size * 0.85,
+                            );
+                            let btn_del = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
+                            push_tree_target(
+                                &mut targets,
+                                btn_del,
+                                ScmClickTarget::DiscardUntrackedItem(idx),
+                            );
+                            push_centered_icon(
+                                scene,
+                                "$(discard)",
+                                btn_del,
+                                theme.sidebar_header_fg,
+                                font,
+                                font.font_size * 0.85,
+                            );
+                            Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
+                        }
+                        y += row_h;
                     }
-                    y += row_h;
                 }
             }
 
@@ -3961,12 +4043,14 @@ impl ScmView {
         };
         h += section_h + changes_rows as f32 * row_h + 6.0;
 
-        h += section_h
-            + if self.untracked_collapsed {
-                0.0
-            } else {
-                self.repo.untracked.len() as f32 * row_h
-            };
+        if self.untracked_mode == UntrackedChangesMode::Separate {
+            h += section_h
+                + if self.untracked_collapsed {
+                    0.0
+                } else {
+                    self.repo.untracked.len() as f32 * row_h
+                };
+        }
 
         if !self.graph_rows.is_empty()
             || self.ahead_behind.ahead > 0
@@ -4251,7 +4335,7 @@ impl ScmView {
                 path: e.path.clone(),
                 group: "workingTree",
                 is_staged: false,
-                is_untracked: false,
+                is_untracked: e.status == GitStatusKind::Untracked,
             }),
             ScmClickTarget::RowUntracked(i) => self.repo.untracked.get(*i).map(|e| ScmRowHit {
                 path: e.path.clone(),
@@ -4813,6 +4897,54 @@ mod tests {
     }
 
     #[test]
+    fn test_scm_lists_untracked_files_in_changes_unless_set_otherwise() {
+        let Some(tmp) = repo_with_staged_edit() else {
+            return;
+        };
+        let dir = tmp.path();
+        git_in(dir, &["commit", "-q", "-m", "second"]);
+        std::fs::write(dir.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+
+        let mut scm = ScmView::default();
+        assert!(scm.open_workspace_git(dir).unwrap());
+        let listed: Vec<_> = scm.repo.changes.iter().map(|e| (e.path.clone(), e.status)).collect();
+        assert_eq!(
+            listed,
+            vec![
+                (PathBuf::from("a.txt"), GitStatusKind::Modified),
+                (PathBuf::from("new.txt"), GitStatusKind::Untracked),
+            ]
+        );
+        assert!(scm.repo.untracked.is_empty());
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        scm.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("CHANGES (2)"));
+        assert!(!scene.contains_text("UNTRACKED"));
+
+        // Discarding the untracked row from Changes deletes the file after the prompt.
+        assert_eq!(
+            click_rect_center(&mut scm, bounds, ScmClickTarget::DiscardItem(1)),
+            EventResult::Consumed
+        );
+        assert!(scm.pending_discard_confirm.as_ref().unwrap().is_untracked);
+        scm.confirm_pending_discard().unwrap();
+        assert!(!dir.join("new.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "edited\n");
+
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        scm.set_untracked_mode(UntrackedChangesMode::Separate);
+        assert_eq!(scm.repo.changes.len(), 1);
+        assert_eq!(scm.repo.untracked.len(), 1);
+        scm.set_untracked_mode(UntrackedChangesMode::Hidden);
+        assert_eq!(scm.repo.changes.len(), 1);
+        assert!(scm.repo.untracked.is_empty());
+    }
+
+    #[test]
     fn test_scm_view_default_is_empty_no_sample_data() {
         let scm = ScmView::default();
         assert!(scm.git_backend.is_none());
@@ -4970,6 +5102,7 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
 
         let mut scm = ScmView::default();
+        scm.untracked_mode = UntrackedChangesMode::Separate;
         assert!(!scm.open_workspace_git(&tmp).unwrap());
         assert_eq!(scm.repo_state(), &ScmRepoState::NotAGitRepository(tmp.clone()));
 
@@ -5240,6 +5373,7 @@ mod tests {
             });
         }
         let mut scm = ScmView::new(repo);
+        scm.untracked_mode = UntrackedChangesMode::Separate;
         let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 320.0);
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();
@@ -5404,6 +5538,7 @@ mod tests {
         });
 
         let mut scm = ScmView::new(repo);
+        scm.untracked_mode = UntrackedChangesMode::Separate;
         let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 640.0);
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();

@@ -373,6 +373,12 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .set_workspace(Some(&self.view.workspace));
+        let untracked_mode = self
+            .config
+            .get::<String>("git.untrackedChanges")
+            .map(|v| crate::scm::UntrackedChangesMode::from_config_str(&v))
+            .unwrap_or_default();
+        self.view.scm_view.set_untracked_mode(untracked_mode);
         // VS Code signs commits with GPG through `git.enableCommitSigning`.
         self.view.scm_view.commit_options.gpg_sign = self
             .config

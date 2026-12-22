@@ -1,12 +1,5 @@
 //! RustCode application binary entry point.
 
-// Release builds of the desktop app are GUI programs on Windows, so starting RustCode from
-// Explorer or a shortcut opens no console window beside it (VS Code ships the same way).
-#![cfg_attr(
-    all(windows, not(debug_assertions), feature = "desktop"),
-    windows_subsystem = "windows"
-)]
-
 use rustcode_app::cli::{
     capture_stdin_to_temp_file, collect_status_diagnostics, format_status_report,
     parse_env_args, parse_extension_install_target, resolve_shell_integration_path, usage_text,
@@ -582,28 +575,25 @@ fn dispatch_run(mut opts: CliOptions) -> ExitCode {
     }
 }
 
-/// A GUI-subsystem build starts without a console. When it was started from a terminal and its
-/// output is not redirected, borrow that terminal so `--help`, `--version` and `--status` still
-/// print there.
+/// Starting RustCode from Explorer or a shortcut gives it a console of its own, which shows as
+/// an extra Terminal icon on the taskbar. Let that console go at once. A console shared with the
+/// terminal that started RustCode stays, so `--help`, `--version`, `--status` and the exit code
+/// still work there (a GUI-subsystem build would return to the prompt straight away).
 #[cfg(all(windows, not(debug_assertions), feature = "desktop"))]
-fn attach_parent_console() {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
-    };
-    // SAFETY: both calls take plain values and have no memory-safety preconditions; when there
-    // is no parent console AttachConsole fails and the process simply stays without one.
+fn release_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer is valid for `pids.len()` entries; FreeConsole takes no arguments.
     unsafe {
-        let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-        if stdout.is_null() || stdout == INVALID_HANDLE_VALUE {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            FreeConsole();
         }
     }
 }
 
 fn main() -> ExitCode {
     #[cfg(all(windows, not(debug_assertions), feature = "desktop"))]
-    attach_parent_console();
+    release_own_console();
     // A staged update relaunches the new binary in apply mode (see updater::spawn_apply_helper).
     if let Some(code) = rustcode_app::updater::run_apply_helper_if_requested() {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));

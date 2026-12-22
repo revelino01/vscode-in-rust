@@ -5675,7 +5675,8 @@ mod tests {
         let mut confirm_scene = Scene::new();
         view.render(bounds, &theme, &font, &mut confirm_scene);
         assert!(confirm_scene.contains_text("Delete"));
-        assert!(confirm_scene.contains_text("Confirm"));
+        // The prompt says what happens (hand-test note F6).
+        assert!(confirm_scene.contains_text("restore it from the"));
 
         view.handle_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),

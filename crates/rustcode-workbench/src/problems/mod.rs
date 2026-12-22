@@ -1253,7 +1253,7 @@ impl View for ProblemsPanel {
                         );
                         scene.push_finite_text(
                             GlyphRun::new(
-                                problem_file_label(&uri, &self.workspace_roots).0,
+                                problem_file_label(uri, &self.workspace_roots).0,
                                 Point::new(col_file, cur_y + 3.0),
                                 Rect::from_xywh(
                                     col_file,

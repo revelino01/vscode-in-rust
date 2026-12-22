@@ -5102,7 +5102,7 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
 
         let mut scm = ScmView::default();
-        scm.untracked_mode = UntrackedChangesMode::Separate;
+        scm.set_untracked_mode(UntrackedChangesMode::Separate);
         assert!(!scm.open_workspace_git(&tmp).unwrap());
         assert_eq!(scm.repo_state(), &ScmRepoState::NotAGitRepository(tmp.clone()));
 

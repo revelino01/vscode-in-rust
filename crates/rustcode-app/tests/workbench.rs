@@ -300,7 +300,8 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
 
     let panel_scene = window.render(&mut surface);
     assert!(panel_scene.contains_text("PROBLEMS 2"));
-    assert!(panel_scene.contains_text("src/calc.rs"));
+    assert!(panel_scene.contains_text("calc.rs"));
+    assert!(!panel_scene.contains_text("src/calc.rs"));
     assert!(panel_scene.contains_text("[Error]"));
     assert!(panel_scene.contains_text("[Warning]"));
 

@@ -2814,6 +2814,7 @@ impl WorkbenchView {
             .editor_area
             .content_rect_for_group(group_id, group_rect);
         let pane_focused = editor_focused && is_active_group;
+        let first_content_child = parent.children.len();
 
         if let Some(tab) = group.active_tab() {
             if let Some(diff_view) = self.editor_area.diff_editors.get(&tab.uri) {
@@ -3004,6 +3005,15 @@ impl WorkbenchView {
                 )
                 .with_focused(pane_focused),
             );
+        }
+
+        // The same file can be open in several groups. Keep the active group's ids as they
+        // are and scope the others' by group, so no two nodes share an id.
+        if !legacy_ids && !is_active_group {
+            let scope = format!("workbench.editorGroup.{group_id}/");
+            for child in &mut parent.children[first_content_child..] {
+                scope_accessible_ids(child, &scope);
+            }
         }
     }
 
@@ -5500,6 +5510,13 @@ impl View for WorkbenchView {
     }
 }
 
+fn scope_accessible_ids(node: &mut AccessibleNode, scope: &str) {
+    node.id = format!("{scope}{}", node.id);
+    for child in &mut node.children {
+        scope_accessible_ids(child, scope);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6326,6 +6343,39 @@ mod tests {
         view.toggle_panel();
         assert!(!view.layout.panel_visible);
         assert_eq!(view.focused_region, FocusedRegion::Editor);
+    }
+
+    /// Hand-test bug C2: splitting shows the same file in two groups; the accessibility tree
+    /// must still have one node per id, or AccessKit panics and the app closes.
+    #[test]
+    fn test_split_same_file_accessibility_ids_are_unique() {
+        let mut view = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1400.0, 900.0);
+        let font = FontMetrics::default_monospace();
+        view.editor_area
+            .open_file("file:///demo/main.rs", "main.rs", "fn main() {}\n", false);
+        view.editor_area
+            .split_active_group(crate::editor_area::SplitDirection::Horizontal);
+        assert!(view.editor_area.model.groups.len() > 1);
+
+        fn collect<'a>(node: &'a AccessibleNode, out: &mut Vec<&'a str>) {
+            out.push(&node.id);
+            for c in &node.children {
+                collect(c, out);
+            }
+        }
+        let tree = view.accessibility_tree(bounds, &font);
+        let mut ids = Vec::new();
+        collect(&tree.root, &mut ids);
+        let mut seen = std::collections::HashSet::new();
+        for id in &ids {
+            assert!(seen.insert(*id), "duplicate accessibility id {id}");
+        }
+        let editors = ids
+            .iter()
+            .filter(|id| id.ends_with("workbench.editor.text.file:///demo/main.rs"))
+            .count();
+        assert_eq!(editors, 2);
     }
 
     #[test]

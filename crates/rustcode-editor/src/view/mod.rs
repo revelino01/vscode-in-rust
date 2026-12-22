@@ -100,6 +100,38 @@ pub struct LspHoverInfo {
     pub position: Position,
 }
 
+/// Name of the opening tag that `line_before_cursor` just finished (`...<p class="x">`), if it
+/// should get a closing tag.
+pub fn html_tag_to_auto_close(line_before_cursor: &str) -> Option<String> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr", "keygen", "command",
+    ];
+    let body = line_before_cursor.strip_suffix('>')?;
+    if body.ends_with('/') {
+        return None;
+    }
+    let open = body.rfind('<')?;
+    let inner = &body[open + 1..];
+    if inner.contains('>') {
+        return None;
+    }
+    let name_len = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '_')))
+        .unwrap_or(inner.len());
+    let name = &inner[..name_len];
+    let rest = &inner[name_len..];
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !(rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || rest.matches('"').count() % 2 == 1
+        || rest.matches('\'').count() % 2 == 1
+        || VOID.contains(&name.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 /// Like VS Code's `editor.stopRenderingLineAfter` (10000 characters): text past this many bytes
 /// of one line is not drawn.
 pub const STOP_RENDERING_LINE_AFTER_BYTES: usize = 10_000;
@@ -6999,7 +7031,41 @@ impl EditorView {
                 self.insert_text(s);
             }
         }
+        if ch == '>' {
+            self.maybe_auto_close_html_tag();
+        }
         self.maybe_trigger_format_on_type(ch);
+    }
+
+    /// `html.autoClosingTags` (on by default in VS Code): typing the `>` of an opening tag such
+    /// as `<p>` inserts `</p>` after the cursor. Void elements, self-closing tags, closing tags
+    /// and `<!...>` are left alone, and so is a tag already followed by its closing tag.
+    fn maybe_auto_close_html_tag(&mut self) {
+        if !matches!(
+            self.language_id.as_deref(),
+            Some("html" | "handlebars" | "razor" | "vue-html" | "php")
+        ) || self.cursor_state.selections.len() != 1
+        {
+            return;
+        }
+        let pos = self.primary_position();
+        let (before, after) = {
+            let buf = self.buffer.read();
+            let Some(line) = buf.get_line_content(pos.line) else {
+                return;
+            };
+            let cut = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+            (line[..cut].to_string(), line[cut..].to_string())
+        };
+        let Some(tag) = html_tag_to_auto_close(&before) else {
+            return;
+        };
+        let closing = format!("</{tag}>");
+        if after.starts_with(&closing) {
+            return;
+        }
+        self.insert_text(&closing);
+        self.set_primary_position(pos);
     }
 
     /// Find matching bracket pair `(cursor_bracket_pos, partner_pos)` when cursor is adjacent
@@ -13844,6 +13910,39 @@ mod tests {
     use crate::cursor::Range;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::MouseEvent;
+
+    /// Hand-test notes E6 / L1: typing `<p>` in HTML adds `</p>` after the cursor.
+    #[test]
+    fn test_html_auto_closing_tags() {
+        assert_eq!(html_tag_to_auto_close("<p>").as_deref(), Some("p"));
+        assert_eq!(
+            html_tag_to_auto_close("  <div class=\"a > b\">").as_deref(),
+            None,
+            "a quote still open means the > is inside an attribute"
+        );
+        assert_eq!(
+            html_tag_to_auto_close("<my-el data-x='1'>").as_deref(),
+            Some("my-el")
+        );
+        for no in ["<br>", "<img src=\"a.png\">", "</p>", "<!DOCTYPE html>", "<a/>", "a > b"] {
+            assert_eq!(html_tag_to_auto_close(no), None, "{no}");
+        }
+
+        let mut view = EditorView::from_str("");
+        view.language_id = Some("html".to_string());
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        for ch in "<p>".chars() {
+            view.handle_event(
+                &InputEvent::KeyDown(
+                    rustcode_platform::render::KeyEvent::new(KeyCode::Char(ch), Modifiers::none())
+                        .with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        assert_eq!(view.text(), "<p></p>");
+        assert_eq!(view.primary_position(), Position::new(0, 3));
+    }
 
     #[test]
     fn test_editor_view_render_and_input() {

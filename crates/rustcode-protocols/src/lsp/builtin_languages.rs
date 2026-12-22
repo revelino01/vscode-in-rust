@@ -2468,9 +2468,131 @@ fn js_ts_diagnostics(text: &str) -> Vec<LspDiagnostic> {
     diags
 }
 
-fn js_ts_completions(text: &str, _position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
+/// Members offered after `name.` for a few standard globals.
+const JS_GLOBAL_MEMBERS: &[(&str, &[&str])] = &[
+    ("console", &["log", "info", "warn", "error", "debug", "table", "time", "timeEnd", "trace", "assert", "group", "groupEnd", "dir", "count", "clear"]),
+    ("Math", &["abs", "ceil", "floor", "round", "trunc", "sign", "max", "min", "pow", "sqrt", "cbrt", "random", "sin", "cos", "tan", "atan2", "log", "log2", "log10", "exp", "hypot", "PI", "E"]),
+    ("JSON", &["parse", "stringify"]),
+    ("Object", &["keys", "values", "entries", "assign", "freeze", "fromEntries", "create", "defineProperty", "getPrototypeOf", "hasOwn", "is"]),
+    ("Array", &["from", "isArray", "of"]),
+    ("Promise", &["all", "allSettled", "any", "race", "resolve", "reject"]),
+    ("Number", &["isFinite", "isInteger", "isNaN", "parseFloat", "parseInt", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "EPSILON"]),
+    ("String", &["fromCharCode", "fromCodePoint", "raw"]),
+    ("document", &["getElementById", "querySelector", "querySelectorAll", "createElement", "addEventListener", "body", "head", "title"]),
+    ("window", &["addEventListener", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "location", "localStorage", "fetch", "innerWidth", "innerHeight"]),
+];
+
+/// The identifier before `.` when the cursor is completing a member (`obj.` or `obj.pa`).
+fn js_member_access_object(line_before: &str) -> Option<&str> {
+    let trimmed = line_before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+    let before_dot = trimmed.strip_suffix('.')?;
+    let start = before_dot
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .map_or(0, |i| i + 1);
+    let name = &before_dot[start..];
+    // `a.b.` and calls like `f().` aren't resolved here.
+    if name.is_empty() || before_dot[..start].ends_with('.') {
+        return Some("");
+    }
+    Some(name)
+}
+
+/// Top-level keys of `const|let|var name = { ... }` in `text`, in source order.
+fn js_object_literal_keys(text: &str, name: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for kw in ["const ", "let ", "var "] {
+        let needle = format!("{kw}{name}");
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(&needle) {
+            let at = from + rel + needle.len();
+            from = at;
+            let rest = text[at..].trim_start();
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let Some(body) = rest.trim_start().strip_prefix('{') else {
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut token = String::new();
+            let mut in_str: Option<char> = None;
+            let mut in_value = false;
+            for c in body.chars() {
+                if let Some(q) = in_str {
+                    if c == q {
+                        in_str = None;
+                    } else if depth == 1 {
+                        token.push(c);
+                    }
+                    continue;
+                }
+                match c {
+                    '"' | '\'' | '`' => in_str = Some(c),
+                    '{' | '[' | '(' => depth += 1,
+                    '}' | ']' | ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    ':' if depth == 1 && !in_value => {
+                        let key = token.trim().to_string();
+                        if !key.is_empty() && !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                        token.clear();
+                        in_value = true;
+                    }
+                    ',' if depth == 1 => {
+                        // Shorthand `{ a, b }`.
+                        let key = token.trim().to_string();
+                        let was_value = std::mem::take(&mut in_value);
+                        if !was_value
+                            && !key.is_empty()
+                            && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                            && !keys.contains(&key)
+                        {
+                            keys.push(key);
+                        }
+                        token.clear();
+                    }
+                    _ if depth == 1 => token.push(c),
+                    _ => {}
+                }
+            }
+            if !keys.is_empty() {
+                return keys;
+            }
+        }
+    }
+    keys
+}
+
+fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+
+    // After `obj.`, offer only that object's members, never global names (hand-test note
+    // L1: wrong suggestions are worse than none).
+    let line = text.lines().nth(position.line as usize).unwrap_or("");
+    let cut = line.floor_char_boundary_compat((position.character as usize).min(line.len()));
+    if let Some(object) = js_member_access_object(&line[..cut]) {
+        if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| *g == object) {
+            for &m in *members {
+                let kind = if m.chars().next().is_some_and(char::is_uppercase) {
+                    CompletionItemKind::Constant
+                } else {
+                    CompletionItemKind::Method
+                };
+                items.push(LspCompletionItem::new(m).with_kind(kind));
+            }
+        } else if !object.is_empty() {
+            for key in js_object_literal_keys(text, object) {
+                items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+            }
+        }
+        return items;
+    }
 
     for sym in js_ts_symbols("", text) {
         if seen.insert(sym.name.clone()) {
@@ -2755,5 +2877,30 @@ mod json_format_tests {
         let options = FormattingOptions::new(2, true);
         assert!(format_json_document("{\"a\": ", false, &options).is_empty());
         assert!(format_json_document("{\n  \"a\": 1\n}\n", false, &options).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod js_completion_tests {
+    use super::*;
+
+    fn labels(text: &str, line: u32, ch: u32) -> Vec<String> {
+        js_ts_completions(text, LspPosition::new(line, ch), false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect()
+    }
+
+    /// Hand-test note L1: `obj.` offers the object's keys, not `Array, JSON, Map, Math...`.
+    #[test]
+    fn js_member_completion_after_dot() {
+        let src = "const obj = { one: 1, two: { x: 2 }, \"three\": [3, 4] };\nobj.";
+        assert_eq!(labels(src, 1, 4), vec!["one", "two", "three"]);
+        assert_eq!(labels("const obj = { a: 1 };\nobj.a", 1, 5), vec!["a"]);
+        assert!(labels("Math.", 0, 5).contains(&"floor".to_string()));
+        assert!(labels("unknown.", 0, 8).is_empty());
+        assert!(labels("a.b.", 0, 4).is_empty());
+        // Outside member access, globals and local symbols are still offered.
+        assert!(labels("function add() {}\nad", 1, 2).contains(&"add".to_string()));
     }
 }

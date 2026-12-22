@@ -8541,6 +8541,7 @@ impl WorkbenchWindow {
                             padding_left: h.padding_left.unwrap_or(false),
                             padding_right: h.padding_right.unwrap_or(false),
                             tooltip: h.tooltip.map(|m| m.value),
+                            color_swatch: None,
                         })
                         .collect();
                     self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
@@ -14050,6 +14051,37 @@ mod tests {
         window.handle_builtin_command_effects("editor.action.rename");
         assert!(has_notification(&window, "The element can't be renamed."));
         assert!(!window.view.editor_area.active_editor().unwrap().rename_input.is_visible);
+    }
+
+    #[test]
+    fn test_css_colors_get_colour_decorator_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("style.css");
+        std::fs::write(&path, "a {\n  color: #ff6600;\n  border-color: rgb(0, 128, 255);\n}\n")
+            .unwrap();
+        let mut window = WorkbenchWindow::default();
+        assert!(window.open_path(&path, false));
+        let decorators = window
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .color_decorators();
+        assert_eq!(
+            decorators,
+            vec![
+                (Position::new(1, 9), [255, 102, 0, 255]),
+                (Position::new(2, 16), [0, 128, 255, 255]),
+            ]
+        );
+        let mut surface = MockRenderSurface::new(1024.0, 768.0);
+        let scene = window.render(&mut surface);
+        let orange = scene.quads().into_iter().any(|q| {
+            q.background.is_some_and(|c| {
+                (c.r - 1.0).abs() < 0.01 && (c.g - 0.4).abs() < 0.01 && c.b.abs() < 0.01
+            }) && q.bounds.width() < 20.0
+        });
+        assert!(orange, "a small #ff6600 box is drawn before the colour");
     }
 
     /// Hand-test note E2: undoing back to the saved text clears the unsaved dot.

@@ -717,6 +717,62 @@ pub struct EditorInlayHint {
     pub padding_left: bool,
     pub padding_right: bool,
     pub tooltip: Option<String>,
+    /// Set for a colour decorator: the small box VS Code draws before a colour value
+    /// (`editor.colorDecorators`), as RGBA bytes, in place of a text badge.
+    pub color_swatch: Option<[u8; 4]>,
+}
+
+impl EditorInlayHint {
+    /// A colour decorator box placed before the colour at `position`.
+    pub fn color_swatch(position: Position, rgba: [u8; 4]) -> Self {
+        Self {
+            position,
+            label: COLOR_SWATCH_LABEL.to_string(),
+            is_type: false,
+            padding_left: false,
+            padding_right: false,
+            tooltip: None,
+            color_swatch: Some(rgba),
+        }
+    }
+}
+
+/// Placeholder label so colour boxes take part in inlay layout; never drawn as text.
+const COLOR_SWATCH_LABEL: &str = "\u{25A0}";
+
+/// Draw a colour decorator box (0.8em square with a thin border, as in VS Code) inside
+/// the badge `rect`.
+pub(crate) fn push_color_swatch(
+    scene: &mut Scene,
+    rect: Rect,
+    rgba: [u8; 4],
+    font_size: f32,
+    editor_background: Rgba,
+) {
+    let side = (font_size * 0.8).max(4.0).min(rect.height());
+    let x = rect.min_x() + (rect.width() - side) / 2.0;
+    let y = rect.min_y() + (rect.height() - side) / 2.0;
+    let fill = Rgba::new(
+        f32::from(rgba[0]) / 255.0,
+        f32::from(rgba[1]) / 255.0,
+        f32::from(rgba[2]) / 255.0,
+        f32::from(rgba[3]) / 255.0,
+    );
+    let luminance =
+        0.299 * editor_background.r + 0.587 * editor_background.g + 0.114 * editor_background.b;
+    let border = if luminance < 0.5 {
+        Rgba::new(0.933, 0.933, 0.933, 1.0)
+    } else {
+        Rgba::new(0.0, 0.0, 0.0, 1.0)
+    };
+    let swatch = Rect::from_xywh(x, y, side, side);
+    if swatch.is_finite_positive() {
+        scene.push_finite_quad(
+            Quad::new(swatch)
+                .with_background(fill)
+                .with_border(border, (font_size * 0.1).clamp(1.0, 2.0)),
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -810,7 +866,12 @@ impl InlayLineLayout {
 
             let pad_l = if hint.padding_left { 4.0 } else { 1.0 };
             let pad_r = if hint.padding_right { 4.0 } else { 1.0 };
-            let badge_w = measure_label_width(&hint.label, font, badge_font_size) + 6.0;
+            let badge_w = if hint.color_swatch.is_some() {
+                // 0.8em box with 0.2em margins either side.
+                font.font_size * 1.2
+            } else {
+                measure_label_width(&hint.label, font, badge_font_size) + 6.0
+            };
             let total_w = pad_l + badge_w + pad_r;
             segments.push(InlayLineSegment::Hint {
                 hint_index: hint_idx,
@@ -993,6 +1054,10 @@ pub fn render_line_with_inlay_hints(
                     && rect.min_x() <= code_clip_rect.max_x()
                     && rect.is_finite_positive()
                 {
+                    if let Some(rgba) = hint.color_swatch {
+                        push_color_swatch(scene, rect, rgba, font.font_size, theme.editor_background);
+                        continue;
+                    }
                     let (bg, fg) = if hint.is_type {
                         (
                             theme.editor_extra.inlay_hint_type_bg,
@@ -1257,6 +1322,10 @@ pub fn render_inline_annotations_themed(
                     && rect.min_x() <= code_clip_rect.max_x()
                     && rect.is_finite_positive()
                 {
+                    if let Some(rgba) = hint.color_swatch {
+                        push_color_swatch(scene, rect, rgba, font.font_size, theme.editor_background);
+                        continue;
+                    }
                     let (bg, fg) = if hint.is_type {
                         (
                             theme.editor_extra.inlay_hint_type_bg,
@@ -2678,6 +2747,7 @@ mod tests {
                 padding_left: false,
                 padding_right: true,
                 tooltip: None,
+                color_swatch: None,
             },
             EditorInlayHint {
                 position: Position::new(0, 16),
@@ -2686,6 +2756,7 @@ mod tests {
                 padding_left: false,
                 padding_right: true,
                 tooltip: None,
+                color_swatch: None,
             },
             EditorInlayHint {
                 position: Position::new(0, 19),
@@ -2694,6 +2765,7 @@ mod tests {
                 padding_left: true,
                 padding_right: true,
                 tooltip: None,
+                color_swatch: None,
             },
         ];
 
@@ -2864,6 +2936,7 @@ mod tests {
                 padding_left: true,
                 padding_right: true,
                 tooltip: None,
+                color_swatch: None,
             },
             EditorInlayHint {
                 position: Position::new(0, 2), // after 🚀
@@ -2872,6 +2945,7 @@ mod tests {
                 padding_left: true,
                 padding_right: false,
                 tooltip: None,
+                color_swatch: None,
             },
         ];
         let layout = InlayLineLayout::compute(0, line, &hints, &font, 4);

@@ -1998,11 +1998,23 @@ fn css_diagnostics(text: &str) -> Vec<LspDiagnostic> {
     balance_brace_diagnostics(text, "rustcode-css")
 }
 
-/// Extracts `#hex` and `rgb()`/`rgba()` colors from CSS/HTML text.
+/// Extracts `#hex` and `rgb()`/`rgba()` colors from CSS/HTML text. Ranges use UTF-16
+/// columns, as LSP positions do. A `#` must follow a property value or attribute
+/// (`:`, `=` or `(` earlier on the line), so id selectors such as `#add` are not colours.
 pub fn css_extract_colors(text: &str) -> Vec<ColorInformation> {
     let mut colors = Vec::new();
     for (line_idx, line) in text.lines().enumerate() {
         let bytes = line.as_bytes();
+        let utf16_col = |byte: usize| line[..byte].encode_utf16().count() as u32;
+        let mut push = |start: usize, end: usize, color: LspColor| {
+            colors.push(ColorInformation {
+                range: LspRange::new(
+                    LspPosition::new(line_idx as u32, utf16_col(start)),
+                    LspPosition::new(line_idx as u32, utf16_col(end)),
+                ),
+                color,
+            });
+        };
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'#' {
@@ -2011,28 +2023,20 @@ pub fn css_extract_colors(text: &str) -> Vec<ColorInformation> {
                 while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                     i += 1;
                 }
-                let hex = &line[start + 1..i];
-                if let Some(color) = parse_hex_color(hex) {
-                    colors.push(ColorInformation {
-                        range: LspRange::new(
-                            LspPosition::new(line_idx as u32, start as u32),
-                            LspPosition::new(line_idx as u32, i as u32),
-                        ),
-                        color,
-                    });
+                let ends_word = i >= bytes.len()
+                    || !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'));
+                let in_value = line[..start].contains([':', '=', '(']);
+                if ends_word && in_value {
+                    if let Some(color) = parse_hex_color(&line[start + 1..i]) {
+                        push(start, i, color);
+                    }
                 }
-            } else if line[i..].starts_with("rgb(") || line[i..].starts_with("rgba(") {
+            } else if bytes[i..].starts_with(b"rgb(") || bytes[i..].starts_with(b"rgba(") {
                 let start = i;
                 if let Some(rel_close) = line[i..].find(')') {
                     let end = i + rel_close + 1;
                     if let Some(color) = parse_rgb_color(&line[start..end]) {
-                        colors.push(ColorInformation {
-                            range: LspRange::new(
-                                LspPosition::new(line_idx as u32, start as u32),
-                                LspPosition::new(line_idx as u32, end as u32),
-                            ),
-                            color,
-                        });
+                        push(start, end, color);
                     }
                     i = end;
                 } else {
@@ -2838,6 +2842,26 @@ impl FloorCharBoundaryCompat for str {
             i -= 1;
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod css_color_tests {
+    use super::*;
+
+    #[test]
+    fn colors_are_found_in_values_with_utf16_columns() {
+        let text = "/* café */ a { color: #ff6600; }\n#add { b: rgb(0, 128, 255) }\nx { content: \"é\"; c: #abc }\n";
+        let colors = css_extract_colors(text);
+        let ranges: Vec<(u32, u32, u32)> = colors
+            .iter()
+            .map(|c| (c.range.start.line, c.range.start.character, c.range.end.character))
+            .collect();
+        // `#add` is a selector, not a colour; the `é` before `#abc` counts as one column.
+        assert_eq!(ranges, vec![(0, 22, 29), (1, 10, 26), (2, 21, 25)]);
+        assert!((colors[0].color.red - 1.0).abs() < 1e-9);
+        assert!((colors[0].color.green - 0.4).abs() < 1e-9);
+        assert!((colors[1].color.blue - 1.0).abs() < 1e-9);
     }
 }
 

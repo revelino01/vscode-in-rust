@@ -837,6 +837,7 @@ fn lsp_widgets_semantic_tokens_and_hierarchy_views() {
         padding_left: false,
         padding_right: false,
         tooltip: None,
+        color_swatch: None,
     }]);
     ed.set_code_lenses(vec![EditorCodeLens {
         line: 0,

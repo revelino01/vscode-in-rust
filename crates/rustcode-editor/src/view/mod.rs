@@ -2268,8 +2268,31 @@ impl EditorView {
         }
     }
 
+    /// Replace the language inlay hints. Colour decorators are kept: they come from the
+    /// colour provider, not the inlay hint provider.
     pub fn set_inlay_hints(&mut self, hints: Vec<EditorInlayHint>) {
-        self.inlay_hints = hints;
+        self.inlay_hints.retain(|h| h.color_swatch.is_some());
+        self.inlay_hints
+            .extend(hints.into_iter().filter(|h| h.color_swatch.is_none()));
+    }
+
+    /// Replace the colour decorators (`editor.colorDecorators`): a small box of each
+    /// colour drawn before the colour value, given as its position and RGBA bytes.
+    pub fn set_color_decorators(&mut self, colors: Vec<(Position, [u8; 4])>) {
+        self.inlay_hints.retain(|h| h.color_swatch.is_none());
+        self.inlay_hints.extend(
+            colors
+                .into_iter()
+                .map(|(pos, rgba)| EditorInlayHint::color_swatch(pos, rgba)),
+        );
+    }
+
+    /// The colour decorators currently shown, as positions and RGBA bytes.
+    pub fn color_decorators(&self) -> Vec<(Position, [u8; 4])> {
+        self.inlay_hints
+            .iter()
+            .filter_map(|h| h.color_swatch.map(|c| (h.position, c)))
+            .collect()
     }
 
     pub fn set_code_lenses(&mut self, lenses: Vec<EditorCodeLens>) {
@@ -9929,6 +9952,16 @@ impl View for EditorView {
                                     && rect.min_x() <= code_clip_rect.max_x()
                                     && rect.is_finite_positive()
                                 {
+                                    if let Some(rgba) = hint.color_swatch {
+                                        lsp_widgets::push_color_swatch(
+                                            scene,
+                                            rect,
+                                            rgba,
+                                            font.font_size,
+                                            theme.editor_background,
+                                        );
+                                        continue;
+                                    }
                                     let (bg, fg) = if hint.is_type {
                                         (
                                             theme.editor_extra.inlay_hint_type_bg,
@@ -17306,6 +17339,7 @@ mod tests {
             padding_left: true,
             padding_right: false,
             tooltip: None,
+            color_swatch: None,
         }]);
         view.set_code_lenses(vec![EditorCodeLens {
             line: 0,
@@ -19751,6 +19785,7 @@ mod tests {
             padding_left: true,
             padding_right: true,
             tooltip: None,
+            color_swatch: None,
         }]);
         lsp_v.set_code_lenses(vec![EditorCodeLens {
             line: 0,

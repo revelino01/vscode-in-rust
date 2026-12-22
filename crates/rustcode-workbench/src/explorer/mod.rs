@@ -3468,7 +3468,7 @@ impl FileExplorerView {
                     let mut dlg = AccessibleNode::new(
                         "explorer.confirmDelete",
                         AccessibleRole::Dialog,
-                        format!("Confirm delete {}", name),
+                        delete_prompt_text(&name, self.enable_trash),
                         cr,
                     );
                     if let Some(dr) = layout.confirm_delete_btn_rect {
@@ -3897,7 +3897,7 @@ impl View for FileExplorerView {
                                 .with_border(theme.editor_error_foreground, 1.0),
                         );
                         let name = node_display_name(target_path);
-                        let prompt = format!("Confirm delete {}?", name);
+                        let prompt = delete_prompt_text(&name, self.enable_trash);
                         let px = (cr.min_x() + 6.0).min(cr.max_x());
                         let py = cr.min_y() + 2.0;
                         let pr = Rect::from_xywh(
@@ -5275,6 +5275,17 @@ fn select_rename_stem(state: &mut crate::text_input::TextInputState, name: &str,
         }
     };
     state.select_range(name, 0, stem_end);
+}
+
+/// Delete prompt that says what will happen, as VS Code does (hand-test note F6): with the
+/// trash on, the file can be restored; otherwise it is gone for good.
+fn delete_prompt_text(name: &str, uses_trash: bool) -> String {
+    if uses_trash {
+        let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        format!("Delete '{name}'? You can restore it from the {bin}.")
+    } else {
+        format!("Delete '{name}' permanently? This can't be undone.")
+    }
 }
 
 #[cfg(test)]

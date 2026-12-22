@@ -1302,7 +1302,26 @@ mod tests {
             "// alpha\nbeta\ngamma"
         );
 
-        // 5. Debug Continue (when inactive starts session; when active resumes paused state)
+        // 5. Debug Continue (when inactive starts session; when active resumes paused state).
+        // With nothing to launch it explains instead (hand-test note T1).
+        window.handle_builtin_command_effects("workbench.action.debug.continue");
+        assert!(!window.pending_debug_start);
+        window
+            .view
+            .debug_sidebar
+            .launch_configurations
+            .push(rustcode_protocols::dap::LaunchConfiguration {
+                name: "Launch".to_string(),
+                adapter_type: "lldb".to_string(),
+                request: "launch".to_string(),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: std::collections::HashMap::new(),
+                stop_on_entry: None,
+                pre_launch_task: None,
+                extra: serde_json::Map::new(),
+            });
         window.handle_builtin_command_effects("workbench.action.debug.continue");
         assert!(window.pending_debug_start);
         window.pending_debug_start = false;

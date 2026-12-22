@@ -23,7 +23,7 @@ pub use search_editor::{
     SearchEditorResultTarget, SearchEditorView, SEARCH_EDITOR_EXTENSION, SEARCH_EDITOR_URI_PREFIX,
 };
 pub use symbols::{
-    merge_and_rank_workspace_symbols, parse_lsp_workspace_symbols, search_document_symbols,
+    document_symbol_end_lines, merge_and_rank_workspace_symbols, parse_lsp_workspace_symbols, search_document_symbols,
     search_workspace_symbols, search_workspace_symbols_with_lsp,
 };
 

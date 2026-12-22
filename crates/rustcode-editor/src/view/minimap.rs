@@ -853,10 +853,10 @@ pub fn render_minimap_extended(
     scene.pop_clip();
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Bytes of one line the minimap draws; the rest is far past its right edge.
 const MINIMAP_MAX_LINE_BYTES: usize = 1_000;
 
+#[allow(clippy::too_many_arguments)]
 fn render_character_minimap_line(
     line_idx: usize,
     line_content: &str,

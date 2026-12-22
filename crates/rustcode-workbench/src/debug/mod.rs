@@ -1563,6 +1563,23 @@ impl DebugSidebarView {
     }
 }
 
+
+/// Draw the check box at the start of a Breakpoints row (`cur_y`, 20px tall); returns the x
+/// where the row's next element starts.
+fn push_breakpoint_checkbox(
+    scene: &mut Scene,
+    bounds: Rect,
+    cur_y: f32,
+    checked: bool,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+) -> f32 {
+    let size = crate::checkbox::checkbox_size(font).min(16.0);
+    let rect = Rect::from_xywh(bounds.min_x() + 12.0, cur_y + (20.0 - size) * 0.5, size, size);
+    crate::checkbox::push_checkbox(scene, rect, checked, theme, font);
+    rect.max_x() + 6.0
+}
+
 fn push_debug_centered_glyph(
     scene: &mut Scene,
     glyph: &str,
@@ -2328,22 +2345,19 @@ impl View for DebugSidebarView {
             for ef in &self.breakpoints_state.exception_filters {
                 let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 24.0, 20.0);
                 ui_targets.push((check_r, SidebarUiTarget::ToggleExceptionFilter(ef.filter.clone())));
-                let chk = if ef.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = ef.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let label = match &ef.condition {
-                    Some(c) => format!("{} {} [if {}]", chk, ef.label, c),
-                    None => format!("{} {}", chk, ef.label),
+                    Some(c) => format!("{} [if {}]", ef.label, c),
+                    None => ef.label.clone(),
                 };
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
                         label,
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 24.0).max(20.0),
                             20.0,
@@ -2362,18 +2376,15 @@ impl View for DebugSidebarView {
                 ui_targets.push((check_r, SidebarUiTarget::ToggleFunctionBpEnabled(fbp.id)));
                 let del_r = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 2.0, 16.0, 16.0);
                 ui_targets.push((del_r, SidebarUiTarget::RemoveFunctionBp(fbp.id)));
-                let chk = if fbp.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = fbp.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
-                        format!("{} fn {}", chk, fbp.name),
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        format!("fn {}", fbp.name),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 40.0).max(20.0),
                             20.0,
@@ -2393,18 +2404,15 @@ impl View for DebugSidebarView {
                 ui_targets.push((check_r, SidebarUiTarget::ToggleDataBpEnabled(dbp.id)));
                 let del_r = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 2.0, 16.0, 16.0);
                 ui_targets.push((del_r, SidebarUiTarget::RemoveDataBp(dbp.id)));
-                let chk = if dbp.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = dbp.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
-                        format!("{} data {} ({})", chk, dbp.label, dbp.access_label()),
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        format!("data {} ({})", dbp.label, dbp.access_label()),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 40.0).max(20.0),
                             20.0,
@@ -2422,7 +2430,7 @@ impl View for DebugSidebarView {
             if !self.breakpoints_state.source_breakpoints.is_empty() {
                 for bp in &self.breakpoints_state.source_breakpoints {
                     let bp_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), 20.0);
-                    let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 22.0, 20.0);
+                    let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 20.0, 20.0);
                     ui_targets.push((check_r, SidebarUiTarget::ToggleSourceBpEnabled(bp.id)));
                     let edit_r = Rect::from_xywh(bounds.max_x() - 40.0, cur_y + 2.0, 16.0, 16.0);
                     ui_targets.push((edit_r, SidebarUiTarget::EditSourceBpCondition(bp.id)));
@@ -2437,6 +2445,7 @@ impl View for DebugSidebarView {
                     ));
 
                     let active = bp.enabled && self.breakpoints_state.global_enabled;
+                    let dot_x = push_breakpoint_checkbox(scene, bounds, cur_y, active, theme, font);
                     let dot_color = if !active {
                         Rgba::new(0.45, 0.45, 0.45, 1.0)
                     } else if bp.is_logpoint() {
@@ -2445,10 +2454,11 @@ impl View for DebugSidebarView {
                         Rgba::new(0.9, 0.15, 0.15, 1.0)
                     };
                     scene.push_quad(
-                        Quad::new(Rect::from_xywh(bounds.min_x() + 16.0, cur_y + 6.0, 8.0, 8.0))
+                        Quad::new(Rect::from_xywh(dot_x, cur_y + 6.0, 8.0, 8.0))
                             .with_background(dot_color)
                             .with_corner_radius(if bp.is_logpoint() { 1.0 } else { 4.0 }),
                     );
+                    let label_x = dot_x + 14.0;
 
                     let fname = PathBuf::from(&bp.path)
                         .file_name()
@@ -2460,11 +2470,11 @@ impl View for DebugSidebarView {
                     scene.push_text(
                         GlyphRun::new(
                             label,
-                            Point::new(bounds.min_x() + 30.0, row_y),
+                            Point::new(label_x, row_y),
                             Rect::from_xywh(
-                                bounds.min_x() + 30.0,
+                                label_x,
                                 cur_y,
-                                (bounds.width() - 74.0).max(20.0),
+                                (bounds.max_x() - 44.0 - label_x).max(20.0),
                                 20.0,
                             ),
                             if active {
@@ -3303,6 +3313,25 @@ mod tests {
             sidebar.last_action,
             Some(DebugViewAction::SelectFrame { frame_id: 10, .. })
         ));
+    }
+
+    #[test]
+    fn breakpoints_view_draws_real_check_boxes() {
+        let mut sidebar = DebugSidebarView::default();
+        sidebar.breakpoints_state.add_source_breakpoint("src/main.rs", 12, None);
+        sidebar.breakpoints_state.exception_filters[1].enabled = true;
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 900.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene.contains_text("Caught Exceptions"));
+        assert!(scene.contains_text("main.rs:12"));
+        assert!(!scene.contains_text("[ ]") && !scene.contains_text("[x]"));
+        let check = rustcode_platform::render::codicon("check").unwrap().to_string();
+        let checks = scene.glyph_runs().iter().filter(|r| r.text.contains(&check)).count();
+        assert_eq!(checks, 2, "the enabled line breakpoint and Uncaught Exceptions");
     }
 
     #[test]

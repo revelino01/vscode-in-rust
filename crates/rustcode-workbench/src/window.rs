@@ -96,7 +96,7 @@ use rustcode_protocols::lsp::{
     CodeActionContext, CodeLens, CompletionItemKind as LspCompletionKind, DecodedSemanticToken,
     DocumentLink, FormattingOptions, Hover, InlayHint, InlayHintKind, LspCompletionItem,
     LspDiagnostic, LspLocation, LspPosition, LspRange, LspTextEdit, ParameterLabel,
-    PrepareRenameResult, SignatureHelp, TypeHierarchyItem, WorkspaceEdit,
+    SignatureHelp, TypeHierarchyItem, WorkspaceEdit,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -144,6 +144,10 @@ enum PendingLspResult {
         edits: Vec<LspTextEdit>,
         save_after: bool,
     },
+    /// Format Document found no formatter for this language.
+    NoFormatter {
+        language_id: String,
+    },
     SignatureHelp {
         uri: String,
         position: Position,
@@ -175,7 +179,7 @@ enum PendingLspResult {
     PrepareRename {
         uri: String,
         position: Position,
-        prepared: Option<PrepareRenameResult>,
+        prepared: rustcode_ext_host::provider::RenamePreparation,
     },
     RenameEdit {
         new_name: String,
@@ -7875,21 +7879,17 @@ impl WorkbenchWindow {
             return;
         };
         let Some(bridge) = self.language_bridge.clone() else {
-            if let Some(ed) = self.view.editor_area.active_editor_mut() {
-                ed.start_rename(pos, "");
-            }
+            self.notify_not_renameable();
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            if let Some(ed) = self.view.editor_area.active_editor_mut() {
-                ed.start_rename(pos, "");
-            }
+            self.notify_not_renameable();
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
         handle.spawn(async move {
             let prepared = bridge
-                .request_prepare_rename(
+                .prepare_rename(
                     &uri,
                     &lang_id,
                     LspPosition::new(pos.line as u32, pos.column as u32),
@@ -7900,6 +7900,58 @@ impl WorkbenchWindow {
                 position: pos,
                 prepared,
             });
+        });
+    }
+
+    /// VS Code's message when Rename Symbol finds nothing it can rename.
+    fn notify_not_renameable(&self) {
+        self.view.notifications.push_builtin_info(
+            "editor.rename.notRenameable",
+            "The element can't be renamed.",
+            &[],
+        );
+    }
+
+    /// Open the rename box once the providers have answered, or say why not.
+    fn apply_rename_preparation(
+        &mut self,
+        uri: &str,
+        position: Position,
+        prepared: rustcode_ext_host::provider::RenamePreparation,
+    ) {
+        use rustcode_ext_host::provider::RenamePreparation;
+        let Some(editor) = self.view.editor_area.any_editor_for_uri(uri) else {
+            return;
+        };
+        let seed = match prepared {
+            RenamePreparation::Ready(res) => res.placeholder.unwrap_or_else(|| {
+                let start = &res.range.start;
+                let end = &res.range.end;
+                if start.line == end.line {
+                    editor
+                        .text()
+                        .lines()
+                        .nth(start.line as usize)
+                        .map(|line| {
+                            line.chars()
+                                .skip(start.character as usize)
+                                .take(end.character.saturating_sub(start.character) as usize)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            }),
+            RenamePreparation::WordAtPosition => editor.word_at_position(position),
+            RenamePreparation::NotRenameable => String::new(),
+        };
+        if seed.is_empty() {
+            self.notify_not_renameable();
+            return;
+        }
+        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+            ed.start_rename(position, seed.clone());
         });
     }
 
@@ -8150,6 +8202,9 @@ impl WorkbenchWindow {
             return;
         };
         let Some(bridge) = self.language_bridge.clone() else {
+            if !save_after {
+                self.notify_no_formatter(&lang_id);
+            }
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -8165,8 +8220,21 @@ impl WorkbenchWindow {
                     edits,
                     save_after,
                 });
+            } else if !bridge.has_document_formatter(&uri, &lang_id) {
+                queue.lock().push(PendingLspResult::NoFormatter {
+                    language_id: lang_id,
+                });
             }
         });
+    }
+
+    /// VS Code's message when Format Document has no formatter for the language.
+    fn notify_no_formatter(&self, language_id: &str) {
+        self.view.notifications.push_builtin_info(
+            "editor.noFormatter",
+            &format!("There is no formatter for '{language_id}' files installed."),
+            &[],
+        );
     }
 
     fn apply_lsp_text_edits_to_uri(&mut self, uri: &str, edits: Vec<LspTextEdit>) -> bool {
@@ -8327,6 +8395,9 @@ impl WorkbenchWindow {
                         let _ = self.save_active_file_without_format();
                     }
                 }
+                PendingLspResult::NoFormatter { language_id } => {
+                    self.notify_no_formatter(&language_id);
+                }
                 PendingLspResult::SignatureHelp {
                     uri,
                     position,
@@ -8424,12 +8495,7 @@ impl WorkbenchWindow {
                     position,
                     prepared,
                 } => {
-                    let seed = prepared
-                        .and_then(|p| p.placeholder)
-                        .unwrap_or_default();
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.start_rename(position, seed.clone());
-                    });
+                    self.apply_rename_preparation(&uri, position, prepared);
                 }
                 PendingLspResult::RenameEdit {
                     new_name,
@@ -8475,6 +8541,7 @@ impl WorkbenchWindow {
                             padding_left: h.padding_left.unwrap_or(false),
                             padding_right: h.padding_right.unwrap_or(false),
                             tooltip: h.tooltip.map(|m| m.value),
+                            color_swatch: None,
                         })
                         .collect();
                     self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
@@ -9075,6 +9142,24 @@ impl WorkbenchWindow {
                         rustcode_platform::keybindings::KeyDispatchResult::NoMatch => {}
                     }
                 }
+            }
+        }
+
+        // 1b. `Tab` after an Emmet abbreviation in HTML/CSS expands it, as in VS Code.
+        if let InputEvent::KeyDown(key_ev) = event {
+            if key_ev.key == rustcode_platform::render::KeyCode::Tab
+                && !key_ev.modifiers.ctrl
+                && !key_ev.modifiers.alt
+                && !key_ev.modifiers.meta
+                && !key_ev.modifiers.shift
+                && !self.tab_focus_mode
+                && self.view.focused_region == FocusedRegion::Editor
+                && !self.view.is_command_palette_open
+                && !self.view.is_prompt_open()
+                && no_blocking_popup
+                && self.try_expand_emmet_on_tab()
+            {
+                return EventResult::Consumed;
             }
         }
 
@@ -13850,6 +13935,200 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_format_document_without_formatter_says_so() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.js");
+        std::fs::write(&path, "function  a( ){return 1}\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window.handle_builtin_command_effects("editor.action.formatDocument");
+        let message = "There is no formatter for 'javascript' files installed.";
+        let mut shown = false;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+            if window
+                .view
+                .notifications
+                .notifications()
+                .iter()
+                .any(|n| n.message == message)
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(shown, "Format Document must say that no formatter is installed");
+    }
+
+    #[tokio::test]
+    async fn test_format_document_with_builtin_formatter_stays_quiet() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        std::fs::write(&path, "{\n  \"a\": 1\n}\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window.handle_builtin_command_effects("editor.action.formatDocument");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+        }
+        assert!(!window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.message.contains("no formatter")));
+    }
+
+    fn has_notification(window: &WorkbenchWindow, message: &str) -> bool {
+        window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.message == message)
+    }
+
+    #[tokio::test]
+    async fn test_rename_without_rename_provider_is_refused() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "print(\"total = {}\")\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 9));
+        window.handle_builtin_command_effects("editor.action.rename");
+        let message = "The element can't be renamed.";
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+            if has_notification(&window, message) {
+                break;
+            }
+        }
+        assert!(has_notification(&window, message));
+        assert!(!window.view.editor_area.active_editor().unwrap().rename_input.is_visible);
+    }
+
+    #[test]
+    fn test_rename_without_language_features_is_refused() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///a.txt", "a.txt", "total = 1", false);
+        window.handle_builtin_command_effects("editor.action.rename");
+        assert!(has_notification(&window, "The element can't be renamed."));
+        assert!(!window.view.editor_area.active_editor().unwrap().rename_input.is_visible);
+    }
+
+    #[test]
+    fn test_css_colors_get_colour_decorator_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("style.css");
+        std::fs::write(&path, "a {\n  color: #ff6600;\n  border-color: rgb(0, 128, 255);\n}\n")
+            .unwrap();
+        let mut window = WorkbenchWindow::default();
+        assert!(window.open_path(&path, false));
+        let decorators = window
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .color_decorators();
+        assert_eq!(
+            decorators,
+            vec![
+                (Position::new(1, 9), [255, 102, 0, 255]),
+                (Position::new(2, 16), [0, 128, 255, 255]),
+            ]
+        );
+        let mut surface = MockRenderSurface::new(1024.0, 768.0);
+        let scene = window.render(&mut surface);
+        let orange = scene.quads().into_iter().any(|q| {
+            q.background.is_some_and(|c| {
+                (c.r - 1.0).abs() < 0.01 && (c.g - 0.4).abs() < 0.01 && c.b.abs() < 0.01
+            }) && q.bounds.width() < 20.0
+        });
+        assert!(orange, "a small #ff6600 box is drawn before the colour");
+    }
+
+    /// Hand-test note E2: undoing back to the saved text clears the unsaved dot.
+    #[test]
+    fn test_undo_to_saved_text_clears_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("style.css");
+        std::fs::write(&path, "a {\n  color: red;\n}\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        assert!(window.open_path(&path, false));
+        let uri = rustcode_platform::path_to_file_uri(&path);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        window.view.focused_region = crate::workbench_view::FocusedRegion::Editor;
+        for ch in "xy".chars() {
+            window.dispatch_event(
+                &InputEvent::KeyDown(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        let dirty = |w: &WorkbenchWindow| {
+            w.view
+                .editor_area
+                .any_editor_for_uri(&uri)
+                .and_then(|e| e.document.as_ref().map(|d| d.read().is_dirty))
+                .unwrap()
+        };
+        assert!(dirty(&window));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        for _ in 0..4 {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('z'), ctrl)),
+                bounds,
+            );
+        }
+        assert_eq!(
+            window.view.editor_area.any_editor_for_uri(&uri).unwrap().text(),
+            "a {\n  color: red;\n}\n"
+        );
+        assert!(!dirty(&window), "undo back to the saved text must clear dirty");
+        assert!(!window.view.editor_area.model.current_group_ref().active_tab().unwrap().is_dirty);
+    }
+
     #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {
         let mut window = WorkbenchWindow::default();
@@ -15315,6 +15594,69 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_goto_line_previews_while_typing_and_escape_restores() {
+        let keybindings = KeybindingService::new();
+        keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/linux.json"))
+            .unwrap();
+        let mut window = WorkbenchWindow::new(
+            ThemeService::new(),
+            keybindings,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let content: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        window.open_file("file:///long.txt", "long.txt", &content, false);
+        let mut surface = MockRenderSurface::new(1024.0, 768.0);
+        let _ = window.render(&mut surface);
+        let editor = |w: &WorkbenchWindow| {
+            let ed = w.view.editor_area.active_editor().unwrap();
+            (ed.scroll_top, ed.primary_position())
+        };
+        let (top_before, cursor_before) = editor(&window);
+        let ctrl_g = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('g'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let type_text = |w: &mut WorkbenchWindow, text: &str| {
+            for ch in text.chars() {
+                w.dispatch_event(
+                    &InputEvent::KeyDown(
+                        KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                    ),
+                    bounds,
+                );
+            }
+        };
+
+        window.dispatch_event(&ctrl_g, bounds);
+        assert!(window.view.is_command_palette_open);
+        type_text(&mut window, "200");
+        let (top, cursor) = editor(&window);
+        assert!(top > 150.0 && top < 200.0, "line 200 is scrolled into the middle, top {top}");
+        assert_eq!(cursor, cursor_before, "the preview does not move the cursor");
+
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!window.view.is_command_palette_open);
+        assert_eq!(editor(&window), (top_before, cursor_before));
+
+        window.dispatch_event(&ctrl_g, bounds);
+        type_text(&mut window, "120");
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(editor(&window).1, rustcode_editor::Position::new(119, 0));
     }
 
     #[test]

@@ -745,6 +745,41 @@ impl WorkbenchWindow {
             .and_then(|b| b.lsp_manager.get_client(&lang_id))
             .is_some_and(|c| c.is_running());
         self.builtin_languages.open_document(uri, &lang_id, &text);
+
+        // Colour decorators (`editor.colorDecorators`) for CSS, SCSS, Less and HTML.
+        let decorators: Vec<(Position, [u8; 4])> = if self
+            .config
+            .get::<bool>("editor.colorDecorators")
+            .unwrap_or(true)
+        {
+            let to_byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            self.builtin_languages
+                .document_colors_for_text(&lang_id, &text)
+                .into_iter()
+                .map(|c| {
+                    (
+                        Position::new(
+                            c.range.start.line as usize,
+                            c.range.start.character as usize,
+                        ),
+                        [
+                            to_byte(c.color.red),
+                            to_byte(c.color.green),
+                            to_byte(c.color.blue),
+                            to_byte(c.color.alpha),
+                        ],
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+            if ed.color_decorators() != decorators {
+                ed.set_color_decorators(decorators.clone());
+            }
+        });
+
         if has_external_lsp {
             return;
         }
@@ -3845,6 +3880,7 @@ mod tests {
             padding_left: false,
             padding_right: false,
             tooltip: Some("LSP type hint".to_string()),
+            color_swatch: None,
         };
         win.view
             .editor_area

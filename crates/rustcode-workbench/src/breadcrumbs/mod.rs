@@ -1,7 +1,7 @@
 //! Editor breadcrumbs bar showing workspace-relative path, enclosing symbol hierarchy,
 //! and clickable sibling picker dropdowns (`Ctrl+Shift+.`).
 
-use crate::search::search_document_symbols;
+use crate::search::{document_symbol_end_lines, search_document_symbols};
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_platform::render::{
@@ -554,9 +554,17 @@ impl BreadcrumbsBar {
                 })
                 .collect();
 
+            // The innermost symbol whose whole range holds the cursor, as VS Code picks
+            // it; a line after a function or class is outside it.
+            let end_lines = document_symbol_end_lines(content, path, &symbols);
             if let Some(sym) = symbols
                 .iter()
-                .rfind(|s| s.location.range.start.line as usize <= cursor_line)
+                .zip(&end_lines)
+                .filter(|(s, end)| {
+                    (s.location.range.start.line as usize) <= cursor_line && cursor_line <= **end
+                })
+                .max_by_key(|(s, _)| s.location.range.start.line)
+                .map(|(s, _)| s)
             {
                 if let Some(container) = &sym.container_name {
                     if container != &sym.name {
@@ -1093,6 +1101,20 @@ mod tests {
         assert_eq!(bar.items[2].line, Some(0));
         assert_eq!(bar.items[3].kind, BreadcrumbKind::Symbol(SymbolKind::Method));
         assert_eq!(bar.items[3].line, Some(5));
+    }
+
+    #[test]
+    fn test_breadcrumbs_use_symbol_range_not_nearest_symbol_above() {
+        let ws = Workspace::from_folder(PathBuf::from("/proj"));
+        let src = "class Counter:\n    def bump(self):\n        self.n += 1\n\n\ncount = Counter()\ncount.bump()\n";
+        let mut bar = BreadcrumbsBar::new();
+        bar.update("file:///proj/py/app.py", "app.py", Some(&ws), Some((src, 2)));
+        let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["py", "app.py", "Counter", "bump"]);
+
+        bar.update("file:///proj/py/app.py", "app.py", Some(&ws), Some((src, 6)));
+        let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["py", "app.py"], "line 7 is outside the class");
     }
 
     #[test]

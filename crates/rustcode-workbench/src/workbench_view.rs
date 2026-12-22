@@ -73,6 +73,16 @@ pub enum FocusedRegion {
     CommandPalette,
 }
 
+/// The view Go to Line returns to when it is cancelled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GotoLinePreview {
+    pub uri: String,
+    pub scroll_top: f32,
+    pub scroll_left: f32,
+    /// The line currently previewed (0-based).
+    pub line: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkbenchSash {
     Sidebar,
@@ -178,6 +188,9 @@ pub struct WorkbenchView {
     pub pending_git_gutter_peek_line: Option<usize>,
     pub command_palette: Option<CommandPaletteView>,
     pub is_command_palette_open: bool,
+    /// Where the active editor was scrolled before Go to Line started previewing, so
+    /// cancelling the picker puts the view back.
+    pub goto_line_preview: Option<GotoLinePreview>,
     pub notifications: NotificationsOverlay,
     pub prompt_overlay: PromptOverlay,
     pub refactor_preview: RefactorPreviewOverlay,
@@ -294,6 +307,7 @@ impl WorkbenchView {
             pending_git_gutter_peek_line: None,
             command_palette: None,
             is_command_palette_open: false,
+            goto_line_preview: None,
             notifications: NotificationsOverlay::new(),
             prompt_overlay: PromptOverlay::new(),
             refactor_preview: RefactorPreviewOverlay::new(),
@@ -688,6 +702,7 @@ impl WorkbenchView {
     }
 
     pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
+        self.goto_line_preview = None;
         self.editor_area.clear_all_drag_state();
         palette_view.localizer = self.localizer.clone();
         palette_view.file_icons = self.explorer.file_icons.clone();
@@ -699,6 +714,72 @@ impl WorkbenchView {
     pub fn close_command_palette(&mut self) {
         self.is_command_palette_open = false;
         self.focused_region = FocusedRegion::Editor;
+    }
+
+    /// While Go to Line is open, scroll the active editor so the typed line is in the
+    /// middle of the view, as VS Code does before the line is picked.
+    fn preview_goto_line(&mut self) {
+        let Some(palette) = self.command_palette.as_ref() else {
+            return;
+        };
+        if palette.model.mode != QuickInputMode::Line {
+            return;
+        }
+        let crate::quickinput::GotoLineParseResult::Valid { line_1based, .. } =
+            crate::quickinput::parse_goto_line_query(&palette.model.query)
+        else {
+            return;
+        };
+        let Some(uri) = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+        else {
+            return;
+        };
+        let Some(editor) = self.editor_area.active_editor_mut() else {
+            return;
+        };
+        let line = line_1based.saturating_sub(1);
+        match &self.goto_line_preview {
+            Some(p) if p.uri == uri && p.line == Some(line) => return,
+            Some(p) if p.uri == uri => {}
+            _ => {
+                self.goto_line_preview = Some(GotoLinePreview {
+                    uri: uri.clone(),
+                    scroll_top: editor.scroll_top,
+                    scroll_left: editor.scroll_left,
+                    line: None,
+                });
+            }
+        }
+        let pos = rustcode_editor::Position::new(line, 0);
+        editor.reveal_range(rustcode_editor::Range::new(pos, pos), 1);
+        if let Some(p) = self.goto_line_preview.as_mut() {
+            p.line = Some(line);
+        }
+    }
+
+    /// Put the editor back where it was before Go to Line previewed a line.
+    fn restore_goto_line_preview(&mut self) {
+        let Some(preview) = self.goto_line_preview.take() else {
+            return;
+        };
+        let same_editor = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .is_some_and(|t| t.uri == preview.uri);
+        if !same_editor {
+            return;
+        }
+        if let Some(editor) = self.editor_area.active_editor_mut() {
+            editor.scroll_top = preview.scroll_top;
+            editor.scroll_left = preview.scroll_left;
+        }
     }
 
     /// Returns `true` when any modal popup, overlay dialog, context menu, or titlebar dropdown is open.
@@ -4526,7 +4607,16 @@ impl View for WorkbenchView {
             }
             if let Some(palette) = &mut self.command_palette {
                 let res = palette.handle_event(event, regions.command_palette);
+                if palette.last_action.is_none() {
+                    self.preview_goto_line();
+                }
+                let Some(palette) = self.command_palette.as_mut() else {
+                    return res;
+                };
                 if let Some(action) = &palette.last_action {
+                    if !matches!(action, PaletteAction::Close) {
+                        self.goto_line_preview = None;
+                    }
                     match action {
                         PaletteAction::Execute(cmd) => {
                             let cmd_str = cmd.clone();
@@ -4576,6 +4666,7 @@ impl View for WorkbenchView {
                         }
                         PaletteAction::Close => {
                             self.close_command_palette();
+                            self.restore_goto_line_preview();
                             return EventResult::Consumed;
                         }
                     }
@@ -4584,6 +4675,7 @@ impl View for WorkbenchView {
                 if let InputEvent::MouseDown(mouse) = event {
                     if !regions.command_palette.contains(mouse.position) {
                         self.close_command_palette();
+                        self.restore_goto_line_preview();
                         return EventResult::Consumed;
                     }
                 }

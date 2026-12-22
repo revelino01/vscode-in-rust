@@ -3991,14 +3991,21 @@ impl EditorAreaView {
 
     pub fn sync_dirty_states(&mut self) {
         let mut dirty_uris = HashSet::new();
+        // Text editors whose document reports clean, e.g. after undo returned to the
+        // saved text. Their tab must lose the unsaved dot too.
+        let mut clean_text_uris = HashSet::new();
         for (uri, ed) in &self.editors {
             if ed.is_dirty() {
                 dirty_uris.insert(uri.clone());
+            } else if ed.document.is_some() {
+                clean_text_uris.insert(uri.clone());
             }
         }
         for ((_, uri), ed) in &self.split_editors {
             if ed.is_dirty() {
                 dirty_uris.insert(uri.clone());
+            } else if ed.document.is_some() {
+                clean_text_uris.insert(uri.clone());
             }
         }
         for group in &mut self.model.groups {
@@ -4006,6 +4013,8 @@ impl EditorAreaView {
                 if dirty_uris.contains(&tab.uri) {
                     tab.is_dirty = true;
                     tab.is_preview = false;
+                } else if clean_text_uris.contains(&tab.uri) {
+                    tab.is_dirty = false;
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     tab.is_dirty = notebook.document.is_dirty;
                     if tab.is_dirty {

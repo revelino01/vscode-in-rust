@@ -1830,6 +1830,7 @@ impl WorkbenchWindow {
         let items = self.build_live_quick_open_items();
         let mut palette = CommandPalette::new();
         palette.set_items(items);
+        palette.set_recent_commands(self.view.command_palette_history.clone());
         palette.open_mode(mode);
         let mut pv = CommandPaletteView::new(palette);
         pv.set_clipboard_backend(Arc::clone(&self.clipboard_backend));

@@ -13707,6 +13707,46 @@ mod tests {
         assert_eq!(std::fs::read(&latin1).unwrap(), expected);
     }
 
+    /// Hand-test bug C3: a single-line JSON file of about 1 MB froze the app (bracket colours,
+    /// the minimap and text drawing all walked the whole line, some of them quadratically).
+    /// Frames must stay fast, before and after `End` moves the caret to the far end.
+    #[test]
+    fn test_long_single_line_file_renders_without_freezing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("longline.json");
+        let mut text = String::from("[");
+        let mut i = 0;
+        while text.len() < 300_000 {
+            text.push_str(&format!("{{\"id\":{i},\"tags\":[\"a\",\"b\"]}},"));
+            i += 1;
+        }
+        text.push_str("{}]");
+        std::fs::write(&path, &text).unwrap();
+
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        assert!(window.open_path(&path, false));
+        let budget = std::time::Duration::from_secs(10);
+        let t = std::time::Instant::now();
+        window.render(&mut surface);
+        assert!(t.elapsed() < budget, "first frame took {:?}", t.elapsed());
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::End, Modifiers::none())),
+            bounds,
+        );
+        let t = std::time::Instant::now();
+        window.render(&mut surface);
+        assert!(t.elapsed() < budget, "frame after End took {:?}", t.elapsed());
+        let pos = window
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .primary_position();
+        assert_eq!(pos.column, text.len());
+    }
+
     #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {
         let mut window = WorkbenchWindow::default();

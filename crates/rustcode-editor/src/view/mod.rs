@@ -100,6 +100,42 @@ pub struct LspHoverInfo {
     pub position: Position,
 }
 
+/// Like VS Code's `editor.stopRenderingLineAfter` (10000 characters): text past this many bytes
+/// of one line is not drawn.
+pub const STOP_RENDERING_LINE_AFTER_BYTES: usize = 10_000;
+/// Width of `line`, shaping at most `STOP_RENDERING_LINE_AFTER_BYTES` of it and counting the rest
+/// as one character width per UTF-16 unit, the same way the renderer places them.
+pub fn bounded_line_width(font: &FontMetrics, line: &str, tab_size: usize) -> f32 {
+    if line.len() <= STOP_RENDERING_LINE_AFTER_BYTES {
+        return font.line_full_width(line, tab_size);
+    }
+    let mut cut = STOP_RENDERING_LINE_AFTER_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let rest_cols = line[cut..].encode_utf16().count();
+    font.line_full_width(&line[..cut], tab_size) + rest_cols as f32 * font.char_width
+}
+
+/// X offset of UTF-16 column `col` in `line`, matching how the renderer places text past
+/// `STOP_RENDERING_LINE_AFTER_BYTES` (see [`bounded_line_width`]).
+pub fn bounded_utf16_col_x(font: &FontMetrics, line: &str, col: usize, tab_size: usize) -> f32 {
+    if line.len() <= STOP_RENDERING_LINE_AFTER_BYTES {
+        return font.line_utf16_col_x(line, col, tab_size);
+    }
+    let mut cut = STOP_RENDERING_LINE_AFTER_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let shown = &line[..cut];
+    let shown_cols = shown.encode_utf16().count();
+    if col <= shown_cols {
+        font.line_utf16_col_x(shown, col, tab_size)
+    } else {
+        font.line_full_width(shown, tab_size) + (col - shown_cols) as f32 * font.char_width
+    }
+}
+
 /// Default VS Code `editor.maxTokenizationLineLength` (lines longer than this skip syntax tokenization).
 pub const DEFAULT_MAX_TOKENIZATION_LINE_LENGTH: usize = 20_000;
 /// VS Code / Monaco large-file optimization byte threshold (20 MiB).
@@ -2745,7 +2781,7 @@ impl EditorView {
     pub fn caret_x_offset(&self, pos: Position, font: &FontMetrics) -> f32 {
         let buf = self.buffer.read();
         let line_content = buf.get_line_content(pos.line).unwrap_or_default();
-        font.line_utf16_col_x(&line_content, pos.column, self.tab_size)
+        bounded_utf16_col_x(font, &line_content, pos.column, self.tab_size)
     }
 
     fn sync_highlighter_on_edit(&self, min_affected_line: Option<usize>) {
@@ -7584,7 +7620,7 @@ impl EditorView {
         if scan_end.saturating_sub(scan_start) <= 16 {
             for l in scan_start..scan_end {
                 if let Some(line) = buf.get_line_content(l) {
-                    let w = font.line_full_width(&line, tab_size);
+                    let w = bounded_line_width(font, &line, tab_size);
                     if w > max_w {
                         max_w = w;
                     }
@@ -7626,7 +7662,7 @@ impl EditorView {
                     continue;
                 }
                 measured_lines.push(l);
-                let w = font.line_full_width(&line, tab_size);
+                let w = bounded_line_width(font, &line, tab_size);
                 if w > max_w {
                     max_w = w;
                 }
@@ -8337,7 +8373,11 @@ impl View for EditorView {
                     } else {
                         None
                     }
-                } else if self.cursor_state.selections.len() == 1 {
+                } else if self.cursor_state.selections.len() == 1
+                    && buf
+                        .line_len_bytes(primary_pos.line)
+                        .is_some_and(|len| len <= self.max_tokenization_line_length)
+                {
                     let line_c = buf.get_line_content(primary_pos.line).unwrap_or_default();
                     let (ws, we) = self.word_range_in_line(&line_c, primary_pos.column);
                     if ws < we {
@@ -8559,6 +8599,28 @@ impl View for EditorView {
             let seg_text = line_content
                 .get(seg.byte_start..seg.byte_end)
                 .unwrap_or_default();
+            // Like VS Code's `editor.stopRenderingLineAfter`, a very long segment draws and
+            // measures only its first `STOP_RENDERING_LINE_AFTER_BYTES`; positions past that are
+            // placed one character width apart. Shaping a 1 MB line on every frame froze the app.
+            let text_render_end = if seg_text.len() > STOP_RENDERING_LINE_AFTER_BYTES {
+                let mut cut = seg.byte_start + STOP_RENDERING_LINE_AFTER_BYTES;
+                while cut > seg.byte_start && !line_content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                cut
+            } else {
+                usize::MAX
+            };
+            let (seg_text, rendered_utf16_cols, rendered_width) = if text_render_end == usize::MAX {
+                (seg_text, usize::MAX, 0.0)
+            } else {
+                let shown = &line_content[seg.byte_start..text_render_end];
+                (
+                    shown,
+                    shown.encode_utf16().count(),
+                    font.line_full_width(shown, self.tab_size),
+                )
+            };
             let line_utf16_len: usize = line_content.chars().map(|c| c.len_utf16()).sum();
             let seg_origin_x = text_area_x - scroll_left * font.char_width
                 + seg.wrapped_indent_cols as f32 * font.char_width;
@@ -8608,7 +8670,10 @@ impl View for EditorView {
                 None
             };
             let col_to_seg_x = |u16_col: usize| -> f32 {
-                if let Some(ref il) = line_inlay_layout {
+                let rel_col = u16_col.saturating_sub(seg.utf16_start);
+                if rel_col > rendered_utf16_cols {
+                    rendered_width + (rel_col - rendered_utf16_cols) as f32 * font.char_width
+                } else if let Some(ref il) = line_inlay_layout {
                     il.utf16_col_to_x(&line_content, u16_col, font, self.tab_size)
                 } else {
                     font.line_utf16_col_x(
@@ -9129,7 +9194,9 @@ impl View for EditorView {
                 font.line_full_width(&comp.text, self.tab_size)
             });
 
-            // 5c. Text content for this visual segment
+            // 5c. Text content for this visual segment. Like VS Code's
+            // `editor.stopRenderingLineAfter`, a very long segment draws only its first
+            // `STOP_RENDERING_LINE_AFTER_BYTES`; shaping a 1 MB line froze the app.
             if !seg_text.is_empty() {
                 let push_slice = |scene: &mut Scene,
                                   b0: usize,
@@ -9140,6 +9207,7 @@ impl View for EditorView {
                                   italic: bool,
                                   underline: bool,
                                   strikethrough: bool| {
+                    let b1 = b1.min(text_render_end);
                     if b1 <= b0
                         || !line_content.is_char_boundary(b0)
                         || !line_content.is_char_boundary(b1)
@@ -9798,7 +9866,7 @@ impl View for EditorView {
                         let line_w = line_inlay_layout
                             .as_ref()
                             .map_or_else(
-                                || font.line_full_width(&line_content, self.tab_size),
+                                || bounded_line_width(font, &line_content, self.tab_size),
                                 |il| il.total_width,
                             );
                         let bx = seg_origin_x + line_w + 3.0 * font.char_width;

@@ -610,6 +610,17 @@ pub fn render_minimap_extended(
             if !buf.copy_line_content_into(line_idx, &mut line_content) {
                 continue;
             }
+            // The minimap shows at most a couple of hundred columns. Draw only that much of a
+            // very long line, as plain blocks: tokenizing and measuring a 1 MB line on every
+            // frame froze the app.
+            let is_long_line = line_content.len() > MINIMAP_MAX_LINE_BYTES;
+            if is_long_line {
+                let mut cut = MINIMAP_MAX_LINE_BYTES;
+                while !line_content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                line_content.truncate(cut);
+            }
             if line_content.trim().is_empty() {
                 continue;
             }
@@ -638,7 +649,11 @@ pub fn render_minimap_extended(
                             ry,
                             layout.line_step.clamp(2.5, 5.0),
                             col_scale,
-                            highlighter_guard.as_mut(),
+                            if is_long_line {
+                                None
+                            } else {
+                                highlighter_guard.as_mut()
+                            },
                             theme.editor_foreground.with_alpha(0.72),
                             fm,
                             scene,
@@ -649,7 +664,7 @@ pub fn render_minimap_extended(
             }
 
             let mut drew_tokens = false;
-            if let Some(highlighter) = highlighter_guard.as_mut() {
+            if let Some(highlighter) = highlighter_guard.as_mut().filter(|_| !is_long_line) {
                 let tokens = highlighter.get_line_tokens(line_idx, &line_content);
                 if !tokens.is_empty() {
                     for span in tokens {
@@ -839,6 +854,9 @@ pub fn render_minimap_extended(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Bytes of one line the minimap draws; the rest is far past its right edge.
+const MINIMAP_MAX_LINE_BYTES: usize = 1_000;
+
 fn render_character_minimap_line(
     line_idx: usize,
     line_content: &str,

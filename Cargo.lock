@@ -4544,6 +4544,7 @@ dependencies = [
  "rustcode-platform",
  "serde",
  "serde_json",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-json",

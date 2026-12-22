@@ -4363,15 +4363,8 @@ impl WorkbenchWindow {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("untitled")
                 .to_string();
-            let existing_text = self
-                .view
-                .editor_area
-                .any_editor_for_uri(&req.uri)
-                .map(|ed| ed.text());
-            let content = existing_text
-                .unwrap_or_else(|| std::fs::read_to_string(&path).unwrap_or_default());
             let prev_focus = self.view.focused_region;
-            self.open_file(&req.uri, &title, &content, req.preview.unwrap_or(false));
+            self.open_decoded_file(&req.uri, &title, &path, req.preview.unwrap_or(false));
             if let Some(sel) = req.selection {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.set_primary_position(rustcode_editor::Position::new(
@@ -5748,21 +5741,40 @@ impl WorkbenchWindow {
             }
         }
 
+        self.open_decoded_file(&uri, &title, &cleaned, is_preview)
+    }
+
+    /// Open `path` under `uri` after decoding its bytes (BOM, UTF-8, encoding fallback).
+    ///
+    /// Never turns a failed or non-UTF-8 read into an empty buffer: binary files open in the
+    /// read-only hex viewer, unreadable files show an error and open nothing, and only a path
+    /// that doesn't exist yet opens as an empty buffer.
+    pub(crate) fn open_decoded_file(
+        &mut self,
+        uri: &str,
+        title: &str,
+        path: &Path,
+        is_preview: bool,
+    ) -> bool {
+        if self.view.editor_area.any_editor_for_uri(uri).is_some() {
+            self.open_file(uri, title, "", is_preview);
+            return true;
+        }
         let auto_guess = self
             .config
-            .get_for_resource::<bool>("files.autoGuessEncoding", Some(&cleaned))
+            .get_for_resource::<bool>("files.autoGuessEncoding", Some(path))
             .unwrap_or(false);
-        match TextDocument::open_or_binary_sync(&self.file_system, &cleaned, None, auto_guess) {
+        match TextDocument::open_or_binary_sync(&self.file_system, path, None, auto_guess) {
             Ok(decoded_doc) => {
                 if decoded_doc.is_binary {
-                    self.open_binary_document_viewer(&uri, &title, decoded_doc, is_preview);
+                    self.open_binary_document_viewer(uri, title, decoded_doc, is_preview);
                     return true;
                 }
                 let content = decoded_doc.text();
                 let encoding = decoded_doc.encoding();
                 let meta = decoded_doc.metadata.clone();
-                self.open_file(&uri, &title, &content, is_preview);
-                self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
+                self.open_file(uri, title, &content, is_preview);
+                self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
                     if let Some(doc) = &ed.document {
                         let mut d = doc.write();
                         d.encoding = encoding;
@@ -5770,17 +5782,26 @@ impl WorkbenchWindow {
                             d.metadata = Some(m);
                             d.is_dirty = false;
                             d.saved_version_id = d.version_id;
+                            d.saved_alternative_version_id = d.alternative_version_id;
                         }
                     }
                 });
                 self.sync_live_status_bar_items();
                 true
             }
-            Err(_) => {
-                let content =
-                    rustcode_platform::workspace_fs::read_to_string(&cleaned).unwrap_or_default();
-                self.open_file(&uri, &title, &content, is_preview);
-                rustcode_platform::workspace_fs::exists(&cleaned)
+            Err(rustcode_platform::fs::FileSystemError::NotFound(_)) => {
+                self.open_file(uri, title, "", is_preview);
+                false
+            }
+            Err(e) => {
+                self.view.notifications.push_builtin_toast(
+                    "builtin:openFileFailed",
+                    rustcode_ext_host::window::NotificationSeverity::Error,
+                    &format!("Unable to open '{title}': {e}"),
+                    None,
+                    &[],
+                );
+                false
             }
         }
     }
@@ -9526,15 +9547,10 @@ impl WorkbenchWindow {
                     .find_open_tab_uri_for_path(&path)
                     .unwrap_or_else(|| rustcode_platform::path_to_file_uri(&path));
                 let title = path.file_name().map_or("untitled", |n| n.to_str().unwrap_or(""));
-                let content = if self.view.editor_area.any_editor_for_uri(&uri).is_some() {
-                    String::new()
-                } else {
-                    std::fs::read_to_string(&path).unwrap_or_default()
-                };
                 // Already open in the view, so this must not pin a preview tab. Opening
                 // by keyboard does pin; `open_file` never demotes a pinned tab.
                 let is_preview = !matches!(event, InputEvent::KeyDown(_));
-                self.open_file(&uri, title, &content, is_preview);
+                self.open_decoded_file(&uri, title, &path, is_preview);
                 if keep_sidebar_focus {
                     self.view.focused_region =
                         crate::workbench_view::FocusedRegion::Sidebar;
@@ -9556,12 +9572,7 @@ impl WorkbenchWindow {
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("untitled");
-                let content = if self.view.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                    String::new()
-                } else {
-                    std::fs::read_to_string(&path).unwrap_or_default()
-                };
-                self.open_file(&target_uri, title, &content, true);
+                self.open_decoded_file(&target_uri, title, &path, true);
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.jump_to_position_and_unfold(Position::new(line, column));
                     if let Some(diags) = self
@@ -13632,6 +13643,69 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyCode, KeyEvent, MockRenderSurface};
+
+    /// Hand-test bug C1: non-UTF-8 and binary files must never open as an empty buffer, and
+    /// editing + saving a Latin-1 file must keep every byte the user did not touch.
+    #[test]
+    fn test_open_non_utf8_and_binary_files_never_empty_and_save_keeps_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let latin1 = dir.path().join("latin1-crlf.txt");
+        let latin1_bytes: Vec<u8> = b"caf\xe9\r\nna\xefve\r\n".to_vec();
+        std::fs::write(&latin1, &latin1_bytes).unwrap();
+        let utf16 = dir.path().join("utf16.txt");
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for u in "hello UTF-16".encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&utf16, &utf16_bytes).unwrap();
+        let png = dir.path().join("pic.png");
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+        std::fs::write(&png, &png_bytes).unwrap();
+
+        // Through the view (Explorer, search results, Quick Open...).
+        let mut window = WorkbenchWindow::default();
+        let utf16_uri = rustcode_platform::path_to_file_uri(&utf16);
+        assert!(window.view.open_path_in_editor(&utf16_uri, "utf16.txt", &utf16, false));
+        let ed = window.view.editor_area.any_editor_for_uri(&utf16_uri).unwrap();
+        assert_eq!(ed.text(), "hello UTF-16");
+        assert_eq!(
+            ed.document.as_ref().unwrap().read().encoding(),
+            rustcode_editor::TextEncoding::Utf16Le
+        );
+
+        let png_uri = rustcode_platform::path_to_file_uri(&png);
+        assert!(window.view.open_path_in_editor(&png_uri, "pic.png", &png, false));
+        let doc = window.view.editor_area.any_editor_for_uri(&png_uri).unwrap();
+        let doc = doc.document.as_ref().unwrap().read();
+        assert!(doc.is_binary && doc.is_read_only);
+        drop(doc);
+
+        // Through the window (open file, show document, jump to diagnostic...).
+        assert!(window.open_path(&latin1, false));
+        let latin1_uri = rustcode_platform::path_to_file_uri(&latin1);
+        let text = window
+            .view
+            .editor_area
+            .any_editor_for_uri(&latin1_uri)
+            .unwrap()
+            .text();
+        assert!(text.starts_with("caf\u{e9}"), "opened as {text:?}");
+        window
+            .view
+            .editor_area
+            .for_each_editor_for_uri_mut(&latin1_uri, |ed| {
+                if let Some(doc) = &ed.document {
+                    let mut d = doc.write();
+                    let len = d.buffer.read().len();
+                    d.buffer.write().insert(len, "a");
+                    d.mark_edited();
+                }
+            });
+        assert!(window.save_active_file());
+        let mut expected = latin1_bytes.clone();
+        expected.push(b'a');
+        assert_eq!(std::fs::read(&latin1).unwrap(), expected);
+    }
 
     #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {

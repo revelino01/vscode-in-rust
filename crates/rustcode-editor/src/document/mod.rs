@@ -556,10 +556,15 @@ impl TextEncoding {
             return Ok((text.to_string(), TextEncoding::Utf8));
         }
 
-        // 7. When `files.autoGuessEncoding` is false, decode lossily as UTF-8 (VS Code default).
+        // 7. When `files.autoGuessEncoding` is false, fall back to Windows-1252 rather than a
+        // lossy UTF-8 decode. Every byte maps to one char and back, so editing and saving a
+        // Latin-1 (or any other non-UTF-8) file never rewrites bytes the user did not touch.
+        // The status bar shows the encoding and "Reopen with Encoding" can pick another.
         if !auto_guess_encoding {
-            let (cow, _) = UTF_8.decode_without_bom_handling(bytes);
-            return Ok((cow.into_owned(), TextEncoding::Utf8));
+            let (cow, _) = TextEncoding::Windows1252
+                .to_encoding_rs()
+                .decode_without_bom_handling(bytes);
+            return Ok((cow.into_owned(), TextEncoding::Windows1252));
         }
 
         // 8. `files.autoGuessEncoding` heuristic across CJK and single-byte encodings
@@ -1893,6 +1898,34 @@ mod tests {
     }
 
     #[test]
+    fn test_non_utf8_bytes_round_trip_without_auto_guess() {
+        // Hand-test bug C1: a Latin-1 CRLF file must not open empty or lose bytes on save.
+        let latin1: Vec<u8> = b"caf\xe9 na\xefve\r\n\xa9 2026\r\n".to_vec();
+        let (text, enc) = TextEncoding::decode_with_options(&latin1, None, false).unwrap();
+        assert!(!text.is_empty());
+        assert!(text.contains("caf\u{e9}"));
+        assert_eq!(enc.encode(&text), latin1);
+
+        let every_byte: Vec<u8> = (1u8..=255).collect();
+        let (text, enc) = TextEncoding::decode_with_options(&every_byte, None, false).unwrap();
+        assert_eq!(enc.encode(&text), every_byte);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latin1-crlf.txt");
+        std::fs::write(&path, &latin1).unwrap();
+        let fs = FileSystemService::new();
+        let mut doc = TextDocument::open_or_binary_sync(&fs, &path, None, false).unwrap();
+        assert!(!doc.is_binary);
+        let len = doc.buffer.read().len();
+        doc.buffer.write().insert(len, "a");
+        doc.mark_edited();
+        doc.save_sync(&fs).unwrap();
+        let mut expected = latin1.clone();
+        expected.push(b'a');
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[test]
     fn test_document_bomless_utf16_and_auto_guess_encoding() {
         // 1. BOM-less UTF-16 LE & BE detection
         let src = "fn main() {\n    println!(\"hello world\");\n}\n";
@@ -1938,10 +1971,11 @@ mod tests {
         assert_eq!(enc_koi, TextEncoding::Koi8R);
         assert_eq!(dec_koi, ru);
 
-        // When auto_guess == false, non-UTF8 bytes decode lossily as UTF-8 (VS Code default)
-        let (_, enc_no_guess) =
+        // When auto_guess == false, non-UTF8 bytes fall back to lossless Windows-1252.
+        let (dec_no_guess, enc_no_guess) =
             TextEncoding::decode_with_options(&w1251_bytes, None, false).unwrap();
-        assert_eq!(enc_no_guess, TextEncoding::Utf8);
+        assert_eq!(enc_no_guess, TextEncoding::Windows1252);
+        assert_eq!(TextEncoding::Windows1252.encode(&dec_no_guess), w1251_bytes);
     }
 
     #[test]

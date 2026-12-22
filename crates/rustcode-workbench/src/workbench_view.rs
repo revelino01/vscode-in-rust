@@ -216,6 +216,38 @@ impl Default for WorkbenchView {
 }
 
 impl WorkbenchView {
+    /// Open `path` in the editor area through the encoding-aware loader, so a non-UTF-8 or
+    /// binary file never opens as an empty buffer that a save would write over the file.
+    pub(crate) fn open_path_in_editor(
+        &mut self,
+        uri: &str,
+        title: &str,
+        path: &std::path::Path,
+        is_preview: bool,
+    ) -> bool {
+        let auto_guess = self
+            .cached_config
+            .as_ref()
+            .and_then(|c| c.get_for_resource::<bool>("files.autoGuessEncoding", Some(path)))
+            .unwrap_or(false);
+        match self
+            .editor_area
+            .open_file_from_disk(uri, title, path, is_preview, auto_guess)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                self.notifications.push_builtin_toast(
+                    "builtin:openFileFailed",
+                    rustcode_ext_host::window::NotificationSeverity::Error,
+                    &format!("Unable to open '{title}': {e}"),
+                    None,
+                    &[],
+                );
+                false
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let mut status_bar = StatusBarView::default();
         status_bar.model.set_item(StatusBarItem {
@@ -1204,12 +1236,7 @@ impl WorkbenchView {
                 let title = path
                     .file_name()
                     .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                    String::new()
-                } else {
-                    std::fs::read_to_string(&path).unwrap_or_default()
-                };
-                self.editor_area.open_file(&target_uri, title, &content, true);
+                self.open_path_in_editor(&target_uri, title, &path, true);
                 if let Some(active_editor) = self.editor_area.active_editor_mut() {
                     active_editor.jump_to_position_and_unfold(rustcode_editor::Position::new(
                         line.saturating_sub(1),
@@ -1476,15 +1503,8 @@ impl WorkbenchView {
                     let title = path
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                        String::new()
-                    } else {
-                        std::fs::read_to_string(&path).unwrap_or_default()
-                    };
-                    crate::window::report_slow("open: read file", started);
-                    let started = std::time::Instant::now();
-                    self.editor_area.open_file(&target_uri, title, &content, true);
-                    crate::window::report_slow("open: create editor", started);
+                    self.open_path_in_editor(&target_uri, title, &path, true);
+                    crate::window::report_slow("open: read file and create editor", started);
                     let started = std::time::Instant::now();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     crate::window::report_slow("open: breadcrumbs", started);
@@ -1498,8 +1518,7 @@ impl WorkbenchView {
                     let title = path
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path).unwrap_or_default();
-                    self.editor_area.open_file(&target_uri, title, &content, false);
+                    self.open_path_in_editor(&target_uri, title, &path, false);
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     self.last_action =
                         Some(WorkbenchAction::ExplorerAction(ExplorerAction::CreateFile(path)));
@@ -1602,13 +1621,7 @@ impl WorkbenchView {
                         let title = path
                             .file_name()
                             .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                        let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some()
-                        {
-                            String::new()
-                        } else {
-                            std::fs::read_to_string(&path).unwrap_or_default()
-                        };
-                        self.editor_area.open_file(&target_uri, title, &content, false);
+                        self.open_path_in_editor(&target_uri, title, &path, false);
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                         self.focused_region = FocusedRegion::Editor;
                         self.last_action = Some(WorkbenchAction::OpenFile(path));
@@ -1939,12 +1952,7 @@ impl WorkbenchView {
                             .find_open_tab_uri_for_path(&path)
                             .unwrap_or_else(|| uri.clone())
                     };
-                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                        String::new()
-                    } else {
-                        std::fs::read_to_string(&path).unwrap_or_default()
-                    };
-                    self.editor_area.open_file(&target_uri, title, &content, true);
+                    self.open_path_in_editor(&target_uri, title, &path, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.jump_to_position_and_unfold(position);
                         if let Some(file_diags) = self.problems_panel.files.get(&uri) {
@@ -1981,8 +1989,7 @@ impl WorkbenchView {
                     let title = path_buf
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                    self.editor_area.open_file(p, title, &content, true);
+                    self.open_path_in_editor(p, title, &path_buf, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.set_primary_position(rustcode_editor::Position::new(
                             (*line as usize).saturating_sub(1),
@@ -2003,8 +2010,7 @@ impl WorkbenchView {
                     let title = path_buf
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                    self.editor_area.open_file(path, title, &content, true);
+                    self.open_path_in_editor(path, title, &path_buf, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.set_primary_position(rustcode_editor::Position::new(
                             (*line as usize).saturating_sub(1),
@@ -4525,12 +4531,7 @@ impl View for WorkbenchView {
                             let title = path_clone
                                 .file_name()
                                 .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                            let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                                String::new()
-                            } else {
-                                std::fs::read_to_string(&path_clone).unwrap_or_default()
-                            };
-                            self.editor_area.open_file(&target_uri, title, &content, false);
+                            self.open_path_in_editor(&target_uri, title, &path_clone, false);
                             if let Some(l) = line_val {
                                 let target_pos = rustcode_editor::Position::new(
                                     l.saturating_sub(1),
@@ -5392,9 +5393,7 @@ impl View for WorkbenchView {
                                     .source_path
                                     .file_name()
                                     .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                let content =
-                                    std::fs::read_to_string(&drag.source_path).unwrap_or_default();
-                                self.editor_area.open_file(&uri, title, &content, false);
+                                self.open_path_in_editor(&uri, title, &drag.source_path, false);
                                 self.focused_region = FocusedRegion::Editor;
                                 self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                                 self.last_action = Some(WorkbenchAction::OpenFile(drag.source_path));

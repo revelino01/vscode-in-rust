@@ -310,8 +310,7 @@ impl WorkbenchWindow {
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("untitled");
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            self.open_file(&uri, title, &content, false);
+            self.open_decoded_file(&uri, title, &path, false);
             true
         };
         if !opened {

@@ -5670,6 +5670,63 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    /// Open a file from disk, decoding it with BOM/UTF-8/encoding detection.
+    ///
+    /// This is the one safe way to open a file by path: it never turns a failed or non-UTF-8
+    /// read into an empty buffer (which a later save would write back over the real file).
+    /// Binary files open in the read-only hex viewer; files that can't be read at all are
+    /// reported as an error and no editor is created for them.
+    pub fn open_file_from_disk(
+        &mut self,
+        uri: &str,
+        title: &str,
+        path: &Path,
+        is_preview: bool,
+        auto_guess_encoding: bool,
+    ) -> Result<(), FileSystemError> {
+        if self.any_editor_for_uri(uri).is_some() {
+            self.open_file(uri, title, "", is_preview);
+            return Ok(());
+        }
+        let fs = FileSystemService::new();
+        let doc = match TextDocument::open_or_binary_sync(&fs, path, None, auto_guess_encoding) {
+            Ok(doc) => doc,
+            // A path that doesn't exist yet (new file, deleted on disk) opens as an empty
+            // buffer, as before. Any other read error must not.
+            Err(FileSystemError::NotFound(_)) => {
+                self.open_file(uri, title, "", is_preview);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let content = doc.text();
+        if doc.is_binary {
+            let doc_arc = Arc::new(RwLock::new(doc));
+            self.open_file(uri, title, &content, is_preview);
+            self.for_each_editor_for_uri_mut(uri, |ed| {
+                ed.set_document(Arc::clone(&doc_arc));
+                ed.set_read_only(true);
+            });
+            return Ok(());
+        }
+        let encoding = doc.encoding();
+        let meta = doc.metadata.clone();
+        self.open_file(uri, title, &content, is_preview);
+        self.for_each_editor_for_uri_mut(uri, |ed| {
+            if let Some(d) = &ed.document {
+                let mut d = d.write();
+                d.encoding = encoding;
+                if let Some(m) = meta.clone() {
+                    d.metadata = Some(m);
+                    d.is_dirty = false;
+                    d.saved_version_id = d.version_id;
+                    d.saved_alternative_version_id = d.alternative_version_id;
+                }
+            }
+        });
+        Ok(())
+    }
+
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
         let is_preview = is_preview && self.preview_enabled;
         if Self::is_notebook_uri(uri) {

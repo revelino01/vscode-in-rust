@@ -757,6 +757,16 @@ impl FindReplaceWidget {
             }
         }
 
+        // `Ctrl+Alt+Enter` (`Cmd+Alt+Enter` on macOS) is Replace All, as in VS Code, from
+        // either input while the replace row is shown.
+        if key.key == KeyCode::Enter && ctrl_or_meta && key.modifiers.alt {
+            if self.show_replace {
+                self.push_replace_history();
+                outcome.action = Some(FindReplaceAction::ReplaceAll);
+            }
+            return outcome;
+        }
+
         // Multiline newline insertion (`Ctrl+Enter`)
         if key.key == KeyCode::Enter && ctrl_or_meta && !key.modifiers.alt {
             let changed = self.insert_into_active("\n");
@@ -2542,6 +2552,22 @@ mod tests {
         };
         let sel_all = widget.handle_key_event(&KeyEvent::new(KeyCode::Enter, alt));
         assert_eq!(sel_all.action, Some(FindReplaceAction::SelectAllMatches));
+
+        // Hand-test bug E1: Ctrl+Alt+Enter is Replace All; Enter in the replace box replaces one.
+        widget.show_replace = true;
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        for focus in [FindReplaceFocus::FindInput, FindReplaceFocus::ReplaceInput] {
+            widget.focus = focus;
+            let all = widget.handle_key_event(&KeyEvent::new(KeyCode::Enter, ctrl_alt));
+            assert_eq!(all.action, Some(FindReplaceAction::ReplaceAll));
+        }
+        widget.focus = FindReplaceFocus::ReplaceInput;
+        let one = widget.handle_key_event(&KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+        assert_eq!(one.action, Some(FindReplaceAction::ReplaceOne));
     }
 
     #[test]

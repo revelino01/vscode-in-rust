@@ -5813,10 +5813,15 @@ impl WorkbenchWindow {
                     );
                     return false;
                 }
-                rustcode_platform::trust::UntrustedFileDecision::PromptUser => {
+                // VS Code asks only when a folder is open: files opened into an empty window
+                // just open.
+                rustcode_platform::trust::UntrustedFileDecision::PromptUser
+                    if !self.view.workspace.folders().is_empty() =>
+                {
                     self.prompt_untrusted_file_open(cleaned, is_preview);
                     return false;
                 }
+                rustcode_platform::trust::UntrustedFileDecision::PromptUser => {}
                 rustcode_platform::trust::UntrustedFileDecision::AllowTrusted
                 | rustcode_platform::trust::UntrustedFileDecision::AllowUntrusted => {}
             }
@@ -14213,6 +14218,13 @@ mod tests {
         assert_eq!(window.pending_restricted_file_opens.len(), 1);
         let other_uri = rustcode_platform::path_to_file_uri(&other);
         assert!(window.view.editor_area.any_editor_for_uri(&other_uri).is_none());
+
+        // With no folder open there is no trusted folder to be outside of: the file just opens.
+        let mut empty = WorkbenchWindow::default()
+            .with_trust_service(WorkspaceTrustService::in_memory());
+        assert!(empty.open_path(&other, false));
+        assert!(!empty.view.notifications.has_modal());
+        assert!(empty.view.editor_area.any_editor_for_uri(&other_uri).is_some());
     }
 
     #[test]

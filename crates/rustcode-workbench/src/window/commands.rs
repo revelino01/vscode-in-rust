@@ -483,13 +483,14 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.action.selectTheme" => {
-                let items = self
-                    .theme
-                    .registered_theme_names()
-                    .into_iter()
-                    .map(|name| json!({ "label": name }))
-                    .collect();
+                let names = self.theme.registered_theme_names();
+                let current = self.theme.current().name.clone();
+                let current_index = names.iter().position(|name| *name == current);
+                let items = names.into_iter().map(|name| json!({ "label": name })).collect();
                 self.show_pick(COLOR_THEME_PICK, "Select Color Theme", items);
+                if let Some(index) = current_index {
+                    self.view.prompt_overlay.set_quick_pick_active_item(index);
+                }
                 self.view.prompt_overlay.watch_selection();
             }
             "workbench.action.selectIconTheme" => {
@@ -1184,6 +1185,27 @@ mod tests {
         assert_eq!(window.theme.current().name, "Default Light Modern");
         window.cancel_color_theme_preview();
         assert_eq!(window.theme.current().name, configured);
+    }
+
+    #[test]
+    fn theme_picker_opens_on_the_current_theme() {
+        let mut window = WorkbenchWindow::default();
+        window.sync_configuration();
+        window.preview_color_theme(&json!({ "label": "Default Light Modern" }));
+        assert!(window.handle_workbench_command("workbench.action.selectTheme"));
+        let prompt = window.view.prompt_overlay.active_prompt().expect("theme picker open");
+        let crate::notifications::ActivePromptKind::QuickPick {
+            items,
+            filtered_indices,
+            selected_index,
+            ..
+        } = prompt.kind
+        else {
+            panic!("expected a quick pick");
+        };
+        let active = &items[filtered_indices[selected_index]];
+        assert_eq!(active["label"], "Default Light Modern");
+        assert_eq!(window.view.prompt_overlay.scroll_offset(), selected_index);
     }
 
     #[test]

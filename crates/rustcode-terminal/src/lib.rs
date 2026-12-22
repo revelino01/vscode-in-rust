@@ -282,6 +282,13 @@ fn build_shell_command(shell_prog: &str, trimmed: &str) -> Command {
             command.arg("-c").arg(trimmed);
         }
     }
+    // The app has no console of its own on Windows; keep the shell from opening one.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
 }
 

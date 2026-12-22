@@ -783,7 +783,14 @@ impl ScmView {
         if !hash.is_empty() && !hash.starts_with('-') {
             if let Some(backend) = &self.git_backend {
                 let root = backend.root();
-                if let Ok(output) = std::process::Command::new(&self.git_binary)
+                let mut diff_tree = std::process::Command::new(&self.git_binary);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    diff_tree.creation_flags(CREATE_NO_WINDOW);
+                }
+                if let Ok(output) = diff_tree
                     .arg("-C")
                     .arg(root)
                     .args([

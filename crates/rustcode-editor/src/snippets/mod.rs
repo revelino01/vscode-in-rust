@@ -186,7 +186,10 @@ fn parse_tzif_offset(bytes: &[u8], now_secs: i64) -> Option<i32> {
 
 #[cfg(windows)]
 fn detect_windows_local_offset_minutes() -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "query",
             r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",

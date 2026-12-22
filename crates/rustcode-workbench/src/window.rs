@@ -15565,6 +15565,69 @@ mod tests {
     }
 
     #[test]
+    fn test_goto_line_previews_while_typing_and_escape_restores() {
+        let keybindings = KeybindingService::new();
+        keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/linux.json"))
+            .unwrap();
+        let mut window = WorkbenchWindow::new(
+            ThemeService::new(),
+            keybindings,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let content: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        window.open_file("file:///long.txt", "long.txt", &content, false);
+        let mut surface = MockRenderSurface::new(1024.0, 768.0);
+        let _ = window.render(&mut surface);
+        let editor = |w: &WorkbenchWindow| {
+            let ed = w.view.editor_area.active_editor().unwrap();
+            (ed.scroll_top, ed.primary_position())
+        };
+        let (top_before, cursor_before) = editor(&window);
+        let ctrl_g = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('g'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let type_text = |w: &mut WorkbenchWindow, text: &str| {
+            for ch in text.chars() {
+                w.dispatch_event(
+                    &InputEvent::KeyDown(
+                        KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                    ),
+                    bounds,
+                );
+            }
+        };
+
+        window.dispatch_event(&ctrl_g, bounds);
+        assert!(window.view.is_command_palette_open);
+        type_text(&mut window, "200");
+        let (top, cursor) = editor(&window);
+        assert!(top > 150.0 && top < 200.0, "line 200 is scrolled into the middle, top {top}");
+        assert_eq!(cursor, cursor_before, "the preview does not move the cursor");
+
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!window.view.is_command_palette_open);
+        assert_eq!(editor(&window), (top_before, cursor_before));
+
+        window.dispatch_event(&ctrl_g, bounds);
+        type_text(&mut window, "120");
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(editor(&window).1, rustcode_editor::Position::new(119, 0));
+    }
+
+    #[test]
     fn test_window_m2_find_replace_and_quickinput_goto_line_symbol() {
         let theme = ThemeService::new();
         let keybindings = KeybindingService::new();

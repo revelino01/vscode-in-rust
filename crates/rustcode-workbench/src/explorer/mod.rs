@@ -254,6 +254,81 @@ fn git_color(status: GitStatusKind, theme: &WorkbenchThemeStyles) -> Rgba {
     }
 }
 
+/// Folders that usually hold packages or build output, often thousands of entries.
+/// They are shown like any folder but listed one level at a time, when opened.
+const LAZY_FOLDER_NAMES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "bower_components",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".gradle",
+];
+
+/// Whether `path` is, or is inside, a folder that is listed only when opened.
+fn lists_lazily(path: &Path, root: &Path) -> bool {
+    rustcode_platform::path_strip_prefix(path, root).is_some_and(|relative| {
+        relative
+            .components()
+            .any(|part| LAZY_FOLDER_NAMES.contains(&part.as_os_str().to_string_lossy().as_ref()))
+    })
+}
+
+/// The `.gitignore` rules of `dir`, when the listing shows it has one.
+fn gitignore_for_dir(dir: &Path, has_file: bool) -> Option<ignore::gitignore::Gitignore> {
+    if !has_file {
+        return None;
+    }
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    let _ = builder.add(dir.join(".gitignore"));
+    builder.build().ok().filter(|gi| !gi.is_empty())
+}
+
+/// Whether the innermost rule that matches `path` ignores it, as git decides.
+fn ignored_by(rules: &[ignore::gitignore::Gitignore], path: &Path, is_dir: bool) -> bool {
+    for gi in rules.iter().rev() {
+        let found = gi.matched(path, is_dir);
+        if found.is_ignore() {
+            return true;
+        }
+        if found.is_whitelist() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Add to `out` every loaded entry under `node` that git ignores. An ignored folder is
+/// added on its own; what it holds counts as ignored with it.
+fn collect_git_ignored(
+    node: &FileTreeNode,
+    rules: &mut Vec<ignore::gitignore::Gitignore>,
+    out: &mut HashSet<PathBuf>,
+) {
+    let Some(children) = &node.children else {
+        return;
+    };
+    let has_gitignore = children
+        .iter()
+        .any(|child| !child.is_dir && child.name == ".gitignore");
+    let pushed = gitignore_for_dir(&node.path, has_gitignore).map(|gi| rules.push(gi));
+    for child in children {
+        if child.name == ".git" {
+            continue;
+        }
+        if ignored_by(rules, &child.path, child.is_dir) {
+            out.insert(child.path.clone());
+        } else if child.is_dir {
+            collect_git_ignored(child, rules, out);
+        }
+    }
+    if pushed.is_some() {
+        rules.pop();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileTreeNode {
     pub path: PathBuf,
@@ -479,10 +554,6 @@ impl FileTreeNode {
                 let mut children = Vec::new();
                 for entry in entries {
                     let p = entry.path;
-                    let name = entry.name;
-                    if crate::search::engine::is_ignored_directory(&name) {
-                        continue;
-                    }
                     if !exclude_patterns.is_empty()
                         && path_matches_any_glob(&p, &roots, exclude_patterns)
                     {
@@ -494,6 +565,12 @@ impl FileTreeNode {
                         broken.is_symlink = true;
                         broken.is_broken_symlink = true;
                         children.push(broken);
+                    } else if (entry.kind == workspace_fs::WorkspaceEntryKind::Directory
+                        || (child_sym && workspace_fs::is_dir(&p)))
+                        && lists_lazily(&p, root_path)
+                    {
+                        // Listed when opened; see `FileExplorer::load_lazy_children`.
+                        children.push(Self::new_dir(p));
                     } else if entry.kind == workspace_fs::WorkspaceEntryKind::Directory
                         || (child_sym && workspace_fs::is_dir(&p))
                     {
@@ -595,6 +672,9 @@ pub struct FileExplorer {
     pub exclude_patterns: Vec<String>,
     /// Active `explorer.sortOrder`.
     pub sort_order: ExplorerSortOrder,
+    /// Loaded entries that git ignores, drawn dimmed. Entries inside an ignored folder
+    /// are not listed; see [`FileExplorer::is_git_ignored`].
+    pub git_ignored: HashSet<PathBuf>,
 }
 
 impl Default for FileExplorer {
@@ -613,11 +693,65 @@ impl FileExplorer {
             selection_anchor: None,
             exclude_patterns: Vec::new(),
             sort_order: ExplorerSortOrder::Default,
+            git_ignored: HashSet::new(),
         }
     }
 
     pub fn set_roots(&mut self, roots: Vec<FileTreeNode>) {
         self.roots = roots;
+        self.load_expanded_lazy_folders();
+        self.refresh_git_ignored();
+    }
+
+    /// List the open folders that are listed only when opened, after a rescan dropped them.
+    fn load_expanded_lazy_folders(&mut self) {
+        for path in self.expanded_folder_paths() {
+            self.load_lazy_children(&path);
+        }
+    }
+
+    /// Whether git ignores `path`, or a folder that holds it.
+    pub fn is_git_ignored(&self, path: &Path) -> bool {
+        !self.git_ignored.is_empty()
+            && self
+                .git_ignored
+                .iter()
+                .any(|ignored| rustcode_platform::path_starts_with(path, ignored))
+    }
+
+    /// Work out again which loaded entries git ignores, from the `.gitignore` files of each
+    /// root's repository and `.git/info/exclude`.
+    pub fn refresh_git_ignored(&mut self) {
+        let mut ignored = HashSet::new();
+        for root in &self.roots {
+            if workspace_fs::is_mounted_path(&root.path) {
+                continue;
+            }
+            let Some(repo) = root.path.ancestors().find(|dir| dir.join(".git").exists()) else {
+                continue;
+            };
+            let mut rules = Vec::new();
+            let mut exclude = ignore::gitignore::GitignoreBuilder::new(repo);
+            let _ = exclude.add(repo.join(".git").join("info").join("exclude"));
+            if let Ok(gi) = exclude.build() {
+                rules.push(gi);
+            }
+            // Folders between the repository and the root keep their own rules.
+            let between: Vec<&Path> = root
+                .path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| rustcode_platform::path_starts_with(dir, repo))
+                .collect();
+            for dir in between.into_iter().rev() {
+                let has_file = dir.join(".gitignore").is_file();
+                if let Some(gi) = gitignore_for_dir(dir, has_file) {
+                    rules.push(gi);
+                }
+            }
+            collect_git_ignored(root, &mut rules, &mut ignored);
+        }
+        self.git_ignored = ignored;
     }
 
     pub fn add_root(&mut self, root: FileTreeNode) {
@@ -809,26 +943,19 @@ impl FileExplorer {
     /// folders where an entry came or went. A full rescan of a large project takes seconds.
     pub fn sync_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         let mut stale: HashSet<PathBuf> = HashSet::new();
+        let mut rules_changed = false;
         let root_refs: Vec<PathBuf> = self.roots.iter().map(|r| r.path.clone()).collect();
         for path in paths {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
             };
-            let hidden = self
-                .roots
-                .iter()
-                .find_map(|root| path.strip_prefix(&root.path).ok())
-                .is_some_and(|relative| {
-                    relative.components().any(|part| {
-                        crate::search::engine::is_ignored_directory(
-                            &part.as_os_str().to_string_lossy(),
-                        )
-                    })
-                });
+            if name == ".gitignore" {
+                rules_changed = true;
+            }
             let root_slices: Vec<&Path> = root_refs.iter().map(PathBuf::as_path).collect();
             let excluded = !self.exclude_patterns.is_empty()
                 && path_matches_any_glob(path, &root_slices, &self.exclude_patterns);
-            if hidden || excluded || stale.contains(parent) {
+            if excluded || stale.contains(parent) {
                 continue;
             }
             let Some(folder) = self.find_dir_mut(parent) else {
@@ -854,6 +981,10 @@ impl FileExplorer {
             if let Some(folder) = self.find_dir_mut(&dir) {
                 reload_children_with_options(folder, &root_path, &excludes, sort_order);
             }
+            rules_changed = true;
+        }
+        if rules_changed {
+            self.refresh_git_ignored();
         }
     }
 
@@ -882,27 +1013,81 @@ impl FileExplorer {
         }
     }
 
-    /// Load children of a remote directory that was beyond the eager depth.
-    fn load_lazy_children(&mut self, target: &Path) {
-        if !workspace_fs::is_mounted_path(target) {
-            return;
+    /// Open folders, parents first, so a saved session can bring them back.
+    pub fn expanded_folder_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.expanded_paths.iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
+    /// Open the folders of a saved session that still exist on disk.
+    pub fn restore_expanded_folders(&mut self, paths: &[PathBuf]) {
+        let mut sorted = paths.to_vec();
+        sorted.sort_by_key(|p| p.components().count());
+        for path in sorted {
+            if workspace_fs::is_dir(&path) && !self.expanded_paths.contains(&path) {
+                self.expanded_paths.insert(path.clone());
+                self.load_lazy_children(&path);
+            }
         }
-        fn visit(node: &mut FileTreeNode, target: &Path) -> bool {
+    }
+
+    /// Load the children of a folder that was not listed up front: one beyond the eager
+    /// depth of a remote folder, or a package or build folder (see [`LAZY_FOLDER_NAMES`]).
+    fn load_lazy_children(&mut self, target: &Path) {
+        struct Listing<'a> {
+            root: &'a Path,
+            excludes: &'a [String],
+            sort_order: ExplorerSortOrder,
+        }
+        fn visit(node: &mut FileTreeNode, target: &Path, listing: &Listing<'_>) -> Option<bool> {
             if rustcode_platform::paths_equivalent(&node.path, target) {
-                if node.is_dir && node.children.as_ref().is_some_and(|c| c.is_empty()) {
-                    let loaded = FileTreeNode::from_path_with_depth(node.path.clone(), 0, 15);
-                    node.children = loaded.children;
+                if !node.is_dir || !node.children.as_ref().is_some_and(|c| c.is_empty()) {
+                    return Some(false);
                 }
-                return true;
+                let loaded = if workspace_fs::is_mounted_path(target) {
+                    FileTreeNode::from_path_with_depth(node.path.clone(), 0, 15)
+                } else {
+                    FileTreeNode::from_path_with_options(
+                        node.path.clone(),
+                        listing.root,
+                        0,
+                        15,
+                        listing.excludes,
+                        listing.sort_order,
+                        &mut HashSet::new(),
+                    )
+                };
+                let found = loaded.children.as_ref().is_some_and(|c| !c.is_empty());
+                node.children = loaded.children;
+                return Some(found);
+            }
+            if !rustcode_platform::path_starts_with(target, &node.path) {
+                return None;
             }
             node.children
-                .as_mut()
-                .is_some_and(|children| children.iter_mut().any(|c| visit(c, target)))
+                .as_mut()?
+                .iter_mut()
+                .find_map(|c| visit(c, target, listing))
         }
+        let excludes = std::mem::take(&mut self.exclude_patterns);
+        let sort_order = self.sort_order;
+        let mut loaded = false;
         for root in &mut self.roots {
-            if visit(root, target) {
+            let root_path = root.path.clone();
+            let listing = Listing {
+                root: &root_path,
+                excludes: &excludes,
+                sort_order,
+            };
+            if let Some(found) = visit(root, target, &listing) {
+                loaded = found;
                 break;
             }
+        }
+        self.exclude_patterns = excludes;
+        if loaded {
+            self.refresh_git_ignored();
         }
     }
 
@@ -1675,6 +1860,8 @@ pub struct FileExplorerView {
     pub file_nesting: NestingPatterns,
     /// Copied or cut entries; `true` means cut.
     clipboard: Option<(Vec<PathBuf>, bool)>,
+    /// File chosen with "Select for Compare", waiting for "Compare with Selected".
+    pub compare_source: Option<PathBuf>,
     /// Open editors, set while the workbench renders.
     pub open_editors: RwLock<Vec<OpenEditorEntry>>,
     pub show_open_editors: bool,
@@ -1733,6 +1920,7 @@ impl FileExplorerView {
             sticky_scroll_max: 7,
             file_nesting: Vec::new(),
             clipboard: None,
+            compare_source: None,
             open_editors: RwLock::new(Vec::new()),
             show_open_editors: false,
             open_editors_collapsed: false,
@@ -1857,6 +2045,7 @@ impl FileExplorerView {
             for comp in comps.iter().take(comps.len().saturating_sub(1)) {
                 cur.push(comp.as_os_str());
                 self.model.expanded_paths.insert(cur.clone());
+                self.model.load_lazy_children(&cur);
             }
         }
         self.model.select_single(path.to_path_buf());
@@ -2124,7 +2313,13 @@ impl FileExplorerView {
         }
     }
 
-    fn resolve_target_dir(&self) -> Option<PathBuf> {
+    /// Whether Cut or Copy left entries to paste.
+    pub fn can_paste(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// The selected folder, or the folder of the selected file (the workspace root otherwise).
+    pub(crate) fn resolve_target_dir(&self) -> Option<PathBuf> {
         if let Some(sel) = &self.model.selected_path {
             let is_dir = self
                 .model
@@ -2269,7 +2464,7 @@ impl FileExplorerView {
         }
         let existing_name = node_display_name(&target_path);
         self.inline_input_state.reset_to_end(&existing_name);
-        self.inline_input_state.select_all(&existing_name);
+        select_rename_stem(&mut self.inline_input_state, &existing_name, target_path.is_dir());
         self.input_mode = ExplorerInputMode::Rename {
             target_path,
             buffer: existing_name,
@@ -3468,7 +3663,7 @@ impl FileExplorerView {
                     let mut dlg = AccessibleNode::new(
                         "explorer.confirmDelete",
                         AccessibleRole::Dialog,
-                        format!("Confirm delete {}", name),
+                        delete_prompt_text(&name, self.enable_trash),
                         cr,
                     );
                     if let Some(dr) = layout.confirm_delete_btn_rect {
@@ -3897,7 +4092,7 @@ impl View for FileExplorerView {
                                 .with_border(theme.editor_error_foreground, 1.0),
                         );
                         let name = node_display_name(target_path);
-                        let prompt = format!("Confirm delete {}?", name);
+                        let prompt = delete_prompt_text(&name, self.enable_trash);
                         let px = (cr.min_x() + 6.0).min(cr.max_x());
                         let py = cr.min_y() + 2.0;
                         let pr = Rect::from_xywh(
@@ -4115,8 +4310,12 @@ impl View for FileExplorerView {
                 theme.editor_error_foreground
             } else if diag.warnings > 0 {
                 theme.editor_warning_foreground
+            } else if let Some(status) = decoration {
+                git_color(status, theme)
+            } else if self.model.is_git_ignored(&row.path) {
+                theme.git.ignored
             } else {
-                decoration.map_or(theme.sidebar_fg, |status| git_color(status, theme))
+                theme.sidebar_fg
             };
             let mut right_badge_x = row_rect.max_x() - 18.0;
             if let Some(status) = decoration {
@@ -4880,7 +5079,11 @@ impl View for FileExplorerView {
                                     ..
                                 } => {
                                     if *select_all {
-                                        self.inline_input_state.select_all(buffer);
+                                        select_rename_stem(
+                                            &mut self.inline_input_state,
+                                            buffer,
+                                            false,
+                                        );
                                         *select_all = false;
                                     }
                                     if let Some(chunk) = nul_chunk {
@@ -5090,7 +5293,7 @@ impl View for FileExplorerView {
                         if rows[idx].is_dir {
                             if !rows[idx].is_expanded {
                                 let p = rows[idx].path.clone();
-                                self.model.expanded_paths.insert(p.clone());
+                                self.model.toggle_expanded(&p);
                                 self.last_action = Some(ExplorerAction::ToggleDir(p));
                             } else if idx + 1 < rows.len() && rows[idx + 1].depth > rows[idx].depth
                             {
@@ -5192,7 +5395,7 @@ impl View for FileExplorerView {
                         ..
                     } => {
                         if *select_all {
-                            self.inline_input_state.select_all(buffer);
+                            select_rename_stem(&mut self.inline_input_state, buffer, false);
                             *select_all = false;
                         }
                         if has_nul {
@@ -5256,6 +5459,31 @@ fn insert_inline_chunk_preserving_nul(state: &mut TextInputState, buffer: &mut S
         if state.cursor(buffer) >= prev {
             break;
         }
+    }
+}
+
+/// Select the name without its extension, as VS Code does on rename: `zz.ts` selects `zz`,
+/// so typing `y` gives `y.ts`. Folders and dotfiles like `.gitignore` select everything.
+fn select_rename_stem(state: &mut crate::text_input::TextInputState, name: &str, is_dir: bool) {
+    let stem_end = if is_dir {
+        name.len()
+    } else {
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => dot,
+            _ => name.len(),
+        }
+    };
+    state.select_range(name, 0, stem_end);
+}
+
+/// Delete prompt that says what will happen, as VS Code does (hand-test note F6): with the
+/// trash on, the file can be restored; otherwise it is gone for good.
+fn delete_prompt_text(name: &str, uses_trash: bool) -> String {
+    if uses_trash {
+        let bin = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+        format!("Delete '{name}'? You can restore it from the {bin}.")
+    } else {
+        format!("Delete '{name}' permanently? This can't be undone.")
     }
 }
 
@@ -5607,7 +5835,8 @@ mod tests {
         );
         assert!(!view.is_input_active());
 
-        // 3. F2 Rename beta.rs -> gamma.rs (select_all replaces existing name on first char)
+        // 3. F2 Rename beta.rs -> gamma.rs. Like VS Code only the stem `beta` is selected, so
+        // typing `gamma` keeps the extension (hand-test note F4).
         view.model.selected_path = Some(temp_dir.join("beta.rs"));
         assert_eq!(
             view.handle_event(
@@ -5616,7 +5845,7 @@ mod tests {
             ),
             EventResult::Consumed
         );
-        for ch in "gamma.rs".chars() {
+        for ch in "gamma".chars() {
             view.handle_event(
                 &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
                 bounds,
@@ -5645,7 +5874,8 @@ mod tests {
         let mut confirm_scene = Scene::new();
         view.render(bounds, &theme, &font, &mut confirm_scene);
         assert!(confirm_scene.contains_text("Delete"));
-        assert!(confirm_scene.contains_text("Confirm"));
+        // The prompt says what happens (hand-test note F6).
+        assert!(confirm_scene.contains_text("restore it from the"));
 
         view.handle_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
@@ -6080,6 +6310,78 @@ mod tests {
             .glyph_runs()
             .iter()
             .any(|r| r.text.contains("main.rs") && r.color == theme.git.modified));
+    }
+
+    #[test]
+    fn test_explorer_shows_build_and_editor_folders_and_hides_only_files_exclude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        for dir in [".git", ".vscode", "target/debug", "node_modules/pkg", "src"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join(".vscode").join("settings.json"), "{}").unwrap();
+        std::fs::write(root.join("target").join("debug").join("app"), "bin").unwrap();
+        std::fs::write(root.join("Thumbs.db"), "").unwrap();
+
+        let cfg = ConfigurationService::new();
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(root.clone())];
+        model.apply_files_exclude_from_config(&cfg);
+        model.expanded_paths.insert(root.clone());
+
+        let names: Vec<String> = model.roots[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names, vec![".vscode", "node_modules", "src", "target"]);
+
+        // Build output is listed when opened, one level at a time.
+        let target = root.join("target");
+        assert!(model.find_node(&target).unwrap().children.as_ref().unwrap().is_empty());
+        model.toggle_expanded(&target);
+        let debug = model.find_node(&target.join("debug")).unwrap();
+        assert!(debug.is_dir);
+        assert!(debug.children.as_ref().unwrap().is_empty());
+        model.toggle_expanded(&target.join("debug"));
+        assert!(model.find_node(&target.join("debug").join("app")).is_some());
+
+        // A rescan keeps open build folders listed.
+        model.refresh_from_disk();
+        assert!(model.find_node(&target.join("debug").join("app")).is_some());
+    }
+
+    #[test]
+    fn test_explorer_marks_git_ignored_entries_for_dimming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("big").join("inner")).unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join(".gitignore"), "big/\n*.log\n").unwrap();
+        std::fs::write(root.join("web").join(".gitignore"), "!keep.log\n").unwrap();
+        std::fs::write(root.join("run.log"), "").unwrap();
+        std::fs::write(root.join("web").join("keep.log"), "").unwrap();
+        std::fs::write(root.join("web").join("drop.log"), "").unwrap();
+        std::fs::write(root.join("main.rs"), "").unwrap();
+
+        let mut model = FileExplorer::new();
+        model.set_roots(vec![FileTreeNode::from_path(root.clone())]);
+
+        assert!(model.is_git_ignored(&root.join("big")));
+        assert!(model.is_git_ignored(&root.join("big").join("inner")));
+        assert!(model.is_git_ignored(&root.join("run.log")));
+        assert!(model.is_git_ignored(&root.join("web").join("drop.log")));
+        assert!(!model.is_git_ignored(&root.join("web").join("keep.log")));
+        assert!(!model.is_git_ignored(&root.join("main.rs")));
+        assert!(!model.is_git_ignored(&root.join("web")));
+
+        // Outside a repository nothing is dimmed.
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        model.refresh_git_ignored();
+        assert!(!model.is_git_ignored(&root.join("big")));
     }
 
     #[test]

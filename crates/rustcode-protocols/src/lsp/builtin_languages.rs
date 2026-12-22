@@ -444,6 +444,12 @@ impl BuiltinLanguageService {
         self.formatting_for_text(language_id, &text, options)
     }
 
+    /// Languages the built-in service can format (VS Code ships its own formatters
+    /// for these through the bundled language features extensions).
+    pub fn supports_formatting(language_id: &str) -> bool {
+        matches!(language_id, "json" | "jsonc")
+    }
+
     pub fn formatting_for_text(
         &self,
         language_id: &str,
@@ -881,17 +887,21 @@ pub fn format_json_document(
         text.to_string()
     };
 
-    let Ok(val) = serde_json::from_str::<Value>(&parse_src) else {
+    // Only format documents that parse, but format from the source tokens rather than the
+    // parsed value: re-printing a `serde_json::Value` sorts object keys and drops comments,
+    // number spellings and duplicate keys. Like VS Code, only whitespace changes.
+    if serde_json::from_str::<serde::de::IgnoredAny>(&parse_src).is_err() {
         return Vec::new();
-    };
+    }
 
     let indent_unit = if options.insert_spaces {
         " ".repeat(options.tab_size.max(1) as usize)
     } else {
         "\t".to_string()
     };
-    let mut formatted = String::new();
-    format_json_value(&val, &indent_unit, 0, &mut formatted);
+    let Some(mut formatted) = format_json_tokens(text, &indent_unit) else {
+        return Vec::new();
+    };
     if options.insert_final_newline.unwrap_or(true) {
         formatted.push('\n');
     }
@@ -907,56 +917,171 @@ pub fn format_json_document(
     )]
 }
 
-fn format_json_value(val: &Value, indent: &str, level: usize, out: &mut String) {
-    match val {
-        Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonTok<'a> {
+    Open(char),
+    Close(char),
+    Comma,
+    Colon,
+    LineComment(&'a str),
+    BlockComment(&'a str),
+    Value(&'a str),
+}
+
+/// Split JSON/JSONC source into tokens, each tagged with whether a line break preceded it.
+fn scan_json_tokens(text: &str) -> Option<Vec<(JsonTok<'_>, bool)>> {
+    let bytes = text.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    let mut newline_before = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'\n' => {
+                newline_before = true;
+                i += 1;
             }
-            out.push_str("{\n");
-            for (i, (k, v)) in map.iter().enumerate() {
-                for _ in 0..=level {
-                    out.push_str(indent);
+            b'{' | b'[' => {
+                toks.push((JsonTok::Open(c as char), newline_before));
+                i += 1;
+            }
+            b'}' | b']' => {
+                toks.push((JsonTok::Close(c as char), newline_before));
+                i += 1;
+            }
+            b',' => {
+                toks.push((JsonTok::Comma, newline_before));
+                i += 1;
+            }
+            b':' => {
+                toks.push((JsonTok::Colon, newline_before));
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+                toks.push((JsonTok::LineComment(text[i..end].trim_end()), newline_before));
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = text[i + 2..].find("*/").map(|n| i + 2 + n + 2)?;
+                toks.push((JsonTok::BlockComment(&text[i..end]), newline_before));
+                i = end;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j)? {
+                        b'\\' => j += 2,
+                        b'"' => break,
+                        _ => j += 1,
+                    }
                 }
-                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k)));
-                out.push_str(": ");
-                format_json_value(v, indent, level + 1, out);
-                if i + 1 < map.len() {
-                    out.push(',');
+                toks.push((JsonTok::Value(&text[i..=j]), newline_before));
+                i = j + 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"'
+                    )
+                    && !(bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')))
+                {
+                    i += 1;
                 }
-                out.push('\n');
+                toks.push((JsonTok::Value(&text[start..i]), newline_before));
             }
-            for _ in 0..level {
-                out.push_str(indent);
-            }
-            out.push('}');
         }
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push_str("[\n");
-            for (i, item) in arr.iter().enumerate() {
-                for _ in 0..=level {
-                    out.push_str(indent);
-                }
-                format_json_value(item, indent, level + 1, out);
-                if i + 1 < arr.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            for _ in 0..level {
-                out.push_str(indent);
-            }
-            out.push(']');
-        }
-        other => {
-            out.push_str(&serde_json::to_string(other).unwrap_or_default());
+        if !matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            newline_before = false;
         }
     }
+    Some(toks)
+}
+
+/// Re-indent JSON/JSONC source, changing whitespace only: keys keep their order, and
+/// comments, number spellings, string escapes and duplicate keys are kept as written.
+fn format_json_tokens(text: &str, indent: &str) -> Option<String> {
+    let toks = scan_json_tokens(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    let mut level: usize = 0;
+    let mut need_newline = false;
+    let mut prev: Option<JsonTok<'_>> = None;
+    let newline = |out: &mut String, level: usize| {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('\n');
+        for _ in 0..level {
+            out.push_str(indent);
+        }
+    };
+    let mut idx = 0;
+    while idx < toks.len() {
+        let (tok, nl_before) = toks[idx];
+        let after_comment = matches!(
+            prev,
+            Some(JsonTok::LineComment(_)) | Some(JsonTok::BlockComment(_))
+        );
+        match tok {
+            JsonTok::LineComment(c) | JsonTok::BlockComment(c) => {
+                // A comment keeps its place: on its own line if it had one, otherwise
+                // trailing the token before it (`"a": 1, // note`).
+                let is_line = matches!(tok, JsonTok::LineComment(_));
+                if out.is_empty() {
+                    need_newline = is_line;
+                } else if nl_before {
+                    newline(&mut out, level);
+                    need_newline = is_line;
+                } else {
+                    out.push(' ');
+                    need_newline |= is_line;
+                }
+                out.push_str(c);
+            }
+            JsonTok::Close(c) => {
+                level = level.saturating_sub(1);
+                if matches!(prev, Some(JsonTok::Open(_))) {
+                    out.push(c);
+                } else {
+                    newline(&mut out, level);
+                    out.push(c);
+                }
+                need_newline = false;
+            }
+            _ => {
+                if need_newline || (after_comment && nl_before) {
+                    newline(&mut out, level);
+                } else if after_comment && !matches!(tok, JsonTok::Comma) {
+                    out.push(' ');
+                }
+                need_newline = false;
+                match tok {
+                    JsonTok::Open(c) => {
+                        out.push(c);
+                        level += 1;
+                        need_newline =
+                            !matches!(toks.get(idx + 1), Some((JsonTok::Close(_), _)));
+                    }
+                    JsonTok::Comma => {
+                        out.push(',');
+                        need_newline = true;
+                    }
+                    JsonTok::Colon => out.push_str(": "),
+                    JsonTok::Value(v) => out.push_str(v),
+                    _ => {}
+                }
+            }
+        }
+        prev = Some(tok);
+        idx += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
 }
 
 fn json_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
@@ -1873,11 +1998,23 @@ fn css_diagnostics(text: &str) -> Vec<LspDiagnostic> {
     balance_brace_diagnostics(text, "rustcode-css")
 }
 
-/// Extracts `#hex` and `rgb()`/`rgba()` colors from CSS/HTML text.
+/// Extracts `#hex` and `rgb()`/`rgba()` colors from CSS/HTML text. Ranges use UTF-16
+/// columns, as LSP positions do. A `#` must follow a property value or attribute
+/// (`:`, `=` or `(` earlier on the line), so id selectors such as `#add` are not colours.
 pub fn css_extract_colors(text: &str) -> Vec<ColorInformation> {
     let mut colors = Vec::new();
     for (line_idx, line) in text.lines().enumerate() {
         let bytes = line.as_bytes();
+        let utf16_col = |byte: usize| line[..byte].encode_utf16().count() as u32;
+        let mut push = |start: usize, end: usize, color: LspColor| {
+            colors.push(ColorInformation {
+                range: LspRange::new(
+                    LspPosition::new(line_idx as u32, utf16_col(start)),
+                    LspPosition::new(line_idx as u32, utf16_col(end)),
+                ),
+                color,
+            });
+        };
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'#' {
@@ -1886,28 +2023,20 @@ pub fn css_extract_colors(text: &str) -> Vec<ColorInformation> {
                 while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                     i += 1;
                 }
-                let hex = &line[start + 1..i];
-                if let Some(color) = parse_hex_color(hex) {
-                    colors.push(ColorInformation {
-                        range: LspRange::new(
-                            LspPosition::new(line_idx as u32, start as u32),
-                            LspPosition::new(line_idx as u32, i as u32),
-                        ),
-                        color,
-                    });
+                let ends_word = i >= bytes.len()
+                    || !(bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'));
+                let in_value = line[..start].contains([':', '=', '(']);
+                if ends_word && in_value {
+                    if let Some(color) = parse_hex_color(&line[start + 1..i]) {
+                        push(start, i, color);
+                    }
                 }
-            } else if line[i..].starts_with("rgb(") || line[i..].starts_with("rgba(") {
+            } else if bytes[i..].starts_with(b"rgb(") || bytes[i..].starts_with(b"rgba(") {
                 let start = i;
                 if let Some(rel_close) = line[i..].find(')') {
                     let end = i + rel_close + 1;
                     if let Some(color) = parse_rgb_color(&line[start..end]) {
-                        colors.push(ColorInformation {
-                            range: LspRange::new(
-                                LspPosition::new(line_idx as u32, start as u32),
-                                LspPosition::new(line_idx as u32, end as u32),
-                            ),
-                            color,
-                        });
+                        push(start, end, color);
                     }
                     i = end;
                 } else {
@@ -2349,9 +2478,131 @@ fn js_ts_diagnostics(text: &str) -> Vec<LspDiagnostic> {
     diags
 }
 
-fn js_ts_completions(text: &str, _position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
+/// Members offered after `name.` for a few standard globals.
+const JS_GLOBAL_MEMBERS: &[(&str, &[&str])] = &[
+    ("console", &["log", "info", "warn", "error", "debug", "table", "time", "timeEnd", "trace", "assert", "group", "groupEnd", "dir", "count", "clear"]),
+    ("Math", &["abs", "ceil", "floor", "round", "trunc", "sign", "max", "min", "pow", "sqrt", "cbrt", "random", "sin", "cos", "tan", "atan2", "log", "log2", "log10", "exp", "hypot", "PI", "E"]),
+    ("JSON", &["parse", "stringify"]),
+    ("Object", &["keys", "values", "entries", "assign", "freeze", "fromEntries", "create", "defineProperty", "getPrototypeOf", "hasOwn", "is"]),
+    ("Array", &["from", "isArray", "of"]),
+    ("Promise", &["all", "allSettled", "any", "race", "resolve", "reject"]),
+    ("Number", &["isFinite", "isInteger", "isNaN", "parseFloat", "parseInt", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "EPSILON"]),
+    ("String", &["fromCharCode", "fromCodePoint", "raw"]),
+    ("document", &["getElementById", "querySelector", "querySelectorAll", "createElement", "addEventListener", "body", "head", "title"]),
+    ("window", &["addEventListener", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "location", "localStorage", "fetch", "innerWidth", "innerHeight"]),
+];
+
+/// The identifier before `.` when the cursor is completing a member (`obj.` or `obj.pa`).
+fn js_member_access_object(line_before: &str) -> Option<&str> {
+    let trimmed = line_before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+    let before_dot = trimmed.strip_suffix('.')?;
+    let start = before_dot
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .map_or(0, |i| i + 1);
+    let name = &before_dot[start..];
+    // `a.b.` and calls like `f().` aren't resolved here.
+    if name.is_empty() || before_dot[..start].ends_with('.') {
+        return Some("");
+    }
+    Some(name)
+}
+
+/// Top-level keys of `const|let|var name = { ... }` in `text`, in source order.
+fn js_object_literal_keys(text: &str, name: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for kw in ["const ", "let ", "var "] {
+        let needle = format!("{kw}{name}");
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(&needle) {
+            let at = from + rel + needle.len();
+            from = at;
+            let rest = text[at..].trim_start();
+            let Some(rest) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let Some(body) = rest.trim_start().strip_prefix('{') else {
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut token = String::new();
+            let mut in_str: Option<char> = None;
+            let mut in_value = false;
+            for c in body.chars() {
+                if let Some(q) = in_str {
+                    if c == q {
+                        in_str = None;
+                    } else if depth == 1 {
+                        token.push(c);
+                    }
+                    continue;
+                }
+                match c {
+                    '"' | '\'' | '`' => in_str = Some(c),
+                    '{' | '[' | '(' => depth += 1,
+                    '}' | ']' | ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    ':' if depth == 1 && !in_value => {
+                        let key = token.trim().to_string();
+                        if !key.is_empty() && !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                        token.clear();
+                        in_value = true;
+                    }
+                    ',' if depth == 1 => {
+                        // Shorthand `{ a, b }`.
+                        let key = token.trim().to_string();
+                        let was_value = std::mem::take(&mut in_value);
+                        if !was_value
+                            && !key.is_empty()
+                            && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                            && !keys.contains(&key)
+                        {
+                            keys.push(key);
+                        }
+                        token.clear();
+                    }
+                    _ if depth == 1 => token.push(c),
+                    _ => {}
+                }
+            }
+            if !keys.is_empty() {
+                return keys;
+            }
+        }
+    }
+    keys
+}
+
+fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+
+    // After `obj.`, offer only that object's members, never global names (hand-test note
+    // L1: wrong suggestions are worse than none).
+    let line = text.lines().nth(position.line as usize).unwrap_or("");
+    let cut = line.floor_char_boundary_compat((position.character as usize).min(line.len()));
+    if let Some(object) = js_member_access_object(&line[..cut]) {
+        if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| *g == object) {
+            for &m in *members {
+                let kind = if m.chars().next().is_some_and(char::is_uppercase) {
+                    CompletionItemKind::Constant
+                } else {
+                    CompletionItemKind::Method
+                };
+                items.push(LspCompletionItem::new(m).with_kind(kind));
+            }
+        } else if !object.is_empty() {
+            for key in js_object_literal_keys(text, object) {
+                items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+            }
+        }
+        return items;
+    }
 
     for sym in js_ts_symbols("", text) {
         if seen.insert(sym.name.clone()) {
@@ -2591,5 +2842,95 @@ impl FloorCharBoundaryCompat for str {
             i -= 1;
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod css_color_tests {
+    use super::*;
+
+    #[test]
+    fn colors_are_found_in_values_with_utf16_columns() {
+        let text = "/* café */ a { color: #ff6600; }\n#add { b: rgb(0, 128, 255) }\nx { content: \"é\"; c: #abc }\n";
+        let colors = css_extract_colors(text);
+        let ranges: Vec<(u32, u32, u32)> = colors
+            .iter()
+            .map(|c| (c.range.start.line, c.range.start.character, c.range.end.character))
+            .collect();
+        // `#add` is a selector, not a colour; the `é` before `#abc` counts as one column.
+        assert_eq!(ranges, vec![(0, 22, 29), (1, 10, 26), (2, 21, 25)]);
+        assert!((colors[0].color.red - 1.0).abs() < 1e-9);
+        assert!((colors[0].color.green - 0.4).abs() < 1e-9);
+        assert!((colors[1].color.blue - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod json_format_tests {
+    use super::*;
+
+    fn fmt(text: &str, jsonc: bool) -> String {
+        let options = FormattingOptions::new(2, true);
+        let edits = format_json_document(text, jsonc, &options);
+        match edits.into_iter().next() {
+            Some(e) => e.new_text,
+            None => text.to_string(),
+        }
+    }
+
+    /// Hand-test bug C5: Format Document must never reorder keys.
+    #[test]
+    fn json_format_keeps_key_order_numbers_and_duplicates() {
+        let out = fmt(r#"{"b":1,"a":[1,2,{"c":true}],"needle":"needle"}"#, false);
+        assert_eq!(
+            out,
+            "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2,\n    {\n      \"c\": true\n    }\n  ],\n  \"needle\": \"needle\"\n}\n"
+        );
+        let out = fmt(r#"{"z":1.50,"z":1e3,"e":"a\"b","x":{},"y":[]}"#, false);
+        assert_eq!(
+            out,
+            "{\n  \"z\": 1.50,\n  \"z\": 1e3,\n  \"e\": \"a\\\"b\",\n  \"x\": {},\n  \"y\": []\n}\n"
+        );
+    }
+
+    #[test]
+    fn jsonc_format_keeps_comments_in_place() {
+        let src = "{\n// lead\n\"b\": 1, // trailing\n   /* block */ \"a\": [1,2,]}";
+        assert_eq!(
+            fmt(src, true),
+            "{\n  // lead\n  \"b\": 1, // trailing\n  /* block */ \"a\": [\n    1,\n    2,\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn json_format_leaves_invalid_and_formatted_text_alone() {
+        let options = FormattingOptions::new(2, true);
+        assert!(format_json_document("{\"a\": ", false, &options).is_empty());
+        assert!(format_json_document("{\n  \"a\": 1\n}\n", false, &options).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod js_completion_tests {
+    use super::*;
+
+    fn labels(text: &str, line: u32, ch: u32) -> Vec<String> {
+        js_ts_completions(text, LspPosition::new(line, ch), false)
+            .into_iter()
+            .map(|i| i.label)
+            .collect()
+    }
+
+    /// Hand-test note L1: `obj.` offers the object's keys, not `Array, JSON, Map, Math...`.
+    #[test]
+    fn js_member_completion_after_dot() {
+        let src = "const obj = { one: 1, two: { x: 2 }, \"three\": [3, 4] };\nobj.";
+        assert_eq!(labels(src, 1, 4), vec!["one", "two", "three"]);
+        assert_eq!(labels("const obj = { a: 1 };\nobj.a", 1, 5), vec!["a"]);
+        assert!(labels("Math.", 0, 5).contains(&"floor".to_string()));
+        assert!(labels("unknown.", 0, 8).is_empty());
+        assert!(labels("a.b.", 0, 4).is_empty());
+        // Outside member access, globals and local symbols are still offered.
+        assert!(labels("function add() {}\nad", 1, 2).contains(&"add".to_string()));
     }
 }

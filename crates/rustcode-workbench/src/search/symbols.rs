@@ -628,9 +628,146 @@ fn make_symbol(
     }
 }
 
+/// The last line (inclusive) of each symbol's body, in the order of `symbols`.
+///
+/// The extractors above only know the line a symbol is declared on. Breadcrumbs need the
+/// whole range, as VS Code's document symbols give it, so that a line after a class or
+/// function is not shown as inside it. Python bodies end where indentation returns to the
+/// symbol's level; other languages end at the brace that closes the first block.
+pub fn document_symbol_end_lines(
+    content: &str,
+    file_path: &Path,
+    symbols: &[SymbolInformation],
+) -> Vec<usize> {
+    let lines: Vec<&str> = content.lines().collect();
+    let is_python = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+    symbols
+        .iter()
+        .map(|sym| {
+            let start = sym.location.range.start.line as usize;
+            if start >= lines.len() {
+                start
+            } else if is_python {
+                indented_block_end(&lines, start)
+            } else {
+                braced_block_end(&lines, start)
+            }
+        })
+        .collect()
+}
+
+fn indent_width(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| c.is_whitespace())
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn indented_block_end(lines: &[&str], start: usize) -> usize {
+    let base = indent_width(lines[start]);
+    let mut end = start;
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // A closing bracket at the def's level still belongs to a multi-line signature.
+        if indent_width(line) <= base && !trimmed.starts_with([')', ']', '}']) {
+            break;
+        }
+        end = idx;
+    }
+    end
+}
+
+fn braced_block_end(lines: &[&str], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut opened = false;
+    for (idx, line) in lines.iter().enumerate().skip(start) {
+        let mut chars = line.chars().peekable();
+        let mut in_string: Option<char> = None;
+        while let Some(c) = chars.next() {
+            if let Some(quote) = in_string {
+                if c == '\\' {
+                    chars.next();
+                } else if c == quote {
+                    in_string = None;
+                }
+                continue;
+            }
+            match c {
+                '/' if chars.peek() == Some(&'/') => break,
+                '"' | '`' => in_string = Some(c),
+                // Character literals such as '{'; a Rust lifetime like 'a is left alone.
+                '\'' => {
+                    let rest: Vec<char> = chars.clone().take(12).collect();
+                    let literal_len = match rest.as_slice() {
+                        // '\u{7b}'
+                        ['\\', 'u', '{', tail @ ..] => tail
+                            .iter()
+                            .position(|&c| c == '}')
+                            .filter(|&p| tail.get(p + 1) == Some(&'\''))
+                            .map(|p| p + 5),
+                        // '\'' or '\n'
+                        ['\\', _, '\'', ..] => Some(3),
+                        // '{'
+                        [_, '\'', ..] => Some(2),
+                        _ => None,
+                    };
+                    for _ in 0..literal_len.unwrap_or(0) {
+                        chars.next();
+                    }
+                }
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if opened && depth == 0 {
+                        return idx;
+                    }
+                }
+                ';' if !opened && depth == 0 => return idx,
+                _ => {}
+            }
+        }
+    }
+    if opened {
+        lines.len().saturating_sub(1)
+    } else {
+        start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_document_symbol_end_lines_follow_indentation_and_braces() {
+        let py = "class Counter:\n    def bump(self):\n        self.n += 1\n\n    def reset(self):\n        self.n = 0\n\n\ndef main():\n    c = Counter()\n\nprint(1)\n";
+        let path = Path::new("/w/app.py");
+        let syms = search_document_symbols(py, path);
+        let ends = document_symbol_end_lines(py, path, &syms);
+        let by_name: Vec<(&str, usize)> =
+            syms.iter().map(|s| s.name.as_str()).zip(ends).collect();
+        assert_eq!(
+            by_name,
+            vec![("Counter", 5), ("bump", 2), ("reset", 5), ("main", 9)]
+        );
+
+        let rs = "fn a() {\n    let s = \"}\";\n    let c = '{';\n    let q = '\\'';\n    let u = '\\u{7b}';\n}\n\nstruct Unit;\nfn b<'x>(v: &'x str) {\n}\n";
+        let path = Path::new("/w/lib.rs");
+        let syms = search_document_symbols(rs, path);
+        let ends = document_symbol_end_lines(rs, path, &syms);
+        let by_name: Vec<(&str, usize)> =
+            syms.iter().map(|s| s.name.as_str()).zip(ends).collect();
+        assert_eq!(by_name, vec![("a", 5), ("Unit", 7), ("b", 9)]);
+    }
 
     #[test]
     fn test_rust_symbol_extraction() {

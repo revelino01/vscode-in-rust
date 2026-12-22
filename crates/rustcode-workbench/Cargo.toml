@@ -42,5 +42,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+png = "0.18"
 tempfile = { workspace = true }
 

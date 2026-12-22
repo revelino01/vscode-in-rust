@@ -575,7 +575,25 @@ fn dispatch_run(mut opts: CliOptions) -> ExitCode {
     }
 }
 
+/// Starting RustCode from Explorer or a shortcut gives it a console of its own, which shows as
+/// an extra Terminal icon on the taskbar. Let that console go at once. A console shared with the
+/// terminal that started RustCode stays, so `--help`, `--version`, `--status` and the exit code
+/// still work there (a GUI-subsystem build would return to the prompt straight away).
+#[cfg(all(windows, not(debug_assertions), feature = "desktop"))]
+fn release_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer is valid for `pids.len()` entries; FreeConsole takes no arguments.
+    unsafe {
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions), feature = "desktop"))]
+    release_own_console();
     // A staged update relaunches the new binary in apply mode (see updater::spawn_apply_helper).
     if let Some(code) = rustcode_app::updater::run_apply_helper_if_requested() {
         return ExitCode::from(u8::try_from(code).unwrap_or(1));

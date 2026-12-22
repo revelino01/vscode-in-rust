@@ -105,12 +105,23 @@ fn git_cli_backend_real_repo_and_status_bar() {
     ws.write_file("notes with spaces.txt", "hello git\n");
     window.view.refresh_scm().unwrap();
 
-    assert_eq!(window.view.scm_view.repo.changes.len(), 1);
+    // Untracked files are listed in Changes, as with VS Code's default `git.untrackedChanges`.
+    let changes: Vec<_> = window
+        .view
+        .scm_view
+        .repo
+        .changes
+        .iter()
+        .map(|e| (e.path.clone(), e.status))
+        .collect();
     assert_eq!(
-        window.view.scm_view.repo.changes[0].status,
-        GitStatusKind::Modified
+        changes,
+        vec![
+            (PathBuf::from("notes with spaces.txt"), GitStatusKind::Untracked),
+            (PathBuf::from("src/lib.rs"), GitStatusKind::Modified),
+        ]
     );
-    assert_eq!(window.view.scm_view.repo.untracked.len(), 1);
+    assert!(window.view.scm_view.repo.untracked.is_empty());
 
     // Stage -> Unstage -> Diff -> Show HEAD -> StageAll -> Commit
     let backend = GitCliBackend::new(ws.path().to_path_buf());
@@ -837,6 +848,7 @@ fn lsp_widgets_semantic_tokens_and_hierarchy_views() {
         padding_left: false,
         padding_right: false,
         tooltip: None,
+        color_swatch: None,
     }]);
     ed.set_code_lenses(vec![EditorCodeLens {
         line: 0,

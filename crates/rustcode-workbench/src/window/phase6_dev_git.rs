@@ -62,6 +62,9 @@ pub(super) const DEBUG_INLINE_VALUES_DECORATION_KEY: &str = "debug.inlineValues"
 /// Dedicated decoration key for LSP `textDocument/documentHighlight` occurrences.
 pub(super) const LSP_DOCUMENT_HIGHLIGHTS_DECORATION_KEY: &str = "lsp.documentHighlights";
 
+/// Id of RustCode's own Output channel.
+pub(crate) const MAIN_OUTPUT_CHANNEL_ID: &str = "rustcode.main";
+
 /// Server -> Client LSP events queued from background JSON-RPC callbacks onto the UI thread.
 pub(super) enum PendingLspServerEvent {
     ApplyEdit {
@@ -86,6 +89,11 @@ pub(super) enum PendingLspServerEvent {
     Stderr {
         language_id: String,
         line: String,
+    },
+    /// A language server is starting, started, or failed to start.
+    Lifecycle {
+        language_id: String,
+        message: String,
     },
     Refresh {
         language_id: String,
@@ -380,6 +388,15 @@ impl WorkbenchWindow {
         });
 
         let queue_stderr = Arc::clone(&self.pending_lsp_server_events);
+        // Lines the server wrote before these handlers were wired (startup errors).
+        queue_stderr
+            .lock()
+            .extend(client.recent_stderr().into_iter().map(|line| {
+                PendingLspServerEvent::Stderr {
+                    language_id: lang.clone(),
+                    line,
+                }
+            }));
         let lang_err = lang;
         client.on_stderr(move |line| {
             queue_stderr.lock().push(PendingLspServerEvent::Stderr {
@@ -387,6 +404,28 @@ impl WorkbenchWindow {
                 line: line.to_string(),
             });
         });
+    }
+
+    /// The Output channel of the language server for `language_id`, created on first use, named
+    /// like VS Code's ("Rust Language Server").
+    pub(super) fn ensure_lsp_output_channel(&mut self, language_id: &str) -> String {
+        let ch_id = format!("lsp:{language_id}");
+        let name = format!(
+            "{} Language Server",
+            crate::statusbar::pickers::language_display_name(language_id)
+        );
+        self.view.output_panel.ensure_channel(&ch_id, &name);
+        ch_id
+    }
+
+    /// Append a line to RustCode's own Output channel ("RustCode").
+    pub(super) fn log_to_main_channel(&mut self, message: &str) {
+        self.view
+            .output_panel
+            .ensure_channel(MAIN_OUTPUT_CHANNEL_ID, "RustCode");
+        self.view
+            .output_panel
+            .append_line(MAIN_OUTPUT_CHANNEL_ID, message);
     }
 
     /// Ensure every currently attached LSP client in `language_bridge.lsp_manager` has our live
@@ -501,10 +540,7 @@ impl WorkbenchWindow {
                         Some(&format!("LSP ({language_id})")),
                         &[],
                     );
-                    let ch_id = format!("lsp:{language_id}");
-                    self.view
-                        .output_panel
-                        .ensure_channel(&ch_id, &format!("LSP: {language_id}"));
+                    let ch_id = self.ensure_lsp_output_channel(&language_id);
                     self.view.output_panel.append_line(&ch_id, &message);
                 }
                 PendingLspServerEvent::LogMessage {
@@ -519,19 +555,21 @@ impl WorkbenchWindow {
                         MessageType::Log => "[Log] ",
                         MessageType::Debug => "[Debug] ",
                     };
-                    let ch_id = format!("lsp:{language_id}");
-                    self.view
-                        .output_panel
-                        .ensure_channel(&ch_id, &format!("LSP: {language_id}"));
+                    let ch_id = self.ensure_lsp_output_channel(&language_id);
                     self.view
                         .output_panel
                         .append_line(&ch_id, &format!("{prefix}{message}"));
                 }
+                PendingLspServerEvent::Lifecycle {
+                    language_id,
+                    message,
+                } => {
+                    let ch_id = self.ensure_lsp_output_channel(&language_id);
+                    self.view.output_panel.append_line(&ch_id, &message);
+                    self.log_to_main_channel(&message);
+                }
                 PendingLspServerEvent::Stderr { language_id, line } => {
-                    let ch_id = format!("lsp:{language_id}");
-                    self.view
-                        .output_panel
-                        .ensure_channel(&ch_id, &format!("LSP: {language_id}"));
+                    let ch_id = self.ensure_lsp_output_channel(&language_id);
                     self.view
                         .output_panel
                         .append_line(&ch_id, &format!("[stderr] {line}"));
@@ -745,6 +783,41 @@ impl WorkbenchWindow {
             .and_then(|b| b.lsp_manager.get_client(&lang_id))
             .is_some_and(|c| c.is_running());
         self.builtin_languages.open_document(uri, &lang_id, &text);
+
+        // Colour decorators (`editor.colorDecorators`) for CSS, SCSS, Less and HTML.
+        let decorators: Vec<(Position, [u8; 4])> = if self
+            .config
+            .get::<bool>("editor.colorDecorators")
+            .unwrap_or(true)
+        {
+            let to_byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            self.builtin_languages
+                .document_colors_for_text(&lang_id, &text)
+                .into_iter()
+                .map(|c| {
+                    (
+                        Position::new(
+                            c.range.start.line as usize,
+                            c.range.start.character as usize,
+                        ),
+                        [
+                            to_byte(c.color.red),
+                            to_byte(c.color.green),
+                            to_byte(c.color.blue),
+                            to_byte(c.color.alpha),
+                        ],
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+            if ed.color_decorators() != decorators {
+                ed.set_color_decorators(decorators.clone());
+            }
+        });
+
         if has_external_lsp {
             return;
         }
@@ -1858,19 +1931,8 @@ impl WorkbenchWindow {
                 self.start_debug_compound_sync(&name);
             }
             DebugExtendedAction::AddLaunchConfiguration => {
-                if let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) {
-                    let launch_path = root.join(".vscode").join("launch.json");
-                    if !launch_path.exists() {
-                        if let Some(parent) = launch_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(
-                            &launch_path,
-                            "{\n  \"version\": \"0.2.0\",\n  \"configurations\": []\n}\n",
-                        );
-                    }
-                    self.open_path(&launch_path, false);
-                }
+                // Same as Debug: Add Configuration: write a starter launch.json, not an empty list.
+                self.open_launch_json(true);
             }
             DebugExtendedAction::RequestCompletions { text, column } => {
                 if let (Some(client), Ok(handle)) =
@@ -3845,6 +3907,7 @@ mod tests {
             padding_left: false,
             padding_right: false,
             tooltip: Some("LSP type hint".to_string()),
+            color_swatch: None,
         };
         win.view
             .editor_area

@@ -205,6 +205,34 @@ pub fn us_key_to_scan_code(logical_key: &str) -> Option<String> {
     }
 }
 
+/// The key a US-QWERTY keyboard types `shifted` on without Shift (`~` → `` ` ``, `{` → `[`).
+fn us_unshifted_symbol(shifted: char) -> Option<char> {
+    Some(match shifted {
+        '~' => '`',
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyCombo {
     pub modifiers: Modifiers,
@@ -306,7 +334,39 @@ impl KeyCombo {
             }
             return us_key_to_scan_code(&input.key).as_deref() == Some(self.key.as_str());
         }
-        self.key.eq_ignore_ascii_case(input.key.trim())
+        let input_key = input.key.trim();
+        if self.key.eq_ignore_ascii_case(input_key) {
+            return true;
+        }
+        self.matches_shifted_symbol(input_key, scan_code)
+    }
+
+    /// With Shift held, a symbol key reports its shifted character (`~` for the backquote
+    /// key, `{` for `[`). VS Code matches shortcuts on the key itself, so `ctrl+shift+\``
+    /// must still fire when the event says `ctrl+shift+~`.
+    fn matches_shifted_symbol(&self, input_key: &str, scan_code: Option<&str>) -> bool {
+        if !self.modifiers.shift {
+            return false;
+        }
+        let mut chars = input_key.chars();
+        let (Some(pressed), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if pressed.is_alphanumeric() || pressed.is_whitespace() || pressed.is_control() {
+            return false;
+        }
+        if us_unshifted_symbol(pressed).is_some_and(|base| self.key == base.to_string()) {
+            return true;
+        }
+        // Other layouts shift the key to another character; fall back to the physical key.
+        let Some(raw_scan) = scan_code.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let binding_is_symbol = self.key.chars().count() == 1
+            && self.key.chars().all(|c| c.is_ascii_punctuation() || c.is_ascii_digit());
+        binding_is_symbol
+            && us_key_to_scan_code(&self.key)
+                .is_some_and(|binding_scan| normalize_scan_code_str(raw_scan) == Some(binding_scan))
     }
 
     pub fn to_display_string(&self) -> String {
@@ -1161,6 +1221,63 @@ mod tests {
                 prior.push((raw.when.clone(), raw.command.clone()));
             }
         }
+    }
+
+    #[test]
+    fn shift_symbol_shortcuts_match_the_unshifted_key() {
+        let win = KeybindingService::new_for_platform(KeybindingPlatform::Windows);
+        win.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/windows.json"
+        ))
+        .unwrap();
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("terminalProcessSupported", true);
+
+        // Windows reports Ctrl+Shift+` as `~`: it must still open a new terminal.
+        let tilde = KeyCombo::parse("ctrl+shift+~").unwrap();
+        assert_eq!(
+            win.handle_key_with_scan_code(&tilde, Some("Backquote"), &ctx),
+            KeyDispatchResult::Command {
+                command: "workbench.action.terminal.new".to_string(),
+                args: None
+            }
+        );
+        assert_eq!(
+            win.handle_key(&tilde, &ctx).as_deref(),
+            Some("workbench.action.terminal.new")
+        );
+        // Plain Ctrl+` still toggles the panel.
+        assert_eq!(
+            win.handle_key(&KeyCombo::parse("ctrl+`").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.terminal.toggleTerminal")
+        );
+
+        // A layout whose Shift+` types another symbol still matches by the physical key.
+        let not_sign = KeyCombo {
+            modifiers: tilde.modifiers,
+            key: "¬".to_string(),
+        };
+        assert!(KeyCombo::parse("ctrl+shift+`")
+            .unwrap()
+            .matches_input(&not_sign, Some("Backquote")));
+        let uk_shifted = KeyCombo {
+            modifiers: tilde.modifiers,
+            key: "@".to_string(),
+        };
+        assert!(KeyCombo::parse("ctrl+shift+'")
+            .unwrap()
+            .matches_input(&uk_shifted, Some("Quote")));
+
+        // Shifted letters on other layouts never jump to another letter's binding.
+        let azerty_a = KeyCombo::parse("ctrl+shift+a").unwrap();
+        assert!(!KeyCombo::parse("ctrl+shift+q")
+            .unwrap()
+            .matches_input(&azerty_a, Some("KeyQ")));
+        // Without Shift a symbol is matched as typed.
+        assert!(!KeyCombo::parse("ctrl+`")
+            .unwrap()
+            .matches_input(&KeyCombo::parse("ctrl+~").unwrap(), Some("Backquote")));
     }
 
     #[test]

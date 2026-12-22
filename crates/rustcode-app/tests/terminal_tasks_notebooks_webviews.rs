@@ -168,15 +168,33 @@ fn test_terminal_editor_tabs_events_clipboard_and_session_persistence() {
     // Verify terminal session save/reload persistence round-trip.
     let saved = window.save_terminal_sessions_for_exit().expect("save sessions");
     assert!(saved >= 1);
-    assert!(session_file.is_file());
+    // Terminals are kept per workspace, in a file beside the no-folder one.
+    let workspace_store = window
+        .view
+        .terminal_panel
+        .session_store()
+        .expect("session store")
+        .store_path()
+        .to_path_buf();
+    assert!(workspace_store.is_file());
+    assert_ne!(workspace_store, session_file);
+    assert!(workspace_store.starts_with(dir.path().join("terminal-sessions")));
     let (detached_saved, _) = window
         .save_terminal_sessions_for_reload()
         .expect("save and detach");
     assert!(detached_saved >= 1);
 
     let mut restored_window = app.create_window();
-    let restored_count = restored_window.configure_terminal_session_store(session_file, true);
+    restored_window.open_workspace(dir.path());
+    let restored_count =
+        restored_window.configure_terminal_session_store(session_file.clone(), true);
     assert!(restored_count >= 1);
+
+    // Another folder doesn't get this workspace's terminals.
+    let other = tempfile::tempdir().expect("tempdir");
+    let mut other_window = app.create_window();
+    other_window.open_workspace(other.path());
+    assert_eq!(other_window.configure_terminal_session_store(session_file, true), 0);
 }
 
 #[test]

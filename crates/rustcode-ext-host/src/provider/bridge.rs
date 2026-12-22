@@ -705,6 +705,17 @@ impl Drop for ActivationInFlightGuard {
     }
 }
 
+/// What the rename providers said about renaming at a position.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RenamePreparation {
+    /// A provider confirmed the symbol and its range.
+    Ready(PrepareRenameResult),
+    /// A provider renames but does not prepare, so the word at the cursor is used.
+    WordAtPosition,
+    /// No provider, or the provider refused: VS Code says the element can't be renamed.
+    NotRenameable,
+}
+
 pub struct LanguageFeatureBridge {
     pub provider_registry: Arc<ProviderRegistry>,
     pub rpc_bridge: Arc<RpcBridge>,
@@ -2367,6 +2378,21 @@ impl LanguageFeatureBridge {
         Vec::new()
     }
 
+    /// Whether a language server, the built-in service or an extension can format
+    /// this document. Used to tell the user when Format Document has nothing to run.
+    pub fn has_document_formatter(&self, uri: &str, language_id: &str) -> bool {
+        self.lsp_manager.has_document_formatter(language_id)
+            || !self
+                .provider_registry
+                .get_providers_for_document(
+                    ProviderType::DocumentFormatting,
+                    language_id,
+                    uri,
+                    None,
+                )
+                .is_empty()
+    }
+
     /// Request code actions from LSP or registered JS extension providers.
     pub async fn request_code_actions(
         &self,
@@ -2667,6 +2693,62 @@ impl LanguageFeatureBridge {
             }
         }
         None
+    }
+
+    /// Ask the rename providers whether the symbol at `position` can be renamed, as VS
+    /// Code does before it opens the rename box.
+    pub async fn prepare_rename(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> RenamePreparation {
+        match self.lsp_manager.rename_support(language_id) {
+            Some(true) => {
+                if let Ok(Some(res)) = self
+                    .lsp_manager
+                    .request_prepare_rename(uri, language_id, position)
+                    .await
+                {
+                    return RenamePreparation::Ready(res);
+                }
+                return RenamePreparation::NotRenameable;
+            }
+            Some(false) => return RenamePreparation::WordAtPosition,
+            None => {}
+        }
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Rename,
+            language_id,
+            uri,
+            None,
+        );
+        if js_providers.is_empty() {
+            return RenamePreparation::NotRenameable;
+        }
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.prepareRename",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
+                    std::time::Duration::from_millis(250),
+                    None,
+                )
+                .await
+            {
+                if let Ok(res) = serde_json::from_value::<PrepareRenameResult>(val) {
+                    return RenamePreparation::Ready(res);
+                }
+            }
+        }
+        // An extension provider without `prepareRename` renames the word at the cursor.
+        RenamePreparation::WordAtPosition
     }
 
     /// Request multi-file rename WorkspaceEdit from LSP or JS extension providers.

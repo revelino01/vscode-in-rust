@@ -254,6 +254,8 @@ pub(super) struct TerminalWiringState {
     send_keybindings_to_shell: bool,
     /// Cached `terminal.integrated.allowChords` (default `true`).
     allow_chords: bool,
+    /// Session store file used when no folder is open; folders get their own file beside it.
+    session_store_base: Option<PathBuf>,
 }
 
 impl Default for TerminalWiringState {
@@ -267,6 +269,7 @@ impl Default for TerminalWiringState {
             skip_shell_removals: HashSet::new(),
             send_keybindings_to_shell: false,
             allow_chords: true,
+            session_store_base: None,
         }
     }
 }
@@ -504,12 +507,11 @@ impl WorkbenchWindow {
         self.terminal_wiring.send_keybindings_to_shell
     }
 
-    /// Returns `true` if `pending` is the prefix of at least one currently active, enabled
-    /// keybinding whose command skips the terminal shell (and `allowChords` is enabled).
-    pub(super) fn terminal_chord_prefix_has_skip_shell_candidate(
-        &mut self,
-        pending: &[KeyCombo],
-    ) -> bool {
+    /// Returns `true` when the focused terminal should hold `pending` as a chord prefix
+    /// instead of sending it to the shell: `terminal.integrated.allowChords` is on and some
+    /// active keybinding continues the chord. Like VS Code, this does not depend on
+    /// `commandsToSkipShell`, so `Ctrl+K Ctrl+O` works from the terminal.
+    pub(super) fn terminal_captures_chord_prefix(&mut self, pending: &[KeyCombo]) -> bool {
         self.refresh_terminal_skip_shell_cache();
         if self.terminal_wiring.send_keybindings_to_shell || !self.terminal_wiring.allow_chords {
             return false;
@@ -538,11 +540,7 @@ impl WorkbenchWindow {
             {
                 continue;
             }
-            if self.terminal_wiring.should_skip_shell(&binding.command)
-                && self.is_command_enabled(&binding.command)
-            {
-                return true;
-            }
+            return true;
         }
         false
     }
@@ -638,18 +636,39 @@ impl WorkbenchWindow {
     }
 
     /// Configure persistent terminal session storage and optionally restore saved sessions.
+    ///
+    /// `path` is used when no folder is open. Each workspace keeps its terminals in its own
+    /// file next to it (`terminal-sessions/<hash>.json`), so one project's terminals are never
+    /// restored into another.
     pub fn configure_terminal_session_store(
         &mut self,
         path: PathBuf,
         restore_now: bool,
     ) -> usize {
-        self.view
-            .terminal_panel
-            .set_session_store(Some(TerminalSessionStore::new(path)));
+        self.terminal_wiring.session_store_base = Some(path);
+        self.retarget_terminal_session_store();
         if !restore_now {
             return 0;
         }
-        match self.view.terminal_panel.restore_sessions(true) {
+        self.restore_terminal_sessions()
+    }
+
+    /// Restore saved terminals for the open workspace. A terminal saved in a folder outside
+    /// the workspace starts in the workspace root.
+    pub fn restore_terminal_sessions(&mut self) -> usize {
+        self.retarget_terminal_session_store();
+        let roots: Vec<PathBuf> = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        match self
+            .view
+            .terminal_panel
+            .restore_sessions_in_workspace(true, &roots)
+        {
             Ok(report) => {
                 self.sync_editor_terminal_tabs();
                 self.drain_terminal_panel_events();
@@ -659,11 +678,48 @@ impl WorkbenchWindow {
         }
     }
 
+    fn workspace_terminal_session_path(&self) -> Option<PathBuf> {
+        let base = self.terminal_wiring.session_store_base.as_ref()?;
+        let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) else {
+            return Some(base.clone());
+        };
+        let key = rustcode_platform::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&root).unwrap_or(root),
+        )
+        .to_string_lossy()
+        .replace('\\', "/");
+        let key = if cfg!(windows) { key.to_lowercase() } else { key };
+        // FNV-1a: stable across Rust versions, unlike `DefaultHasher`.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let dir = base
+            .parent()
+            .map(|p| p.join("terminal-sessions"))
+            .unwrap_or_else(|| PathBuf::from("terminal-sessions"));
+        Some(dir.join(format!("{hash:016x}.json")))
+    }
+
+    fn retarget_terminal_session_store(&mut self) {
+        let Some(path) = self.workspace_terminal_session_path() else {
+            return;
+        };
+        let next = match self.view.terminal_panel.session_store() {
+            Some(store) if store.store_path() == path.as_path() => return,
+            Some(store) => store.retargeted(path),
+            None => TerminalSessionStore::new(path),
+        };
+        self.view.terminal_panel.set_session_store(Some(next));
+    }
+
     /// Persist terminal sessions cleanly on window close / application exit.
     pub fn save_terminal_sessions_for_exit(&mut self) -> Result<usize, String> {
         if self.view.terminal_panel.session_store().is_none() {
             return Ok(0);
         }
+        self.retarget_terminal_session_store();
         let res = self.view.terminal_panel.save_sessions();
         self.drain_terminal_panel_events();
         res
@@ -674,6 +730,7 @@ impl WorkbenchWindow {
         if self.view.terminal_panel.session_store().is_none() {
             return Ok((0, 0));
         }
+        self.retarget_terminal_session_store();
         let res = self.view.terminal_panel.save_and_detach_sessions();
         self.drain_terminal_panel_events();
         res
@@ -1645,13 +1702,21 @@ mod tests {
         assert_eq!(win.view.focused_region, FocusedRegion::Panel);
         assert_eq!(win.view.layout.active_sidebar_view, initial_sidebar_view);
 
-        // Chord prefix leading only to removed `toggleZenMode` clears pending chord and reaches PTY.
+        // Chord prefixes ignore `commandsToSkipShell` (only `allowChords` lets them through, as in
+        // VS Code): a prefix leading to removed `toggleZenMode` is still held, and Escape ends it
+        // without reaching the PTY.
         win.dispatch_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('e'), ctrl)),
             bounds,
         );
+        assert!(!win.keybindings.pending_chord_sequence().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
         assert!(win.keybindings.pending_chord_sequence().is_empty());
-        assert_eq!(pty.drain_input().concat(), "\x05");
+        assert!(!win.view.layout.zen_mode);
+        assert!(pty.drain_input().is_empty());
 
         // Added skip-shell commands intercept keybindings and do not leak bytes to the PTY.
         assert!(!win.tab_focus_mode);

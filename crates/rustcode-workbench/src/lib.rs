@@ -10,12 +10,14 @@
 
 pub mod activitybar;
 pub mod breadcrumbs;
+pub(crate) mod checkbox;
 pub mod context_menu;
 pub mod debug;
 pub mod editor_area;
 pub mod explorer;
 pub mod extensions_view;
 pub mod hierarchy;
+pub mod image_preview;
 pub mod keybindings_ui;
 pub mod layout;
 pub mod markdown_preview;

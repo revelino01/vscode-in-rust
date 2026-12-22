@@ -1356,13 +1356,75 @@ mod tests {
             .await
             .unwrap();
 
-        let mut tampered = vsix;
+        let mut tampered = vsix.clone();
         tampered.push(0);
-        transport.set_response(format!("{base}/files/demo.vsix"), tampered);
+        transport.set_response(format!("{base}/files/demo.vsix"), tampered.clone());
         assert!(matches!(
             installer.install_from_marketplace("acme", "demo", None).await,
             Err(MarketplaceError::SignatureInvalid(_))
         ));
+
+        // Hand-test bug C4: no publisher needs its own key. Even `strict` trusts the
+        // registry key when the marketplace itself serves it, and still rejects tampering.
+        let strict_dir = tempfile::tempdir().unwrap();
+        let strict = ExtensionInstaller::new(
+            Arc::new(MarketplaceClient::new(base, transport.clone())),
+            strict_dir.path(),
+        )
+        .with_signature_verification(
+            SignatureVerificationPolicy::Strict,
+            Arc::new(PublisherKeyring::new()),
+        );
+        assert!(matches!(
+            strict.install_from_marketplace("acme", "demo", None).await,
+            Err(MarketplaceError::SignatureInvalid(_))
+        ));
+        transport.set_response(format!("{base}/files/demo.vsix"), vsix.clone());
+        strict
+            .install_from_marketplace("acme", "demo", None)
+            .await
+            .unwrap();
+
+        // Metadata without a public key: `warn` installs like an unsigned package, `strict`
+        // refuses.
+        transport.set_response(
+            format!("{base}/acme/demo"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "demo",
+                "version": "1.0.0",
+                "files": {
+                    "download": format!("{base}/files/demo.vsix"),
+                    "signature": format!("{base}/files/demo.sigzip")
+                }
+            }))
+            .unwrap(),
+        );
+        let warn_dir = tempfile::tempdir().unwrap();
+        let warn = ExtensionInstaller::new(
+            Arc::new(MarketplaceClient::new(base, transport.clone())),
+            warn_dir.path(),
+        )
+        .with_signature_verification(
+            SignatureVerificationPolicy::Warn,
+            Arc::new(PublisherKeyring::new()),
+        );
+        warn.install_from_marketplace("acme", "demo", None)
+            .await
+            .unwrap();
+        let strict_dir2 = tempfile::tempdir().unwrap();
+        let strict2 = ExtensionInstaller::new(
+            Arc::new(MarketplaceClient::new(base, transport.clone())),
+            strict_dir2.path(),
+        )
+        .with_signature_verification(
+            SignatureVerificationPolicy::Strict,
+            Arc::new(PublisherKeyring::new()),
+        );
+        assert!(strict2
+            .install_from_marketplace("acme", "demo", None)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

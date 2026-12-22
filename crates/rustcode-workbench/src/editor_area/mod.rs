@@ -727,7 +727,7 @@ fn shorten_label_paths(entries: &[LabelPathParts], sep: char) -> Vec<String> {
 
 /// Truncate plain text (such as a folder description) with `…` to fit strictly within
 /// `max_width` pixels, returning an empty string when not even one meaningful character fits.
-fn truncate_plain_text_to_width(
+pub(crate) fn truncate_plain_text_to_width(
     text: &str,
     max_width: f32,
     font: &FontMetrics,
@@ -2282,6 +2282,8 @@ pub struct EditorAreaView {
     pub keybindings_views: HashMap<String, KeybindingsView>,
     pub extension_detail_views: HashMap<String, ExtensionDetailView>,
     pub markdown_previews: HashMap<String, MarkdownPreviewView>,
+    /// Picture previews (PNG and friends) keyed by their `file://` URI.
+    pub image_previews: HashMap<String, crate::image_preview::ImagePreview>,
     pub title_menu_anchor: Point,
     /// `(group_id, tab_index)` currently under the pointer.
     pub hovered_tab: Option<(usize, usize)>,
@@ -2362,6 +2364,7 @@ impl EditorAreaView {
             keybindings_views: HashMap::new(),
             extension_detail_views: HashMap::new(),
             markdown_previews: HashMap::new(),
+            image_previews: HashMap::new(),
             title_menu_anchor: Point::zero(),
             hovered_tab: None,
             hovered_close_button: None,
@@ -3736,11 +3739,12 @@ impl EditorAreaView {
     pub fn breadcrumbs_rect_for_group(&self, group_id: usize, bounds: Rect) -> Option<Rect> {
         let font = self.last_ui_font.read().clone();
         let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
+        // VS Code shows no breadcrumbs above the extension page.
         let has_active_tab = self
             .model
             .group_by_id(group_id)
             .and_then(|g| g.active_tab())
-            .is_some();
+            .is_some_and(|t| !t.uri.starts_with("extension-detail:"));
         if !bounds.is_finite_positive()
             || !(bounds.min_y() + tab_bar_h).is_finite()
             || !self.breadcrumbs_enabled
@@ -3988,14 +3992,21 @@ impl EditorAreaView {
 
     pub fn sync_dirty_states(&mut self) {
         let mut dirty_uris = HashSet::new();
+        // Text editors whose document reports clean, e.g. after undo returned to the
+        // saved text. Their tab must lose the unsaved dot too.
+        let mut clean_text_uris = HashSet::new();
         for (uri, ed) in &self.editors {
             if ed.is_dirty() {
                 dirty_uris.insert(uri.clone());
+            } else if ed.document.is_some() {
+                clean_text_uris.insert(uri.clone());
             }
         }
         for ((_, uri), ed) in &self.split_editors {
             if ed.is_dirty() {
                 dirty_uris.insert(uri.clone());
+            } else if ed.document.is_some() {
+                clean_text_uris.insert(uri.clone());
             }
         }
         for group in &mut self.model.groups {
@@ -4003,6 +4014,8 @@ impl EditorAreaView {
                 if dirty_uris.contains(&tab.uri) {
                     tab.is_dirty = true;
                     tab.is_preview = false;
+                } else if clean_text_uris.contains(&tab.uri) {
+                    tab.is_dirty = false;
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     tab.is_dirty = notebook.document.is_dirty;
                     if tab.is_dirty {
@@ -4745,6 +4758,21 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    /// Open `path` in the image preview instead of a text editor.
+    pub fn open_image_preview(&mut self, uri: &str, title: &str, path: &Path, is_preview: bool) {
+        let gid = self.model.resolve_open_target_group(uri);
+        self.group_breadcrumbs.entry(gid).or_default();
+        self.model
+            .current_group()
+            .open_tab(uri, title, is_preview && self.preview_enabled);
+        self.image_previews
+            .entry(uri.to_string())
+            .or_insert_with(|| crate::image_preview::ImagePreview::load(path, title));
+        self.retain_open_resources();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn open_markdown_preview(
         &mut self,
         uri: &str,
@@ -5461,6 +5489,7 @@ impl EditorAreaView {
         self.keybindings_views.retain(|u, _| open_uris.contains(u));
         self.extension_detail_views.retain(|u, _| open_uris.contains(u));
         self.markdown_previews.retain(|u, _| open_uris.contains(u));
+        self.image_previews.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -5668,6 +5697,67 @@ impl EditorAreaView {
         self.retain_open_resources();
         self.sync_editor_focus();
         self.sync_breadcrumbs(None);
+    }
+
+    /// Open a file from disk, decoding it with BOM/UTF-8/encoding detection.
+    ///
+    /// This is the one safe way to open a file by path: it never turns a failed or non-UTF-8
+    /// read into an empty buffer (which a later save would write back over the real file).
+    /// Binary files open in the read-only hex viewer; files that can't be read at all are
+    /// reported as an error and no editor is created for them.
+    pub fn open_file_from_disk(
+        &mut self,
+        uri: &str,
+        title: &str,
+        path: &Path,
+        is_preview: bool,
+        auto_guess_encoding: bool,
+    ) -> Result<(), FileSystemError> {
+        if self.any_editor_for_uri(uri).is_some() {
+            self.open_file(uri, title, "", is_preview);
+            return Ok(());
+        }
+        if crate::image_preview::is_image_path(path) && path.is_file() {
+            self.open_image_preview(uri, title, path, is_preview);
+            return Ok(());
+        }
+        let fs = FileSystemService::new();
+        let doc = match TextDocument::open_or_binary_sync(&fs, path, None, auto_guess_encoding) {
+            Ok(doc) => doc,
+            // A path that doesn't exist yet (new file, deleted on disk) opens as an empty
+            // buffer, as before. Any other read error must not.
+            Err(FileSystemError::NotFound(_)) => {
+                self.open_file(uri, title, "", is_preview);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let content = doc.text();
+        if doc.is_binary {
+            let doc_arc = Arc::new(RwLock::new(doc));
+            self.open_file(uri, title, &content, is_preview);
+            self.for_each_editor_for_uri_mut(uri, |ed| {
+                ed.set_document(Arc::clone(&doc_arc));
+                ed.set_read_only(true);
+            });
+            return Ok(());
+        }
+        let encoding = doc.encoding();
+        let meta = doc.metadata.clone();
+        self.open_file(uri, title, &content, is_preview);
+        self.for_each_editor_for_uri_mut(uri, |ed| {
+            if let Some(d) = &ed.document {
+                let mut d = d.write();
+                d.encoding = encoding;
+                if let Some(m) = meta.clone() {
+                    d.metadata = Some(m);
+                    d.is_dirty = false;
+                    d.saved_version_id = d.version_id;
+                    d.saved_alternative_version_id = d.alternative_version_id;
+                }
+            }
+        });
+        Ok(())
     }
 
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
@@ -6530,6 +6620,8 @@ impl EditorAreaView {
                     detail.render(content_rect, theme, font, scene);
                 } else if let Some(preview) = self.markdown_previews.get(&tab.uri) {
                     preview.render(content_rect, theme, font, scene);
+                } else if let Some(image) = self.image_previews.get(&tab.uri) {
+                    image.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(split) = self
@@ -9409,6 +9501,31 @@ mod tests {
         assert_eq!(g2_tabs[0].uri, "file:///x.rs");
         assert!(g2_tabs[0].is_pinned);
         assert_eq!(area.group_by_id(g2).unwrap().active_tab_index, Some(0));
+    }
+
+    #[test]
+    fn extension_page_has_no_breadcrumb_path() {
+        let mut area = EditorAreaView::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        area.open_file("file:///w/a.rs", "a.rs", "fn a() {}\n", false);
+        assert!(area.breadcrumbs_rect(bounds).is_some());
+
+        let detail = crate::extensions_view::ExtensionDetailView::new(
+            "dracula-theme.theme-dracula",
+            "Dracula Theme Official",
+            "Dracula Theme",
+            "2.25.1",
+            "",
+        );
+        area.open_extension_detail(
+            "extension-detail:dracula-theme.theme-dracula",
+            "Extension: Dracula Theme Official",
+            detail,
+        );
+        assert!(area.breadcrumbs_rect(bounds).is_none());
+        let mut scene = Scene::new();
+        area.render(bounds, &WorkbenchThemeStyles::dark_default(), &FontMetrics::default_monospace(), &mut scene);
+        assert!(!scene.contains_text("extension-detail:"));
     }
 
     #[test]

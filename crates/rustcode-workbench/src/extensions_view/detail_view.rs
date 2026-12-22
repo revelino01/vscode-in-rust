@@ -1014,8 +1014,15 @@ impl View for ExtensionDetailView {
         let ver_sz = (font.font_size * 0.78).max(10.0);
         let ver_w = font.text_width_sized(&ver_badge, ver_sz) + 14.0;
         let title_max_w = (info_w - ver_w - 10.0).max(60.0);
-        let title_txt = font.truncate_text_to_width(&self.display_name, title_max_w, title_sz);
-        let title_drawn_w = font.text_width_sized(&title_txt, title_sz);
+        // The title is drawn bold, so measure (and truncate) it bold or the badge overlaps it.
+        let bold_w = |t: &str| font.measure_styled_text(t, &font.font_family, title_sz, true, false);
+        let mut title_txt = self.display_name.clone();
+        let mut fit_w = title_max_w;
+        while bold_w(&title_txt) > title_max_w && fit_w > 8.0 {
+            fit_w -= (bold_w(&title_txt) - title_max_w).max(4.0);
+            title_txt = font.truncate_text_to_width(&self.display_name, fit_w, title_sz);
+        }
+        let title_drawn_w = bold_w(&title_txt);
         scene.push_finite_text(
             GlyphRun::new(
                 title_txt,
@@ -1719,13 +1726,47 @@ impl View for ExtensionDetailView {
     }
 }
 
+/// Break a word wider than `max_width` (such as a long extension identifier) into pieces that
+/// fit, preferring to break after `.`, `-` or `_`.
+fn split_long_word(word: &str, max_width: f32, font: &FontMetrics, font_size: f32) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut rest = word;
+    while !rest.is_empty() && font.text_width_sized(rest, font_size) > max_width {
+        let mut fit_end = 0;
+        let mut break_end = 0;
+        for (idx, ch) in rest.char_indices() {
+            let end = idx + ch.len_utf8();
+            if font.text_width_sized(&rest[..end], font_size) > max_width {
+                break;
+            }
+            fit_end = end;
+            if matches!(ch, '.' | '-' | '_') {
+                break_end = end;
+            }
+        }
+        let cut = if break_end > 0 { break_end } else { fit_end };
+        let cut = if cut == 0 {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else {
+            cut
+        };
+        pieces.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() {
+        pieces.push(rest.to_string());
+    }
+    pieces
+}
+
 fn wrap_text_lines(text: &str, max_width: f32, font: &FontMetrics, font_size: f32) -> Vec<String> {
     if text.is_empty() || !max_width.is_finite() || max_width <= 20.0 {
         return vec![text.to_string()];
     }
     let mut lines = Vec::new();
     let mut current = String::new();
-    for word in text.split_whitespace() {
+    for word in text.split_whitespace().flat_map(|w| split_long_word(w, max_width, font, font_size)) {
+        let word = word.as_str();
         let candidate = if current.is_empty() {
             word.to_string()
         } else {
@@ -1755,6 +1796,40 @@ mod tests {
     };
     use rustcode_platform::render::{MouseEvent, ScrollEvent};
     use std::collections::HashMap;
+
+    #[test]
+    fn detail_header_keeps_version_badge_clear_of_title_and_wraps_long_id() {
+        let view = ExtensionDetailView::new(
+            "dracula-theme.theme-dracula-with-a-very-long-identifier",
+            "Dracula Theme Official",
+            "Dracula Theme",
+            "2.25.1",
+            "Official Dracula Theme.",
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 700.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        let runs = scene.glyph_runs();
+        let title = runs.iter().find(|r| r.text == "Dracula Theme Official").unwrap();
+        let badge = runs.iter().find(|r| r.text == "v2.25.1").unwrap();
+        let title_end = title.origin.x
+            + font.measure_styled_text(&title.text, &font.font_family, title.font_size, true, false);
+        assert!(badge.origin.x > title_end, "badge starts after the bold title");
+
+        // The identifier wraps inside the More Info column instead of running off the edge.
+        let id_parts: Vec<&&GlyphRun> = runs
+            .iter()
+            .filter(|r| r.text.contains("dracula") && r.text != title.text)
+            .collect();
+        let joined: String = id_parts.iter().map(|r| r.text.as_str()).collect();
+        assert!(joined.contains("dracula-theme.theme-dracula-with-a-very-long-identifier"));
+        assert!(id_parts.iter().all(|r| r.origin.x
+            + font.text_width_sized(&r.text, r.font_size)
+            <= bounds.max_x() + 0.5));
+    }
 
     #[test]
     fn test_extension_detail_view_render_tabs_actions_and_scroll() {
@@ -1831,7 +1906,12 @@ mod tests {
         assert!(scene.contains_text("FEATURES"));
         assert!(scene.contains_text("CHANGELOG"));
         assert!(scene.contains_text("Formats JS and TypeScript."));
-        assert!(scene.contains_text("esbenp.prettier-vscode"));
+        // The identifier is wider than the More Info value column, so it wraps at a separator.
+        let runs = scene.glyph_runs();
+        let first = runs.iter().position(|r| r.text.starts_with("esbenp.")).unwrap();
+        let wrapped = format!("{}{}", runs[first].text, runs[first + 1].text);
+        assert_eq!(wrapped, "esbenp.prettier-vscode");
+        assert!(runs[first + 1].origin.y > runs[first].origin.y);
         assert!(scene.contains_text("Formatters"));
         assert!(scene.contains_text("Repository"));
 

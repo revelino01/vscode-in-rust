@@ -100,6 +100,12 @@ pub struct PersistedWorkspaceState {
     pub zoom_level: f32,
     #[serde(default)]
     pub zen_mode: bool,
+    /// URI of the tab that had focus, which is steadier than its index.
+    #[serde(default)]
+    pub active_uri: Option<String>,
+    /// Explorer folders that were open, as paths.
+    #[serde(default)]
+    pub expanded_folders: Vec<String>,
 }
 
 pub const WINDOW_STATE_MEMENTO_EXT: &str = "rustcode.window";
@@ -1791,6 +1797,7 @@ mod tests {
             title_bar_visible: true,
             zoom_level: 1.0,
             zen_mode: false,
+            ..Default::default()
         };
         backend.save_workspace_state("ws-a", &state).unwrap();
         assert_eq!(
@@ -1898,6 +1905,7 @@ mod tests {
             title_bar_visible: true,
             zoom_level: 2.0,
             zen_mode: false,
+            ..Default::default()
         };
 
         {

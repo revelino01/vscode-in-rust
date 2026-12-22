@@ -6,6 +6,7 @@ pub use bridge::{
     DiagnosticCollectionManager, ExtDeactivationRecord, ExtLanguageConfigurationEntry,
     ExtLanguageStatusItem, ExtStatusBarItem, ExtStatusBarItemMeta, ExtStatusBarManager,
     ExtStatusBarMessage, ExtWorkspaceFolder, LanguageFeatureBridge, OpenDocumentSnapshot,
+    RenamePreparation,
     TreeItem, TreeItemCheckbox, TreeItemCollapsibleState, TreeViewRevealRequest,
     TreeViewRuntimeMeta,
 };

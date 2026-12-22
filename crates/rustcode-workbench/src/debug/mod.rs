@@ -1563,6 +1563,23 @@ impl DebugSidebarView {
     }
 }
 
+
+/// Draw the check box at the start of a Breakpoints row (`cur_y`, 20px tall); returns the x
+/// where the row's next element starts.
+fn push_breakpoint_checkbox(
+    scene: &mut Scene,
+    bounds: Rect,
+    cur_y: f32,
+    checked: bool,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+) -> f32 {
+    let size = crate::checkbox::checkbox_size(font).min(16.0);
+    let rect = Rect::from_xywh(bounds.min_x() + 12.0, cur_y + (20.0 - size) * 0.5, size, size);
+    crate::checkbox::push_checkbox(scene, rect, checked, theme, font);
+    rect.max_x() + 6.0
+}
+
 fn push_debug_centered_glyph(
     scene: &mut Scene,
     glyph: &str,
@@ -1625,6 +1642,92 @@ fn render_debug_section_header(
     );
 }
 
+impl DebugSidebarView {
+    /// VS Code's Run and Debug welcome content shows while nothing is configured or running.
+    pub fn shows_start_view(&self) -> bool {
+        !self.session.is_active
+            && self.ext_sessions.is_empty()
+            && self.launch_configurations.is_empty()
+            && self.launch_compounds.is_empty()
+    }
+
+    /// Draws the "Run and Debug" button and the "create a launch.json file" link, returning the
+    /// y where the sections below start.
+    #[allow(clippy::too_many_arguments)]
+    fn render_start_view(
+        &self,
+        bounds: Rect,
+        top: f32,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+        targets: &mut Vec<(Rect, DebugViewAction)>,
+        ui_targets: &mut Vec<(Rect, SidebarUiTarget)>,
+    ) -> f32 {
+        let pad = 20.0;
+        let width = (bounds.width() - pad * 2.0).max(60.0);
+        let text_size = font.font_size * 0.85;
+        let mut y = top + 12.0;
+
+        let button = Rect::from_xywh(bounds.min_x() + pad, y, width, 26.0);
+        scene.push_finite_quad(
+            Quad::new(button)
+                .with_background(theme.widgets.button_bg)
+                .with_corner_radius(2.0),
+        );
+        let label = "Run and Debug";
+        let label_w = font.text_width_sized(label, text_size);
+        scene.push_text(
+            GlyphRun::new(
+                label.to_string(),
+                Point::new(
+                    button.min_x() + ((button.width() - label_w) * 0.5).max(0.0),
+                    button.min_y() + ((button.height() - font.line_height) * 0.5).max(0.0),
+                ),
+                button,
+                theme.chrome.button_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        targets.push((button, DebugViewAction::StartDebugging { config_index: None }));
+        y += button.height() + 12.0;
+
+        let line_h = font.line_height.max(16.0);
+        let intro = "To customize Run and Debug,";
+        scene.push_text(
+            GlyphRun::new(
+                intro.to_string(),
+                Point::new(bounds.min_x() + pad, y),
+                Rect::from_xywh(bounds.min_x() + pad, y, width, line_h),
+                theme.sidebar_header_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        y += line_h;
+        let link = "create a launch.json file.";
+        let link_rect = Rect::from_xywh(
+            bounds.min_x() + pad,
+            y,
+            font.text_width_sized(link, text_size).min(width),
+            line_h,
+        );
+        scene.push_text(
+            GlyphRun::new(
+                link.to_string(),
+                Point::new(link_rect.min_x(), y),
+                link_rect,
+                theme.chrome.link_fg,
+                text_size,
+            )
+            .with_font_metrics(font),
+        );
+        ui_targets.push((link_rect, SidebarUiTarget::AddLaunchConfigItem));
+        y + line_h + 12.0
+    }
+}
+
 impl View for DebugSidebarView {
     fn render(
         &self,
@@ -1653,10 +1756,14 @@ impl View for DebugSidebarView {
             format!("RUN AND DEBUG: [Compound] {cname} ▾")
         } else {
             match self.active_launch_configuration() {
-                Some(cfg) => self.localizer.localize(
-                    "debug.titleConfig",
-                    "RUN AND DEBUG: {0}",
-                    &[cfg.name.as_str()],
+                // The ▾ shows the title is the launch configuration dropdown.
+                Some(cfg) => format!(
+                    "{} ▾",
+                    self.localizer.localize(
+                        "debug.titleConfig",
+                        "RUN AND DEBUG: {0}",
+                        &[cfg.name.as_str()],
+                    )
                 ),
                 None => self.localizer.t("debug.title", "RUN AND DEBUG"),
             }
@@ -1736,6 +1843,10 @@ impl View for DebugSidebarView {
         }
         let body_targets_start = targets.len();
         let body_ui_targets_start = ui_targets.len();
+
+        if self.shows_start_view() {
+            cur_y = self.render_start_view(bounds, cur_y, theme, font, scene, &mut targets, &mut ui_targets);
+        }
 
         // 3. Section: VARIABLES
         let var_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
@@ -2328,22 +2439,19 @@ impl View for DebugSidebarView {
             for ef in &self.breakpoints_state.exception_filters {
                 let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 24.0, 20.0);
                 ui_targets.push((check_r, SidebarUiTarget::ToggleExceptionFilter(ef.filter.clone())));
-                let chk = if ef.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = ef.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let label = match &ef.condition {
-                    Some(c) => format!("{} {} [if {}]", chk, ef.label, c),
-                    None => format!("{} {}", chk, ef.label),
+                    Some(c) => format!("{} [if {}]", ef.label, c),
+                    None => ef.label.clone(),
                 };
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
                         label,
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 24.0).max(20.0),
                             20.0,
@@ -2362,18 +2470,15 @@ impl View for DebugSidebarView {
                 ui_targets.push((check_r, SidebarUiTarget::ToggleFunctionBpEnabled(fbp.id)));
                 let del_r = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 2.0, 16.0, 16.0);
                 ui_targets.push((del_r, SidebarUiTarget::RemoveFunctionBp(fbp.id)));
-                let chk = if fbp.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = fbp.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
-                        format!("{} fn {}", chk, fbp.name),
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        format!("fn {}", fbp.name),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 40.0).max(20.0),
                             20.0,
@@ -2393,18 +2498,15 @@ impl View for DebugSidebarView {
                 ui_targets.push((check_r, SidebarUiTarget::ToggleDataBpEnabled(dbp.id)));
                 let del_r = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 2.0, 16.0, 16.0);
                 ui_targets.push((del_r, SidebarUiTarget::RemoveDataBp(dbp.id)));
-                let chk = if dbp.enabled && self.breakpoints_state.global_enabled {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let checked = dbp.enabled && self.breakpoints_state.global_enabled;
+                let label_x = push_breakpoint_checkbox(scene, bounds, cur_y, checked, theme, font);
                 let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
-                        format!("{} data {} ({})", chk, dbp.label, dbp.access_label()),
-                        Point::new(bounds.min_x() + 12.0, row_y),
+                        format!("data {} ({})", dbp.label, dbp.access_label()),
+                        Point::new(label_x, row_y),
                         Rect::from_xywh(
-                            bounds.min_x() + 12.0,
+                            label_x,
                             cur_y,
                             (bounds.width() - 40.0).max(20.0),
                             20.0,
@@ -2422,7 +2524,7 @@ impl View for DebugSidebarView {
             if !self.breakpoints_state.source_breakpoints.is_empty() {
                 for bp in &self.breakpoints_state.source_breakpoints {
                     let bp_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), 20.0);
-                    let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 22.0, 20.0);
+                    let check_r = Rect::from_xywh(bounds.min_x() + 10.0, cur_y, 20.0, 20.0);
                     ui_targets.push((check_r, SidebarUiTarget::ToggleSourceBpEnabled(bp.id)));
                     let edit_r = Rect::from_xywh(bounds.max_x() - 40.0, cur_y + 2.0, 16.0, 16.0);
                     ui_targets.push((edit_r, SidebarUiTarget::EditSourceBpCondition(bp.id)));
@@ -2437,6 +2539,7 @@ impl View for DebugSidebarView {
                     ));
 
                     let active = bp.enabled && self.breakpoints_state.global_enabled;
+                    let dot_x = push_breakpoint_checkbox(scene, bounds, cur_y, active, theme, font);
                     let dot_color = if !active {
                         Rgba::new(0.45, 0.45, 0.45, 1.0)
                     } else if bp.is_logpoint() {
@@ -2445,10 +2548,11 @@ impl View for DebugSidebarView {
                         Rgba::new(0.9, 0.15, 0.15, 1.0)
                     };
                     scene.push_quad(
-                        Quad::new(Rect::from_xywh(bounds.min_x() + 16.0, cur_y + 6.0, 8.0, 8.0))
+                        Quad::new(Rect::from_xywh(dot_x, cur_y + 6.0, 8.0, 8.0))
                             .with_background(dot_color)
                             .with_corner_radius(if bp.is_logpoint() { 1.0 } else { 4.0 }),
                     );
+                    let label_x = dot_x + 14.0;
 
                     let fname = PathBuf::from(&bp.path)
                         .file_name()
@@ -2460,11 +2564,11 @@ impl View for DebugSidebarView {
                     scene.push_text(
                         GlyphRun::new(
                             label,
-                            Point::new(bounds.min_x() + 30.0, row_y),
+                            Point::new(label_x, row_y),
                             Rect::from_xywh(
-                                bounds.min_x() + 30.0,
+                                label_x,
                                 cur_y,
-                                (bounds.width() - 74.0).max(20.0),
+                                (bounds.max_x() - 44.0 - label_x).max(20.0),
                                 20.0,
                             ),
                             if active {
@@ -3148,6 +3252,71 @@ mod tests {
     };
 
     #[test]
+    fn run_view_shows_start_content_until_something_is_configured() {
+        let mut sidebar = DebugSidebarView::empty();
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Run and Debug"));
+        assert!(scene.contains_text("create a launch.json file."));
+
+        let start_rect = sidebar
+            .click_targets
+            .read()
+            .iter()
+            .find(|(r, a)| {
+                r.min_y() > 28.0 && *a == DebugViewAction::StartDebugging { config_index: None }
+            })
+            .map(|(r, _)| *r)
+            .expect("Run and Debug button");
+        sidebar.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(start_rect.min_x() + 4.0, start_rect.min_y() + 4.0), MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            sidebar.last_action,
+            Some(DebugViewAction::StartDebugging { config_index: None })
+        );
+
+        let link_rect = sidebar
+            .ui_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, SidebarUiTarget::AddLaunchConfigItem))
+            .map(|(r, _)| *r)
+            .expect("create a launch.json file link");
+        sidebar.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(link_rect.min_x() + 4.0, link_rect.min_y() + 4.0), MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            sidebar.pending_extended_actions.last(),
+            Some(&DebugExtendedAction::AddLaunchConfiguration)
+        );
+
+        sidebar.launch_configurations.push(LaunchConfiguration {
+            name: "Launch".to_string(),
+            adapter_type: "lldb".to_string(),
+            request: "launch".to_string(),
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::new(),
+            stop_on_entry: None,
+            pre_launch_task: None,
+            extra: serde_json::Map::new(),
+        });
+        sidebar.active_launch_config_index = Some(0);
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.contains_text("create a launch.json file."));
+        // The title doubles as the launch configuration dropdown.
+        assert!(scene.contains_text("RUN AND DEBUG: Launch ▾"));
+    }
+
+    #[test]
     fn test_debug_toolbar_clicks_and_keybindings() {
         let mut toolbar = DebugToolbarView::new();
         assert!(!toolbar.is_visible);
@@ -3303,6 +3472,25 @@ mod tests {
             sidebar.last_action,
             Some(DebugViewAction::SelectFrame { frame_id: 10, .. })
         ));
+    }
+
+    #[test]
+    fn breakpoints_view_draws_real_check_boxes() {
+        let mut sidebar = DebugSidebarView::default();
+        sidebar.breakpoints_state.add_source_breakpoint("src/main.rs", 12, None);
+        sidebar.breakpoints_state.exception_filters[1].enabled = true;
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 900.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene.contains_text("Caught Exceptions"));
+        assert!(scene.contains_text("main.rs:12"));
+        assert!(!scene.contains_text("[ ]") && !scene.contains_text("[x]"));
+        let check = rustcode_platform::render::codicon("check").unwrap().to_string();
+        let checks = scene.glyph_runs().iter().filter(|r| r.text.contains(&check)).count();
+        assert_eq!(checks, 2, "the enabled line breakpoint and Uncaught Exceptions");
     }
 
     #[test]

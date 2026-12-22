@@ -4544,6 +4544,7 @@ dependencies = [
  "rustcode-platform",
  "serde",
  "serde_json",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-json",
@@ -4663,6 +4664,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -4677,6 +4679,7 @@ dependencies = [
  "memchr",
  "nucleo-matcher",
  "parking_lot",
+ "png 0.18.1",
  "raw-window-handle",
  "regex",
  "rustcode-base",

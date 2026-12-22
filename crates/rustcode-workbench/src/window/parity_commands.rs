@@ -286,6 +286,7 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.goToSelectionAnchor" => "Go to Selection Anchor",
         "editor.action.changeAll" => "Change All Occurrences",
         "editor.action.refactor" => "Refactor...",
+        "editor.action.sourceAction" => "Source Action...",
         "editor.action.organizeImports" => "Organize Imports",
         "editor.action.wordHighlight.next" => "Go to Next Symbol Highlight",
         "editor.action.wordHighlight.prev" => "Go to Previous Symbol Highlight",
@@ -387,6 +388,9 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "git.unstageAll" => "Git: Unstage All Changes",
         "git.cleanAll" => "Git: Discard All Changes",
         "git.commit" => "Git: Commit",
+        "git.commitAmend" => "Git: Commit (Amend)",
+        "git.commitStagedSigned" => "Git: Commit Staged (Signed Off)",
+        "git.commitNoVerify" => "Git: Commit (No Verify)",
         "git.revertSelectedRanges" => "Git: Revert Selected Ranges",
         "timeline.openDiff" => "Timeline: Compare with Current",
         _ => return None,
@@ -475,6 +479,7 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.goToSelectionAnchor",
     "editor.action.changeAll",
     "editor.action.refactor",
+    "editor.action.sourceAction",
     "editor.action.organizeImports",
     "editor.action.wordHighlight.next",
     "editor.action.wordHighlight.prev",
@@ -564,6 +569,9 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "git.unstageAll",
     "git.cleanAll",
     "git.commit",
+    "git.commitAmend",
+    "git.commitStagedSigned",
+    "git.commitNoVerify",
     "git.revertSelectedRanges",
     "timeline.openDiff",
 ];
@@ -1124,6 +1132,13 @@ impl WorkbenchWindow {
                     "No refactorings available.",
                 );
             }
+            "editor.action.sourceAction" => {
+                self.trigger_filtered_code_actions(
+                    "source",
+                    false,
+                    "No source actions available.",
+                );
+            }
             "editor.action.organizeImports" => {
                 self.trigger_filtered_code_actions(
                     "source.organizeImports",
@@ -1469,6 +1484,7 @@ impl WorkbenchWindow {
             "workbench.action.debug.run" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
+                } else if self.prompt_if_debugging_not_configured() {
                 } else {
                     self.pending_debug_no_debug = true;
                     self.pending_debug_start = true;
@@ -2630,50 +2646,105 @@ impl WorkbenchWindow {
     }
 
     fn expand_emmet_at_cursor(&mut self) {
+        if let Some((start_byte, end_byte, expanded)) = self.emmet_expansion_at_cursor(false) {
+            self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+        }
+    }
+
+    /// VS Code expands an Emmet abbreviation when `Tab` is pressed after it in HTML and
+    /// style sheets. Returns `true` when the abbreviation before the cursor was expanded;
+    /// otherwise `Tab` keeps its usual meaning.
+    pub(super) fn try_expand_emmet_on_tab(&mut self) -> bool {
+        let lang = self
+            .active_editor_uri_and_lang()
+            .map(|(_, l)| l.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            lang.as_str(),
+            "html" | "css" | "scss" | "less" | "sass" | "stylus"
+        ) {
+            return false;
+        }
+        let ready = self.view.editor_area.active_editor().is_some_and(|ed| {
+            !ed.is_read_only
+                && !ed.autocomplete.is_visible
+                && !ed.find_replace.is_visible
+                && !ed.rename_input.is_visible
+                && ed.snippet_session.as_ref().is_none_or(|s| s.finished)
+                && ed.cursor_state.selections.len() == 1
+                && ed.cursor_state.primary().is_empty()
+        });
+        if !ready {
+            return false;
+        }
+        match self.emmet_expansion_at_cursor(true) {
+            Some((start_byte, end_byte, expanded)) => {
+                self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The abbreviation at the cursor (or the selection) and its expansion, as
+    /// `(start_byte, end_byte, text)`. With `on_tab`, only text that reads as an
+    /// abbreviation is taken, so `Tab` after plain words still indents.
+    fn emmet_expansion_at_cursor(&self, on_tab: bool) -> Option<(usize, usize, String)> {
         let lang = self
             .active_editor_uri_and_lang()
             .map(|(_, l)| l.to_ascii_lowercase())
             .unwrap_or_default();
         let is_css = matches!(lang.as_str(), "css" | "scss" | "less" | "sass" | "stylus");
-        let expansion: Option<(usize, usize, String)> = {
-            let Some(ed) = self.view.editor_area.active_editor() else {
-                return;
-            };
-            let primary = ed.cursor_state.primary();
-            let buf = ed.buffer.read();
-            let (start_byte, end_byte, raw) = if !primary.is_empty() {
-                let s = primary.start();
-                let e = primary.end();
-                let so = buf.position_to_offset(s.line, s.column);
-                let eo = buf.position_to_offset(e.line, e.column);
-                let (a, b) = if so <= eo { (so, eo) } else { (eo, so) };
-                (a, b, buf.get_range(a, b))
-            } else {
-                let pos = primary.active;
-                let line_start = buf.get_line_offsets(pos.line).map(|(s, _)| s).unwrap_or(0);
-                let cursor_off = buf.position_to_offset(pos.line, pos.column);
-                let prefix = buf.get_range(line_start, cursor_off);
-                let token_start_rel = prefix
-                    .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
-                    .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
-                let token = prefix[token_start_rel..].to_string();
-                (line_start + token_start_rel, cursor_off, token)
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let out = if is_css {
-                    expand_emmet_css(trimmed)
-                } else {
-                    expand_emmet_html(trimmed).or_else(|| expand_emmet_css(trimmed))
-                };
-                out.map(|expanded| (start_byte, end_byte, expanded))
+        let ed = self.view.editor_area.active_editor()?;
+        let primary = ed.cursor_state.primary();
+        let buf = ed.buffer.read();
+        let anchor_line = primary.start().line;
+        let line_start = buf.get_line_offsets(anchor_line).map(|(s, _)| s).unwrap_or(0);
+        let (start_byte, end_byte, raw) = if !primary.is_empty() {
+            let s = primary.start();
+            let e = primary.end();
+            let so = buf.position_to_offset(s.line, s.column);
+            let eo = buf.position_to_offset(e.line, e.column);
+            let (a, b) = if so <= eo { (so, eo) } else { (eo, so) };
+            (a, b, buf.get_range(a, b))
+        } else {
+            let pos = primary.active;
+            let cursor_off = buf.position_to_offset(pos.line, pos.column);
+            let prefix = buf.get_range(line_start, cursor_off);
+            let token_start_rel = prefix
+                .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
+                .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
+            if on_tab && !is_css && cursor_inside_html_tag(&prefix[..token_start_rel]) {
+                return None;
             }
+            let token = prefix[token_start_rel..].to_string();
+            (line_start + token_start_rel, cursor_off, token)
         };
-        if let Some((start_byte, end_byte, expanded)) = expansion {
-            self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        if on_tab && !is_css && !is_html_abbreviation_for_tab(trimmed) {
+            return None;
+        }
+        let expanded = if is_css {
+            expand_emmet_css(trimmed)
+        } else {
+            expand_emmet_html(trimmed).or_else(|| expand_emmet_css(trimmed))
+        }?;
+        // Later lines of a multi-line expansion keep the indentation of the line it
+        // starts on, as VS Code does.
+        let line_text = buf.get_range(line_start, start_byte.max(line_start));
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let expanded = if indent.is_empty() {
+            expanded
+        } else {
+            expanded.replace('\n', &format!("\n{indent}"))
+        };
+        Some((start_byte, end_byte, expanded))
     }
 
     // ── Git Change Navigation, Revert & Timeline Diff ─────────────────────
@@ -3379,7 +3450,33 @@ impl WorkbenchWindow {
     /// Open `.vscode/launch.json` of the first workspace folder, creating VS Code's template
     /// if missing. When `place_cursor_in_configs` is `true` (`debug.addConfiguration`), move the
     /// cursor onto the `"configurations"` line.
-    fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
+    /// F5 always answers (hand-test note T1): with no launch configuration and no attached
+    /// adapter there is nothing to start, so say so and offer the next step instead of doing
+    /// nothing. Returns `true` when it showed that prompt.
+    pub(crate) fn prompt_if_debugging_not_configured(&mut self) -> bool {
+        if !self.view.debug_sidebar.launch_configurations.is_empty() || self.dap_client.is_some()
+        {
+            return false;
+        }
+        let has_folder = !self.view.workspace.folders().is_empty();
+        let message = if has_folder {
+            "There is nothing to run and debug yet. Create a launch.json file to choose a \
+             debugger, or install a debugger extension."
+        } else {
+            "Open a folder to run and debug, or install a debugger extension."
+        };
+        let actions: &[&str] = if has_folder {
+            &[DEBUG_CREATE_LAUNCH_JSON, DEBUG_FIND_EXTENSIONS]
+        } else {
+            &[DEBUG_FIND_EXTENSIONS]
+        };
+        self.view
+            .notifications
+            .push_builtin_info(DEBUG_NOT_CONFIGURED_ID, message, actions);
+        true
+    }
+
+    pub(super) fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
         let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) else {
             self.view.notifications.push_builtin_info(
                 "builtin:launchJsonNoFolder",
@@ -3390,19 +3487,17 @@ impl WorkbenchWindow {
         };
         let path = root.join(".vscode").join("launch.json");
         if !path.exists() {
-            let template = concat!(
-                "{\n",
-                "\t// Use IntelliSense to learn about possible attributes.\n",
-                "\t// Hover to view descriptions of existing attributes.\n",
-                "\t// For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387\n",
-                "\t\"version\": \"0.2.0\",\n",
-                "\t\"configurations\": []\n",
-                "}\n",
-            );
+            let active_lang = self
+                .view
+                .editor_area
+                .active_editor()
+                .and_then(|ed| ed.document.as_ref())
+                .map(|d| d.read().language_id.clone());
+            let template = launch_json_template(active_lang.as_deref(), &root);
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if std::fs::write(&path, template).is_err() {
+            if std::fs::write(&path, &template).is_err() {
                 return;
             }
         }
@@ -3557,6 +3652,100 @@ fn reveal_in_file_manager(path: &Path) {
         let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
     }
 }
+
+pub(crate) const DEBUG_NOT_CONFIGURED_ID: &str = "builtin:debugNotConfigured";
+pub(crate) const DEBUG_CREATE_LAUNCH_JSON: &str = "Create launch.json";
+pub(crate) const DEBUG_FIND_EXTENSIONS: &str = "Find Debugger Extensions";
+
+/// Starter `launch.json` for the active file's language, or the workspace's project kind
+/// (Cargo, Python, Node), so Add Configuration doesn't leave an empty list (hand-test note T2).
+fn launch_json_template(active_lang: Option<&str>, root: &std::path::Path) -> String {
+    let rust = r#"{
+			"type": "lldb",
+			"request": "launch",
+			"name": "Debug executable",
+			"cargo": {
+				"args": ["build"]
+			},
+			"args": [],
+			"cwd": "${workspaceFolder}"
+		}"#;
+    let python = r#"{
+			"name": "Python Debugger: Current File",
+			"type": "debugpy",
+			"request": "launch",
+			"program": "${file}",
+			"console": "integratedTerminal"
+		}"#;
+    let node = r#"{
+			"type": "node",
+			"request": "launch",
+			"name": "Launch Program",
+			"skipFiles": ["<node_internals>/**"],
+			"program": "${file}"
+		}"#;
+    let config = match active_lang {
+        Some("rust") => Some(rust),
+        Some("python") => Some(python),
+        Some("javascript" | "typescript" | "javascriptreact" | "typescriptreact") => Some(node),
+        _ if root.join("Cargo.toml").is_file() => Some(rust),
+        _ if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() => {
+            Some(python)
+        }
+        _ if root.join("package.json").is_file() => Some(node),
+        _ => None,
+    };
+    let configurations = match config {
+        Some(c) => format!("[\n\t\t{c}\n\t]"),
+        None => "[]".to_string(),
+    };
+    format!(
+        "{{\n\
+         \t// Use IntelliSense to learn about possible attributes.\n\
+         \t// Hover to view descriptions of existing attributes.\n\
+         \t// For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387\n\
+         \t\"version\": \"0.2.0\",\n\
+         \t\"configurations\": {configurations}\n\
+         }}\n"
+    )
+}
+
+
+/// `true` when the text before an abbreviation leaves the cursor inside an open HTML tag,
+/// such as `<div cla|`, where `Tab` must not expand.
+fn cursor_inside_html_tag(before: &str) -> bool {
+    matches!((before.rfind('<'), before.rfind('>')), (Some(open), close) if close.is_none_or(|c| c < open))
+}
+
+/// VS Code's check before `Tab` expands an HTML abbreviation: it starts and ends with
+/// characters an abbreviation can have, and a bare word must be a known tag name, so
+/// ordinary words in text are left alone.
+fn is_html_abbreviation_for_tab(abbr: &str) -> bool {
+    let starts_ok = abbr
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '!' | '(' | '[' | '#' | '.' | '{'));
+    let ends_ok = abbr.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '!' | ')' | ']' | '#' | '.' | '}' | '*' | '$')
+    });
+    if !starts_ok || !ends_ok {
+        return false;
+    }
+    if abbr.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return abbr == "!" || EMMET_TAB_TAG_NAMES.contains(&abbr.to_ascii_lowercase().as_str());
+    }
+    abbr == "!" || abbr.chars().any(|c| matches!(c, '>' | '+' | '*' | '.' | '#' | '[' | '{' | '^' | '('))
+}
+
+const EMMET_TAB_TAG_NAMES: &[&str] = &[
+    "a", "abbr", "address", "article", "aside", "audio", "b", "blockquote", "body", "br",
+    "button", "canvas", "caption", "code", "col", "dd", "details", "dialog", "div", "dl", "dt",
+    "em", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "i", "iframe", "img", "input", "label", "legend",
+    "li", "link", "main", "meta", "nav", "ol", "option", "p", "pre", "section", "select",
+    "small", "span", "strong", "style", "summary", "table", "tbody", "td", "textarea", "tfoot",
+    "th", "thead", "title", "tr", "u", "ul", "video",
+];
 
 #[cfg(test)]
 mod tests {
@@ -3889,6 +4078,32 @@ mod tests {
             .breakpoints
             .is_empty());
 
+        // Hand-test note T1: with nothing configured, F5 explains instead of doing nothing.
+        assert!(win.view.debug_sidebar.launch_configurations.is_empty());
+        win.handle_builtin_command_effects("workbench.action.debug.start");
+        assert!(!win.pending_debug_start);
+        assert!(win
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == DEBUG_NOT_CONFIGURED_ID));
+        win.view
+            .debug_sidebar
+            .launch_configurations
+            .push(rustcode_protocols::dap::LaunchConfiguration {
+                name: "Launch".to_string(),
+                adapter_type: "lldb".to_string(),
+                request: "launch".to_string(),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: HashMap::new(),
+                stop_on_entry: None,
+                pre_launch_task: None,
+                extra: serde_json::Map::new(),
+            });
+
         // Run without debugging sets both pending flags; subsequent debug.start clears noDebug
         win.handle_builtin_command_effects("workbench.action.debug.run");
         assert!(win.pending_debug_start);
@@ -3914,6 +4129,54 @@ mod tests {
             win.clipboard_backend.read_text().unwrap(),
             "main (/src/main.rs:2:5)"
         );
+    }
+
+    fn press_tab_at_end(win: &mut WorkbenchWindow, uri: &str, name: &str, text: &str) -> String {
+        win.open_file(uri, name, text, false);
+        let last = text.lines().count().saturating_sub(1);
+        let col = text.lines().last().map_or(0, |l| l.chars().count());
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(last, col));
+        win.view.focused_region = FocusedRegion::Editor;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        win.view.editor_area.active_editor().unwrap().text()
+    }
+
+    #[test]
+    fn tab_expands_emmet_abbreviation_in_html() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///index.html", "index.html", "  ul>li*3");
+        assert!(text.starts_with("  <ul>\n"), "got {text:?}");
+        assert_eq!(text.matches("<li></li>").count(), 3);
+        assert!(text.ends_with("\n  </ul>"), "later lines keep the indentation: {text:?}");
+    }
+
+    #[test]
+    fn tab_expands_emmet_abbreviation_in_css() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///style.css", "style.css", "a {\n  df");
+        assert_eq!(text, "a {\n  display: flex;");
+    }
+
+    #[test]
+    fn tab_after_plain_word_or_inside_tag_still_indents() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///a.html", "a.html", "hello");
+        assert!(text.starts_with("hello") && !text.contains('<'), "got {text:?}");
+        assert!(text.len() > "hello".len(), "Tab must still insert indentation");
+
+        let text = press_tab_at_end(&mut win, "file:///b.html", "b.html", "<div span");
+        assert!(text.starts_with("<div span") && !text.contains("</"), "got {text:?}");
+
+        let text = press_tab_at_end(&mut win, "file:///c.rs", "c.rs", "ul>li");
+        assert!(!text.contains('<'), "no Emmet outside HTML and CSS: {text:?}");
     }
 
     #[test]
@@ -6419,5 +6682,31 @@ mod tests {
         );
         win.dispatch_event(&esc, bounds);
         assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+    }
+
+    #[test]
+    fn run_view_add_configuration_writes_a_starter_launch_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let mut win = WorkbenchWindow::default();
+        win.view.workspace.add_folder(dir.path().to_path_buf(), None);
+        win.handle_debug_extended_action(DebugExtendedAction::AddLaunchConfiguration);
+        let written = std::fs::read_to_string(dir.path().join(".vscode/launch.json")).unwrap();
+        assert!(written.contains("\"lldb\""));
+        assert!(!written.contains("\"configurations\": []"));
+    }
+
+    /// Hand-test note T2: Add Configuration offers a starter entry, not an empty list.
+    #[test]
+    fn test_launch_json_template_matches_project_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(launch_json_template(None, dir.path()).contains("\"configurations\": []"));
+        assert!(launch_json_template(Some("python"), dir.path()).contains("\"debugpy\""));
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let rust = launch_json_template(None, dir.path());
+        assert!(rust.contains("\"lldb\""));
+        let stripped = crate::workspace::strip_jsonc_comments_and_trailing_commas(&rust);
+        let parsed: serde_json::Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["configurations"][0]["request"], "launch");
     }
 }

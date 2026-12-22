@@ -597,7 +597,12 @@ pub fn render_minimap_extended(
                     let last_cached = highlighter.cache_len();
                     if last_cached < total_lines {
                         for l in last_cached..total_lines {
-                            if buf.copy_line_content_into(l, &mut line_content) {
+                            // Skip lines past `editor.maxTokenizationLineLength`, as the text
+                            // area does: tokenizing a 300 KB line here took tens of seconds.
+                            if buf.line_len_bytes(l).is_some_and(|len| {
+                                len <= super::DEFAULT_MAX_TOKENIZATION_LINE_LENGTH
+                            }) && buf.copy_line_content_into(l, &mut line_content)
+                            {
                                 highlighter.get_line_tokens(l, &line_content);
                             }
                         }
@@ -609,6 +614,17 @@ pub fn render_minimap_extended(
         for line_idx in (0..total_lines).step_by(sample_step) {
             if !buf.copy_line_content_into(line_idx, &mut line_content) {
                 continue;
+            }
+            // The minimap shows at most a couple of hundred columns. Draw only that much of a
+            // very long line, as plain blocks: tokenizing and measuring a 1 MB line on every
+            // frame froze the app.
+            let is_long_line = line_content.len() > MINIMAP_MAX_LINE_BYTES;
+            if is_long_line {
+                let mut cut = MINIMAP_MAX_LINE_BYTES;
+                while !line_content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                line_content.truncate(cut);
             }
             if line_content.trim().is_empty() {
                 continue;
@@ -638,7 +654,11 @@ pub fn render_minimap_extended(
                             ry,
                             layout.line_step.clamp(2.5, 5.0),
                             col_scale,
-                            highlighter_guard.as_mut(),
+                            if is_long_line {
+                                None
+                            } else {
+                                highlighter_guard.as_mut()
+                            },
                             theme.editor_foreground.with_alpha(0.72),
                             fm,
                             scene,
@@ -649,7 +669,7 @@ pub fn render_minimap_extended(
             }
 
             let mut drew_tokens = false;
-            if let Some(highlighter) = highlighter_guard.as_mut() {
+            if let Some(highlighter) = highlighter_guard.as_mut().filter(|_| !is_long_line) {
                 let tokens = highlighter.get_line_tokens(line_idx, &line_content);
                 if !tokens.is_empty() {
                     for span in tokens {
@@ -837,6 +857,9 @@ pub fn render_minimap_extended(
 
     scene.pop_clip();
 }
+
+/// Bytes of one line the minimap draws; the rest is far past its right edge.
+const MINIMAP_MAX_LINE_BYTES: usize = 1_000;
 
 #[allow(clippy::too_many_arguments)]
 fn render_character_minimap_line(

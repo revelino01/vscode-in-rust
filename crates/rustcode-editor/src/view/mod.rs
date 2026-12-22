@@ -100,6 +100,127 @@ pub struct LspHoverInfo {
     pub position: Position,
 }
 
+/// Guess a document's indentation like VS Code's `editor.detectIndentation`: returns
+/// `(insert_spaces, tab_size)` from the first lines of `buf`, or `None` when the text
+/// doesn't show one (hand-test note E3).
+pub fn guess_indentation(buf: &crate::model::PieceTable) -> Option<(bool, usize)> {
+    const MAX_LINES: usize = 10_000;
+    let mut tab_lines = 0usize;
+    let mut space_lines = 0usize;
+    let mut deltas = [0usize; 9];
+    let mut prev_spaces: Option<usize> = None;
+    let mut line = String::new();
+    for idx in 0..buf.line_count().min(MAX_LINES) {
+        if !buf.copy_line_content_into(idx, &mut line) || line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > 10_000 {
+            continue;
+        }
+        let first = line.as_bytes()[0];
+        let spaces = line.bytes().take_while(|&b| b == b' ').count();
+        if first == b'\t' {
+            tab_lines += 1;
+            prev_spaces = None;
+            continue;
+        }
+        if spaces > 0 {
+            space_lines += 1;
+        }
+        if let Some(prev) = prev_spaces {
+            let d = spaces.abs_diff(prev);
+            if (2..=8).contains(&d) {
+                deltas[d] += 1;
+            }
+        }
+        prev_spaces = Some(spaces);
+    }
+    if tab_lines > space_lines {
+        return Some((false, 0));
+    }
+    if space_lines == 0 {
+        return None;
+    }
+    // Most frequent step between neighbouring lines; on a tie prefer the smaller one, since a
+    // two-space file also has four-space jumps.
+    let (best, count) = (2..=8).map(|d| (d, deltas[d])).fold((0, 0), |acc, cur| {
+        if cur.1 > acc.1 {
+            cur
+        } else {
+            acc
+        }
+    });
+    (count > 0).then_some((true, best))
+}
+
+/// Name of the opening tag that `line_before_cursor` just finished (`...<p class="x">`), if it
+/// should get a closing tag.
+pub fn html_tag_to_auto_close(line_before_cursor: &str) -> Option<String> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr", "keygen", "command",
+    ];
+    let body = line_before_cursor.strip_suffix('>')?;
+    if body.ends_with('/') {
+        return None;
+    }
+    let open = body.rfind('<')?;
+    let inner = &body[open + 1..];
+    if inner.contains('>') {
+        return None;
+    }
+    let name_len = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '_')))
+        .unwrap_or(inner.len());
+    let name = &inner[..name_len];
+    let rest = &inner[name_len..];
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !(rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || rest.matches('"').count() % 2 == 1
+        || rest.matches('\'').count() % 2 == 1
+        || VOID.contains(&name.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Like VS Code's `editor.stopRenderingLineAfter` (10000 characters): text past this many bytes
+/// of one line is not drawn.
+pub const STOP_RENDERING_LINE_AFTER_BYTES: usize = 10_000;
+/// Width of `line`, shaping at most `STOP_RENDERING_LINE_AFTER_BYTES` of it and counting the rest
+/// as one character width per UTF-16 unit, the same way the renderer places them.
+pub fn bounded_line_width(font: &FontMetrics, line: &str, tab_size: usize) -> f32 {
+    if line.len() <= STOP_RENDERING_LINE_AFTER_BYTES {
+        return font.line_full_width(line, tab_size);
+    }
+    let mut cut = STOP_RENDERING_LINE_AFTER_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let rest_cols = line[cut..].encode_utf16().count();
+    font.line_full_width(&line[..cut], tab_size) + rest_cols as f32 * font.char_width
+}
+
+/// X offset of UTF-16 column `col` in `line`, matching how the renderer places text past
+/// `STOP_RENDERING_LINE_AFTER_BYTES` (see [`bounded_line_width`]).
+pub fn bounded_utf16_col_x(font: &FontMetrics, line: &str, col: usize, tab_size: usize) -> f32 {
+    if line.len() <= STOP_RENDERING_LINE_AFTER_BYTES {
+        return font.line_utf16_col_x(line, col, tab_size);
+    }
+    let mut cut = STOP_RENDERING_LINE_AFTER_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let shown = &line[..cut];
+    let shown_cols = shown.encode_utf16().count();
+    if col <= shown_cols {
+        font.line_utf16_col_x(shown, col, tab_size)
+    } else {
+        font.line_full_width(shown, tab_size) + (col - shown_cols) as f32 * font.char_width
+    }
+}
+
 /// Default VS Code `editor.maxTokenizationLineLength` (lines longer than this skip syntax tokenization).
 pub const DEFAULT_MAX_TOKENIZATION_LINE_LENGTH: usize = 20_000;
 /// VS Code / Monaco large-file optimization byte threshold (20 MiB).
@@ -377,12 +498,18 @@ pub struct EditorView {
     pub find_replace: FindReplaceWidget,
     pub tab_size: usize,
     pub insert_spaces: bool,
+    /// `editor.detectIndentation` result for this document, guessed once: `Some(None)` means
+    /// the text gave no clear answer (use the settings).
+    pub detected_indentation: Option<Option<(bool, usize)>>,
     pub auto_closing_brackets: bool,
     pub context_menu: EditorContextMenu,
     pub custom_comment_config: Option<CommentConfig>,
     pub signature_help: SignatureHelpWidget,
     pub peek_view: PeekViewWidget,
     pub rename_input: RenameInputWidget,
+    /// Short message shown at the cursor, like VS Code's `MessageController` ("No definition
+    /// found for 'x'"). Holds the text and the cursor position it belongs to.
+    pub inline_message: Option<(String, Position)>,
     pub inlay_hints: Vec<EditorInlayHint>,
     pub code_lenses: Vec<EditorCodeLens>,
     pub document_links: Vec<EditorDocumentLink>,
@@ -534,12 +661,14 @@ impl EditorView {
             find_replace: FindReplaceWidget::new(),
             tab_size: 4,
             insert_spaces: true,
+            detected_indentation: None,
             auto_closing_brackets: true,
             context_menu: EditorContextMenu::new(),
             custom_comment_config: None,
             signature_help: SignatureHelpWidget::new(),
             peek_view: PeekViewWidget::new(),
             rename_input: RenameInputWidget::new(),
+            inline_message: None,
             inlay_hints: Vec::new(),
             code_lenses: Vec::new(),
             document_links: Vec::new(),
@@ -2143,8 +2272,31 @@ impl EditorView {
         }
     }
 
+    /// Replace the language inlay hints. Colour decorators are kept: they come from the
+    /// colour provider, not the inlay hint provider.
     pub fn set_inlay_hints(&mut self, hints: Vec<EditorInlayHint>) {
-        self.inlay_hints = hints;
+        self.inlay_hints.retain(|h| h.color_swatch.is_some());
+        self.inlay_hints
+            .extend(hints.into_iter().filter(|h| h.color_swatch.is_none()));
+    }
+
+    /// Replace the colour decorators (`editor.colorDecorators`): a small box of each
+    /// colour drawn before the colour value, given as its position and RGBA bytes.
+    pub fn set_color_decorators(&mut self, colors: Vec<(Position, [u8; 4])>) {
+        self.inlay_hints.retain(|h| h.color_swatch.is_none());
+        self.inlay_hints.extend(
+            colors
+                .into_iter()
+                .map(|(pos, rgba)| EditorInlayHint::color_swatch(pos, rgba)),
+        );
+    }
+
+    /// The colour decorators currently shown, as positions and RGBA bytes.
+    pub fn color_decorators(&self) -> Vec<(Position, [u8; 4])> {
+        self.inlay_hints
+            .iter()
+            .filter_map(|h| h.color_swatch.map(|c| (h.position, c)))
+            .collect()
     }
 
     pub fn set_code_lenses(&mut self, lenses: Vec<EditorCodeLens>) {
@@ -2727,6 +2879,13 @@ impl EditorView {
             let current_filter = self.autocomplete.filter_query.clone();
             self.autocomplete.all_items = merged;
             self.autocomplete.update_filter(&current_filter);
+        } else if trigger_char.is_none() {
+            // Quick suggestions / Ctrl+Space: anchor at the word being typed and filter by it.
+            let (word_start, prefix) = self.completion_word_before_cursor();
+            self.autocomplete.show(lsp_items, word_start, None);
+            if !prefix.is_empty() {
+                self.autocomplete.update_filter(&prefix);
+            }
         } else {
             self.autocomplete.show(lsp_items, trigger_pos, trigger_char);
         }
@@ -2745,7 +2904,7 @@ impl EditorView {
     pub fn caret_x_offset(&self, pos: Position, font: &FontMetrics) -> f32 {
         let buf = self.buffer.read();
         let line_content = buf.get_line_content(pos.line).unwrap_or_default();
-        font.line_utf16_col_x(&line_content, pos.column, self.tab_size)
+        bounded_utf16_col_x(font, &line_content, pos.column, self.tab_size)
     }
 
     fn sync_highlighter_on_edit(&self, min_affected_line: Option<usize>) {
@@ -3117,6 +3276,17 @@ impl EditorView {
     /// Trigger autocomplete when `autocomplete.quick_suggestions` allows quick suggestions
     /// at the current cursor position (respecting live comment/string token scopes).
     pub fn maybe_trigger_quick_suggest(&mut self) -> bool {
+        if self.quick_suggest_allowed_at_cursor() {
+            self.trigger_suggest(None);
+            self.autocomplete.is_visible
+        } else {
+            false
+        }
+    }
+
+    /// Whether `editor.quickSuggestions` wants suggestions for the word before the cursor (not in
+    /// a comment or string unless configured, and the word is long enough).
+    pub fn quick_suggest_allowed_at_cursor(&self) -> bool {
         if self.is_read_only || self.is_large_file() {
             return false;
         }
@@ -3130,18 +3300,32 @@ impl EditorView {
         let scope = self.active_token_scope_at(pos.line, byte_col);
         let in_comment = scope == "comment";
         let in_string = scope == "string";
-        if crate::completion::should_trigger_quick_suggest(
+        crate::completion::should_trigger_quick_suggest(
             &line,
             pos.column,
             in_comment,
             in_string,
             &self.autocomplete.quick_suggestions,
-        ) {
-            self.trigger_suggest(None);
-            self.autocomplete.is_visible
-        } else {
-            false
-        }
+        )
+    }
+
+    /// The word being typed before the cursor and where it starts, as the suggest widget filters
+    /// it (CSS words include `-`, as in `font-family`).
+    pub fn completion_word_before_cursor(&self) -> (Position, String) {
+        let pos = self.primary_position();
+        let lang = self.detected_language_id().unwrap_or_default();
+        let line = self.buffer.read().get_line_content(pos.line).unwrap_or_default();
+        let col_byte = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        let start_byte = line[..col_byte]
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_completion_word_char(&lang, *ch))
+            .last()
+            .map_or(col_byte, |(idx, _)| idx);
+        (
+            Position::new(pos.line, byte_offset_to_utf16_col(&line, start_byte)),
+            line[start_byte..col_byte].to_string(),
+        )
     }
 
     pub fn trigger_suggest(&mut self, trigger_char: Option<char>) {
@@ -3164,7 +3348,7 @@ impl EditorView {
                             .map(|(i, _)| i)
                             .unwrap_or(0);
                         let ch = line[prev_idx..word_start_byte].chars().next().unwrap();
-                        if ch.is_alphanumeric() || ch == '_' {
+                        if is_completion_word_char(&lang, ch) {
                             word_start_byte = prev_idx;
                         } else {
                             break;
@@ -5500,6 +5684,19 @@ impl EditorView {
         self.peek_view.current_preview_edit()
     }
 
+    /// Show a short message at the primary cursor until the next key, click or scroll.
+    pub fn show_inline_message(&mut self, text: impl Into<String>) {
+        self.inline_message = Some((text.into(), self.primary_position()));
+    }
+
+    /// The message shown at the cursor, if it is still showing.
+    pub fn visible_inline_message(&self) -> Option<&str> {
+        self.inline_message
+            .as_ref()
+            .filter(|(_, pos)| *pos == self.primary_position())
+            .map(|(text, _)| text.as_str())
+    }
+
     /// Set or clear a validation error banner inside the active inline Rename input widget.
     pub fn set_rename_error(&mut self, error: Option<String>) {
         self.rename_input.set_error(error);
@@ -6963,7 +7160,41 @@ impl EditorView {
                 self.insert_text(s);
             }
         }
+        if ch == '>' {
+            self.maybe_auto_close_html_tag();
+        }
         self.maybe_trigger_format_on_type(ch);
+    }
+
+    /// `html.autoClosingTags` (on by default in VS Code): typing the `>` of an opening tag such
+    /// as `<p>` inserts `</p>` after the cursor. Void elements, self-closing tags, closing tags
+    /// and `<!...>` are left alone, and so is a tag already followed by its closing tag.
+    fn maybe_auto_close_html_tag(&mut self) {
+        if !matches!(
+            self.language_id.as_deref(),
+            Some("html" | "handlebars" | "razor" | "vue-html" | "php")
+        ) || self.cursor_state.selections.len() != 1
+        {
+            return;
+        }
+        let pos = self.primary_position();
+        let (before, after) = {
+            let buf = self.buffer.read();
+            let Some(line) = buf.get_line_content(pos.line) else {
+                return;
+            };
+            let cut = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+            (line[..cut].to_string(), line[cut..].to_string())
+        };
+        let Some(tag) = html_tag_to_auto_close(&before) else {
+            return;
+        };
+        let closing = format!("</{tag}>");
+        if after.starts_with(&closing) {
+            return;
+        }
+        self.insert_text(&closing);
+        self.set_primary_position(pos);
     }
 
     /// Find matching bracket pair `(cursor_bracket_pos, partner_pos)` when cursor is adjacent
@@ -7584,7 +7815,7 @@ impl EditorView {
         if scan_end.saturating_sub(scan_start) <= 16 {
             for l in scan_start..scan_end {
                 if let Some(line) = buf.get_line_content(l) {
-                    let w = font.line_full_width(&line, tab_size);
+                    let w = bounded_line_width(font, &line, tab_size);
                     if w > max_w {
                         max_w = w;
                     }
@@ -7626,7 +7857,7 @@ impl EditorView {
                     continue;
                 }
                 measured_lines.push(l);
-                let w = font.line_full_width(&line, tab_size);
+                let w = bounded_line_width(font, &line, tab_size);
                 if w > max_w {
                     max_w = w;
                 }
@@ -8337,7 +8568,11 @@ impl View for EditorView {
                     } else {
                         None
                     }
-                } else if self.cursor_state.selections.len() == 1 {
+                } else if self.cursor_state.selections.len() == 1
+                    && buf
+                        .line_len_bytes(primary_pos.line)
+                        .is_some_and(|len| len <= self.max_tokenization_line_length)
+                {
                     let line_c = buf.get_line_content(primary_pos.line).unwrap_or_default();
                     let (ws, we) = self.word_range_in_line(&line_c, primary_pos.column);
                     if ws < we {
@@ -8559,6 +8794,28 @@ impl View for EditorView {
             let seg_text = line_content
                 .get(seg.byte_start..seg.byte_end)
                 .unwrap_or_default();
+            // Like VS Code's `editor.stopRenderingLineAfter`, a very long segment draws and
+            // measures only its first `STOP_RENDERING_LINE_AFTER_BYTES`; positions past that are
+            // placed one character width apart. Shaping a 1 MB line on every frame froze the app.
+            let text_render_end = if seg_text.len() > STOP_RENDERING_LINE_AFTER_BYTES {
+                let mut cut = seg.byte_start + STOP_RENDERING_LINE_AFTER_BYTES;
+                while cut > seg.byte_start && !line_content.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                cut
+            } else {
+                usize::MAX
+            };
+            let (seg_text, rendered_utf16_cols, rendered_width) = if text_render_end == usize::MAX {
+                (seg_text, usize::MAX, 0.0)
+            } else {
+                let shown = &line_content[seg.byte_start..text_render_end];
+                (
+                    shown,
+                    shown.encode_utf16().count(),
+                    font.line_full_width(shown, self.tab_size),
+                )
+            };
             let line_utf16_len: usize = line_content.chars().map(|c| c.len_utf16()).sum();
             let seg_origin_x = text_area_x - scroll_left * font.char_width
                 + seg.wrapped_indent_cols as f32 * font.char_width;
@@ -8608,7 +8865,10 @@ impl View for EditorView {
                 None
             };
             let col_to_seg_x = |u16_col: usize| -> f32 {
-                if let Some(ref il) = line_inlay_layout {
+                let rel_col = u16_col.saturating_sub(seg.utf16_start);
+                if rel_col > rendered_utf16_cols {
+                    rendered_width + (rel_col - rendered_utf16_cols) as f32 * font.char_width
+                } else if let Some(ref il) = line_inlay_layout {
                     il.utf16_col_to_x(&line_content, u16_col, font, self.tab_size)
                 } else {
                     font.line_utf16_col_x(
@@ -9129,7 +9389,9 @@ impl View for EditorView {
                 font.line_full_width(&comp.text, self.tab_size)
             });
 
-            // 5c. Text content for this visual segment
+            // 5c. Text content for this visual segment. Like VS Code's
+            // `editor.stopRenderingLineAfter`, a very long segment draws only its first
+            // `STOP_RENDERING_LINE_AFTER_BYTES`; shaping a 1 MB line froze the app.
             if !seg_text.is_empty() {
                 let push_slice = |scene: &mut Scene,
                                   b0: usize,
@@ -9140,6 +9402,7 @@ impl View for EditorView {
                                   italic: bool,
                                   underline: bool,
                                   strikethrough: bool| {
+                    let b1 = b1.min(text_render_end);
                     if b1 <= b0
                         || !line_content.is_char_boundary(b0)
                         || !line_content.is_char_boundary(b1)
@@ -9738,6 +10001,16 @@ impl View for EditorView {
                                     && rect.min_x() <= code_clip_rect.max_x()
                                     && rect.is_finite_positive()
                                 {
+                                    if let Some(rgba) = hint.color_swatch {
+                                        lsp_widgets::push_color_swatch(
+                                            scene,
+                                            rect,
+                                            rgba,
+                                            font.font_size,
+                                            theme.editor_background,
+                                        );
+                                        continue;
+                                    }
                                     let (bg, fg) = if hint.is_type {
                                         (
                                             theme.editor_extra.inlay_hint_type_bg,
@@ -9798,7 +10071,7 @@ impl View for EditorView {
                         let line_w = line_inlay_layout
                             .as_ref()
                             .map_or_else(
-                                || font.line_full_width(&line_content, self.tab_size),
+                                || bounded_line_width(font, &line_content, self.tab_size),
                                 |il| il.total_width,
                             );
                         let bx = seg_origin_x + line_w + 3.0 * font.char_width;
@@ -10409,6 +10682,7 @@ impl View for EditorView {
         let needs_cursor_anchor = self.autocomplete.is_visible
             || self.signature_help.is_visible
             || self.rename_input.is_visible
+            || self.inline_message.is_some()
             || has_snippet_choice;
         let cursor_anchor_pt = if needs_cursor_anchor {
             self.with_visual_layout(&buf, max_wrap_cols, |visual| {
@@ -10920,6 +11194,11 @@ impl View for EditorView {
             }
         }
 
+        // 8d2. Inline message at the cursor ("No definition found for 'x'")
+        if let (Some(message), Some(anchor)) = (self.visible_inline_message(), cursor_anchor_pt) {
+            render_inline_message(message, anchor, bounds, theme, font, scene);
+        }
+
         // 8e. Live Snippet Choice Dropdown UI overlay (`${1|a,b,c|}`)
         if let Some(ref sess) = self.snippet_session {
             if !sess.finished && sess.is_choice_dropdown_open() {
@@ -11024,6 +11303,17 @@ impl View for EditorView {
         let edits_before = self.undo_stack.past_len();
         let hist_before = self.selection_history.len();
         let redo_before = self.selection_redo_history.len();
+        if self.inline_message.is_some()
+            && matches!(
+                event,
+                InputEvent::KeyDown(_)
+                    | InputEvent::MouseDown(_)
+                    | InputEvent::ScrollWheel(_)
+                    | InputEvent::ImeCommit(_)
+            )
+        {
+            self.inline_message = None;
+        }
         let result = self.handle_editor_event(event, bounds);
         if self.undo_stack.past_len() == edits_before
             && self.selection_history.len() == hist_before
@@ -11035,6 +11325,60 @@ impl View for EditorView {
         }
         result
     }
+}
+
+/// Characters that make up a word for the suggest widget: letters, digits and `_`, plus `-` in
+/// CSS-like languages.
+fn is_completion_word_char(lang: &str, ch: char) -> bool {
+    ch.is_alphanumeric()
+        || ch == '_'
+        || (ch == '-' && matches!(lang, "css" | "scss" | "less"))
+}
+
+/// Draw VS Code's inline message box just above the cursor line (below it at the top edge).
+fn render_inline_message(
+    message: &str,
+    anchor: Point,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
+    if !bounds.is_finite_positive() || !font.is_finite() {
+        return;
+    }
+    let text_w = measure_label_width(message, font, font.font_size);
+    let w = (text_w + 16.0).min((bounds.width() - 8.0).max(0.0));
+    let h = font.line_height + 8.0;
+    if w <= 0.0 {
+        return;
+    }
+    let x = anchor
+        .x
+        .clamp(bounds.min_x() + 4.0, (bounds.max_x() - w - 4.0).max(bounds.min_x() + 4.0));
+    let above = anchor.y - h - 2.0;
+    let y = if above >= bounds.min_y() {
+        above
+    } else {
+        anchor.y + font.line_height + 2.0
+    };
+    let rect = Rect::from_xywh(x, y, w, h);
+    let colors = &theme.interactive;
+    scene.push_finite_quad(
+        Quad::new(rect)
+            .with_background(colors.input_validation_info_bg)
+            .with_border_edges(colors.input_validation_info_border, Edges::all(1.0)),
+    );
+    scene.push_finite_text(
+        GlyphRun::new(
+            message.to_string(),
+            Point::new(x + 8.0, y + 4.0),
+            Rect::from_xywh(x + 8.0, y + 4.0, (w - 16.0).max(0.0), font.line_height),
+            colors.input_validation_info_fg,
+            font.font_size,
+        )
+        .with_font_metrics(font),
+    );
 }
 
 impl EditorView {
@@ -13776,6 +14120,51 @@ mod tests {
     use crate::cursor::Range;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::MouseEvent;
+
+    /// Hand-test note E3: a two-space CSS file is detected as `Spaces: 2`.
+    #[test]
+    fn test_guess_indentation() {
+        let css = "a {\n  color: red;\n  b {\n    x: 1;\n  }\n}\n";
+        let pt = |t: &str| crate::model::PieceTable::from_str(t);
+        assert_eq!(guess_indentation(&pt(css)), Some((true, 2)));
+        let four = "fn a() {\n    let x = 1;\n    if x {\n        y();\n    }\n}\n";
+        assert_eq!(guess_indentation(&pt(four)), Some((true, 4)));
+        assert_eq!(guess_indentation(&pt("a\n\tb\n\tc\n")), Some((false, 0)));
+        assert_eq!(guess_indentation(&pt("one\ntwo\n")), None);
+    }
+
+    /// Hand-test notes E6 / L1: typing `<p>` in HTML adds `</p>` after the cursor.
+    #[test]
+    fn test_html_auto_closing_tags() {
+        assert_eq!(html_tag_to_auto_close("<p>").as_deref(), Some("p"));
+        assert_eq!(
+            html_tag_to_auto_close("  <div class=\"a > b\">").as_deref(),
+            None,
+            "a quote still open means the > is inside an attribute"
+        );
+        assert_eq!(
+            html_tag_to_auto_close("<my-el data-x='1'>").as_deref(),
+            Some("my-el")
+        );
+        for no in ["<br>", "<img src=\"a.png\">", "</p>", "<!DOCTYPE html>", "<a/>", "a > b"] {
+            assert_eq!(html_tag_to_auto_close(no), None, "{no}");
+        }
+
+        let mut view = EditorView::from_str("");
+        view.language_id = Some("html".to_string());
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        for ch in "<p>".chars() {
+            view.handle_event(
+                &InputEvent::KeyDown(
+                    rustcode_platform::render::KeyEvent::new(KeyCode::Char(ch), Modifiers::none())
+                        .with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        assert_eq!(view.text(), "<p></p>");
+        assert_eq!(view.primary_position(), Position::new(0, 3));
+    }
 
     #[test]
     fn test_editor_view_render_and_input() {
@@ -17031,6 +17420,49 @@ mod tests {
     }
 
     #[test]
+    fn completion_word_includes_dashes_only_in_css() {
+        let text = "  font-fa\n";
+        let mut css = EditorView::new(Arc::new(RwLock::new(crate::model::PieceTable::from_str(text))));
+        css.language_id = Some("css".to_string());
+        css.jump_to_position_and_unfold(Position::new(0, 9));
+        assert_eq!(
+            css.completion_word_before_cursor(),
+            (Position::new(0, 2), "font-fa".to_string())
+        );
+        let mut js = EditorView::new(Arc::new(RwLock::new(crate::model::PieceTable::from_str(text))));
+        js.language_id = Some("javascript".to_string());
+        js.jump_to_position_and_unfold(Position::new(0, 9));
+        assert_eq!(
+            js.completion_word_before_cursor(),
+            (Position::new(0, 7), "fa".to_string())
+        );
+    }
+
+    #[test]
+    fn inline_message_shows_at_cursor_until_the_next_key() {
+        let buffer = Arc::new(RwLock::new(crate::model::PieceTable::from_str("let total = add(1, 2);\n")));
+        let mut view = EditorView::new(buffer);
+        view.jump_to_position_and_unfold(Position::new(0, 13));
+        view.show_inline_message("No definition found for 'add'");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("No definition found for 'add'"));
+
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.visible_inline_message(), None);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.contains_text("No definition found"));
+    }
+
+    #[test]
     fn test_editor_view_phase9_m1_widgets_and_semantic_tokens() {
         let mut view = EditorView::from_str("fn compute(alpha: i32) -> i32 {\n    alpha + 1\n}\n");
         let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 600.0);
@@ -17070,6 +17502,7 @@ mod tests {
             padding_left: true,
             padding_right: false,
             tooltip: None,
+            color_swatch: None,
         }]);
         view.set_code_lenses(vec![EditorCodeLens {
             line: 0,
@@ -19515,6 +19948,7 @@ mod tests {
             padding_left: true,
             padding_right: true,
             tooltip: None,
+            color_swatch: None,
         }]);
         lsp_v.set_code_lenses(vec![EditorCodeLens {
             line: 0,

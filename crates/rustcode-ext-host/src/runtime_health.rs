@@ -113,7 +113,15 @@ pub fn inspect_node_runtime(
         }
     };
 
-    let output = Command::new(&candidate).arg("--version").output();
+    let mut version_cmd = Command::new(&candidate);
+    version_cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        version_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = version_cmd.output();
     match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);

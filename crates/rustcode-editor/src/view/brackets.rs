@@ -7,6 +7,37 @@
 use crate::cursor::Position;
 use crate::model::piece_table::PieceTable;
 use crate::model::{byte_offset_to_utf16_col, utf16_col_to_byte_offset};
+
+/// Lines longer than this get no bracket colours, guides or matching (VS Code stops the same
+/// features at `editor.maxTokenizationLineLength`). Scanning them on every frame froze the
+/// app on a single-line 1 MB JSON file.
+pub const BRACKET_MAX_LINE_LEN: usize = 20_000;
+
+/// UTF-16 column of increasing byte offsets in one line, in one pass over the line.
+struct Utf16Cursor {
+    byte: usize,
+    col: usize,
+}
+
+impl Utf16Cursor {
+    fn new() -> Self {
+        Self { byte: 0, col: 0 }
+    }
+
+    fn col_at(&mut self, line: &str, byte_offset: usize) -> usize {
+        if byte_offset < self.byte {
+            *self = Self::new();
+        }
+        let end = byte_offset.min(line.len());
+        if let Some(chunk) = line.get(self.byte..end) {
+            self.col += chunk.chars().map(char::len_utf16).sum::<usize>();
+            self.byte = end;
+            self.col
+        } else {
+            byte_offset_to_utf16_col(line, byte_offset)
+        }
+    }
+}
 use rustcode_platform::render::Rgba;
 
 /// Maximum lines scanned above/below cursor in `matching_bracket_pair` (zero full-buffer `to_string()`).
@@ -443,6 +474,12 @@ pub fn matching_bracket_pair(
         return None;
     }
 
+    if buf
+        .line_len_bytes(pos.line)
+        .is_some_and(|len| len > BRACKET_MAX_LINE_LEN)
+    {
+        return None;
+    }
     let win_start = pos.line.saturating_sub(BRACKET_MATCH_MAX_LINE_WINDOW);
     let win_end = (pos.line + BRACKET_MATCH_MAX_LINE_WINDOW).min(line_count - 1);
 
@@ -641,11 +678,15 @@ pub fn compute_visible_brackets_with_cursor(
             }
         }
 
+        if line.len() > BRACKET_MAX_LINE_LEN {
+            continue;
+        }
         let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
         let line_brackets = lex.scan_line_brackets_with_pairs(&line, active_pairs);
+        let mut cols = Utf16Cursor::new();
 
         for (byte_idx, b) in line_brackets {
-            let utf16_col = byte_offset_to_utf16_col(&line, byte_idx);
+            let utf16_col = cols.col_at(&line, byte_idx);
             if is_open_in_pairs(b, active_pairs) {
                 let depth = stack.len();
                 stack.push(StackEntry {
@@ -744,10 +785,14 @@ pub fn compute_visible_brackets_with_cursor(
                 let Some(line) = buf.get_line_content(line_idx) else {
                     continue;
                 };
+                if line.len() > BRACKET_MAX_LINE_LEN {
+                    continue;
+                }
                 let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
                 let line_brackets = lex.scan_line_brackets_with_pairs(&line, active_pairs);
+                let mut cols = Utf16Cursor::new();
                 for (byte_idx, b) in line_brackets {
-                    let utf16_col = byte_offset_to_utf16_col(&line, byte_idx);
+                    let utf16_col = cols.col_at(&line, byte_idx);
                     if is_open_in_pairs(b, active_pairs) {
                         let depth = stack.len();
                         stack.push(StackEntry {

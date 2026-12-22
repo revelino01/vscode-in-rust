@@ -228,6 +228,11 @@ pub struct AccessKitBridge {
     prev_root: Option<NodeId>,
     prev_focus: Option<NodeId>,
     text_run_meta: HashMap<NodeId, TextRunMeta>,
+    /// Node ids already emitted while converting the current tree, used to keep a duplicate
+    /// string id from becoming a duplicate child (which makes AccessKit panic).
+    emitted: std::collections::HashSet<NodeId>,
+    /// String ids already reported as duplicates, so each is logged once.
+    warned_duplicates: std::collections::HashSet<String>,
 }
 
 impl Default for AccessKitBridge {
@@ -246,6 +251,8 @@ impl AccessKitBridge {
             prev_root: None,
             prev_focus: None,
             text_run_meta: HashMap::new(),
+            emitted: std::collections::HashSet::new(),
+            warned_duplicates: std::collections::HashSet::new(),
         }
     }
 
@@ -295,6 +302,7 @@ impl AccessKitBridge {
         let mut next_nodes_ordered: Vec<(NodeId, Node)> = Vec::new();
         let mut next_parents: HashMap<NodeId, Option<NodeId>> = HashMap::new();
         let mut next_run_meta: HashMap<NodeId, TextRunMeta> = HashMap::new();
+        self.emitted.clear();
 
         let root_id = self.convert_subtree(
             &tree.root,
@@ -503,7 +511,30 @@ impl AccessKitBridge {
         out_parents: &mut HashMap<NodeId, Option<NodeId>>,
         out_run_meta: &mut HashMap<NodeId, TextRunMeta>,
     ) -> NodeId {
-        let node_id = self.ids.get_or_insert(&node.id);
+        let mut node_id = self.ids.get_or_insert(&node.id);
+        let mut owner_str_id = std::borrow::Cow::Borrowed(node.id.as_str());
+        if !self.emitted.insert(node_id) {
+            // Two nodes share one string id (for example the same file shown in two editor
+            // groups). Give the repeat a stable, distinct id instead of sending AccessKit a
+            // duplicate child, which panics and closes the app.
+            if self.warned_duplicates.insert(node.id.clone()) {
+                eprintln!(
+                    "[accessibility] duplicate node id '{}'; giving the repeat a unique id",
+                    node.id
+                );
+            }
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{}#dup.{n}", node.id);
+                let candidate_id = self.ids.get_or_insert(&candidate);
+                if self.emitted.insert(candidate_id) {
+                    node_id = candidate_id;
+                    owner_str_id = std::borrow::Cow::Owned(candidate);
+                    break;
+                }
+                n += 1;
+            }
+        }
         out_parents.insert(node_id, parent);
 
         let role = map_role_to_accesskit(node.role);
@@ -677,7 +708,7 @@ impl AccessKitBridge {
         if node.role.supports_text_runs() {
             if let Some(text) = &node.value {
                 let (run_nodes, selection) = self.build_text_runs(
-                    &node.id,
+                    &owner_str_id,
                     text,
                     node.text_selection,
                     node.bounds,
@@ -1160,6 +1191,56 @@ mod tests {
         .with_child(live_region);
 
         AccessibilityTree::new(root)
+    }
+
+    /// Hand-test bug C2: splitting an editor showed the same file in two groups with one id,
+    /// and AccessKit panicked on the duplicate child. Every emitted node must be unique and
+    /// have exactly one parent.
+    #[test]
+    fn test_duplicate_string_ids_never_become_duplicate_children() {
+        let editor = |focused: bool| {
+            AccessibleNode::new(
+                "workbench.editor.text.file:///main.rs",
+                AccessibleRole::TextEditor,
+                "main.rs",
+                Rect::from_xywh(0.0, 0.0, 300.0, 200.0),
+            )
+            .with_value("fn main() {}\nlet x = 1;")
+            .with_focused(focused)
+        };
+        let root = AccessibleNode::new(
+            "workbench.window",
+            AccessibleRole::Window,
+            "RustCode",
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0),
+        )
+        .with_child(
+            AccessibleNode::new("g0", AccessibleRole::Panel, "Group 1", Rect::from_xywh(0.0, 0.0, 400.0, 600.0))
+                .with_child(editor(false)),
+        )
+        .with_child(
+            AccessibleNode::new("g1", AccessibleRole::Panel, "Group 2", Rect::from_xywh(400.0, 0.0, 400.0, 600.0))
+                .with_child(editor(true)),
+        );
+        let tree = AccessibilityTree::new(root);
+        let mut bridge = AccessKitBridge::new();
+        for update in [bridge.build_full_update(&tree), bridge.build_full_update(&tree)] {
+            let mut ids = HashSet::new();
+            let mut child_refs: HashMap<NodeId, usize> = HashMap::new();
+            for (id, node) in &update.nodes {
+                assert!(ids.insert(*id), "node {id:?} emitted twice");
+                for child in node.children() {
+                    *child_refs.entry(*child).or_default() += 1;
+                }
+            }
+            for (child, count) in child_refs {
+                assert_eq!(count, 1, "child {child:?} has {count} parents");
+                assert!(ids.contains(&child), "child {child:?} missing from update");
+            }
+        }
+        assert!(bridge
+            .node_id_for("workbench.editor.text.file:///main.rs#dup.2")
+            .is_some());
     }
 
     #[test]

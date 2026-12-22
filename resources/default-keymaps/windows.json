@@ -234,5 +234,7 @@
   {"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"editorTextFocus && selectionAnchorSet"},
   {"key":"ctrl+k f12","command":"editor.action.revealDefinitionAside","when":"editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor"},
   {"key":"ctrl+shift+j","command":"workbench.action.search.toggleQueryDetails","when":"inSearchEditor || searchViewletFocus"},
-  {"key":"ctrl+k e","command":"workbench.files.action.focusOpenEditorsView"}
+  {"key":"ctrl+k e","command":"workbench.files.action.focusOpenEditorsView"},
+  {"key":"ctrl+shift+v","command":"markdown.showPreview","when":"!notebookEditorFocused && editorLangId == 'markdown'"},
+  {"key":"ctrl+k v","command":"markdown.showPreviewToSide","when":"!notebookEditorFocused && editorLangId == 'markdown'"}
 ]

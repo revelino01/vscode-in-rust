@@ -474,6 +474,23 @@ impl LspClientManager {
         }
     }
 
+    /// Whether any document formatter (a running server that advertises formatting,
+    /// or the built-in service) can format `language_id` documents. A server whose
+    /// capabilities are not known yet counts as a formatter.
+    pub fn has_document_formatter(&self, language_id: &str) -> bool {
+        if let Some(client) = self.get_client(language_id) {
+            let advertised = client.server_capabilities().map(|caps| {
+                caps.document_formatting_provider
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v, Value::Bool(false)))
+            });
+            if advertised.unwrap_or(true) {
+                return true;
+            }
+        }
+        BuiltinLanguageService::supports_formatting(language_id)
+    }
+
     pub async fn request_range_formatting(
         &self,
         uri: &str,
@@ -756,6 +773,26 @@ impl LspClientManager {
             client.prepare_rename(uri, position).await
         } else {
             Ok(None)
+        }
+    }
+
+    /// How the running server for `language_id` supports rename: `None` when there is
+    /// no server or it does not rename, `Some(true)` when it answers `prepareRename`, and
+    /// `Some(false)` when it renames without a prepare step. A server whose capabilities
+    /// are not known yet is taken to answer `prepareRename`.
+    pub fn rename_support(&self, language_id: &str) -> Option<bool> {
+        let client = self.get_client(language_id)?;
+        let Some(caps) = client.server_capabilities() else {
+            return Some(true);
+        };
+        match caps.rename_provider.as_ref()? {
+            Value::Bool(false) | Value::Null => None,
+            Value::Object(opts) => Some(
+                opts.get("prepareProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            _ => Some(false),
         }
     }
 

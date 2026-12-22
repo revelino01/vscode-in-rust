@@ -508,14 +508,55 @@ impl ContextMenuRegistry {
             None,
             "1_modification@4",
         );
-        self.push_builtin(
-            "editor/context",
-            "actions.find",
-            "Find",
-            Some("Ctrl+F"),
-            None,
-            "9_cutcopypaste@1",
-        );
+        // VS Code's remaining editor context menu groups: modification, clipboard, commands.
+        for (command, label, shortcut, when, group) in [
+            (
+                "editor.action.changeAll",
+                "Change All Occurrences",
+                Some("Ctrl+F2"),
+                Some("!editorReadonly"),
+                "1_modification@5",
+            ),
+            (
+                "editor.action.refactor",
+                "Refactor...",
+                Some("Ctrl+Shift+R"),
+                Some("!editorReadonly"),
+                "1_modification@6",
+            ),
+            (
+                "editor.action.sourceAction",
+                "Source Action...",
+                None,
+                Some("!editorReadonly"),
+                "1_modification@7",
+            ),
+            (
+                "editor.action.clipboardCutAction",
+                "Cut",
+                Some("Ctrl+X"),
+                Some("!editorReadonly"),
+                "9_cutcopypaste@1",
+            ),
+            ("editor.action.clipboardCopyAction", "Copy", Some("Ctrl+C"), None, "9_cutcopypaste@2"),
+            (
+                "editor.action.clipboardPasteAction",
+                "Paste",
+                Some("Ctrl+V"),
+                Some("!editorReadonly"),
+                "9_cutcopypaste@3",
+            ),
+            ("actions.find", "Find", Some("Ctrl+F"), None, "9_cutcopypaste@4"),
+            (
+                "workbench.action.showCommands",
+                "Command Palette...",
+                Some("Ctrl+Shift+P"),
+                None,
+                "z_commands@1",
+            ),
+        ] {
+            self.push_builtin("editor/context", command, label, shortcut, when, group);
+        }
 
         // Editor title toolbar & tab title context menu
         self.push_builtin(
@@ -716,6 +757,52 @@ impl ContextMenuRegistry {
             Some("explorerResourceSelected"),
             "2_files@1",
         );
+        for (command, label, shortcut, when, group) in [
+            (
+                "openInTerminal",
+                "Open in Integrated Terminal",
+                None,
+                Some("explorerResourceSelected"),
+                "2_files@2",
+            ),
+            (
+                "compareFiles",
+                "Compare with Selected",
+                None,
+                Some("explorerResourceSelected && resourceSelectedForCompare && !explorerResourceIsFolder"),
+                "3_compare@2",
+            ),
+            (
+                "selectForCompare",
+                "Select for Compare",
+                None,
+                Some("explorerResourceSelected && !explorerResourceIsFolder"),
+                "3_compare@3",
+            ),
+            (
+                "filesExplorer.cut",
+                "Cut",
+                Some("Ctrl+X"),
+                Some("explorerResourceSelected && !explorerResourceIsRoot"),
+                "5_cutcopypaste@1",
+            ),
+            (
+                "filesExplorer.copy",
+                "Copy",
+                Some("Ctrl+C"),
+                Some("explorerResourceSelected && !explorerResourceIsRoot"),
+                "5_cutcopypaste@2",
+            ),
+            (
+                "filesExplorer.paste",
+                "Paste",
+                Some("Ctrl+V"),
+                Some("filesExplorerCanPaste"),
+                "5_cutcopypaste@3",
+            ),
+        ] {
+            self.push_builtin("explorer/context", command, label, shortcut, when, group);
+        }
         self.push_builtin(
             "explorer/context",
             "renameFile",
@@ -2066,6 +2153,52 @@ mod tests {
             e,
             MenuDisplayEntry::Item { command, .. } if command == "editor.action.rename"
         )));
+    }
+
+    #[test]
+    fn editor_and_explorer_context_menus_have_vscode_items() {
+        let reg = ContextMenuRegistry::new();
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("editorReadonly", false);
+        let commands = |location: &str| -> Vec<String> {
+            reg.resolve(location, &ctx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    MenuDisplayEntry::Item { command, .. } => Some(command),
+                    _ => None,
+                })
+                .collect()
+        };
+        let editor = commands("editor/context");
+        for id in [
+            "editor.action.changeAll",
+            "editor.action.refactor",
+            "editor.action.sourceAction",
+            "editor.action.clipboardCutAction",
+            "editor.action.clipboardCopyAction",
+            "editor.action.clipboardPasteAction",
+            "workbench.action.showCommands",
+        ] {
+            assert!(editor.iter().any(|c| c == id), "editor menu lacks {id}");
+        }
+        let cut = editor.iter().position(|c| c == "editor.action.clipboardCutAction").unwrap();
+        let paste = editor.iter().position(|c| c == "editor.action.clipboardPasteAction").unwrap();
+        assert!(cut < paste);
+        assert_eq!(editor.last().map(String::as_str), Some("workbench.action.showCommands"));
+
+        ctx.set_bool("explorerResourceSelected", true);
+        ctx.set_bool("explorerResourceIsFolder", false);
+        ctx.set_bool("explorerResourceIsRoot", false);
+        let explorer = commands("explorer/context");
+        for id in ["openInTerminal", "selectForCompare", "filesExplorer.cut", "filesExplorer.copy"] {
+            assert!(explorer.iter().any(|c| c == id), "explorer menu lacks {id}");
+        }
+        assert!(!explorer.iter().any(|c| c == "compareFiles" || c == "filesExplorer.paste"));
+        ctx.set_bool("resourceSelectedForCompare", true);
+        ctx.set_bool("filesExplorerCanPaste", true);
+        let explorer = commands("explorer/context");
+        assert!(explorer.iter().any(|c| c == "compareFiles"));
+        assert!(explorer.iter().any(|c| c == "filesExplorer.paste"));
     }
 
     #[test]

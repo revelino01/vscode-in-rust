@@ -1321,7 +1321,7 @@ async fn multi_file_refactoring_session() {
     assert!(win.click_a11y_node("src") || win.click_scene_text("src"));
     assert!(win.click_a11y_node("legacy.rs") || win.click_scene_text("legacy.rs"));
     win.dispatch_key(KeyCode::F2, Modifiers::none(), None);
-    win.type_text("modern.rs");
+    win.type_text("modern");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
     assert!(ws.exists("src/modern.rs") && !ws.exists("src/legacy.rs"));
 

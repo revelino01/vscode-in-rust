@@ -73,6 +73,16 @@ pub enum FocusedRegion {
     CommandPalette,
 }
 
+/// The view Go to Line returns to when it is cancelled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GotoLinePreview {
+    pub uri: String,
+    pub scroll_top: f32,
+    pub scroll_left: f32,
+    /// The line currently previewed (0-based).
+    pub line: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkbenchSash {
     Sidebar,
@@ -177,7 +187,12 @@ pub struct WorkbenchView {
     /// 1-based line clicked on a Git gutter diff indicator (consumed by `WorkbenchWindow`).
     pub pending_git_gutter_peek_line: Option<usize>,
     pub command_palette: Option<CommandPaletteView>,
+    /// Commands run from the Command Palette, most recent first ("recently used").
+    pub command_palette_history: Vec<String>,
     pub is_command_palette_open: bool,
+    /// Where the active editor was scrolled before Go to Line started previewing, so
+    /// cancelling the picker puts the view back.
+    pub goto_line_preview: Option<GotoLinePreview>,
     pub notifications: NotificationsOverlay,
     pub prompt_overlay: PromptOverlay,
     pub refactor_preview: RefactorPreviewOverlay,
@@ -216,6 +231,38 @@ impl Default for WorkbenchView {
 }
 
 impl WorkbenchView {
+    /// Open `path` in the editor area through the encoding-aware loader, so a non-UTF-8 or
+    /// binary file never opens as an empty buffer that a save would write over the file.
+    pub(crate) fn open_path_in_editor(
+        &mut self,
+        uri: &str,
+        title: &str,
+        path: &std::path::Path,
+        is_preview: bool,
+    ) -> bool {
+        let auto_guess = self
+            .cached_config
+            .as_ref()
+            .and_then(|c| c.get_for_resource::<bool>("files.autoGuessEncoding", Some(path)))
+            .unwrap_or(false);
+        match self
+            .editor_area
+            .open_file_from_disk(uri, title, path, is_preview, auto_guess)
+        {
+            Ok(()) => true,
+            Err(e) => {
+                self.notifications.push_builtin_toast(
+                    "builtin:openFileFailed",
+                    rustcode_ext_host::window::NotificationSeverity::Error,
+                    &format!("Unable to open '{title}': {e}"),
+                    None,
+                    &[],
+                );
+                false
+            }
+        }
+    }
+
     pub fn new() -> Self {
         let mut status_bar = StatusBarView::default();
         status_bar.model.set_item(StatusBarItem {
@@ -261,7 +308,9 @@ impl WorkbenchView {
             debug_hover: DebugHoverModel::new(),
             pending_git_gutter_peek_line: None,
             command_palette: None,
+            command_palette_history: Vec::new(),
             is_command_palette_open: false,
+            goto_line_preview: None,
             notifications: NotificationsOverlay::new(),
             prompt_overlay: PromptOverlay::new(),
             refactor_preview: RefactorPreviewOverlay::new(),
@@ -656,6 +705,7 @@ impl WorkbenchView {
     }
 
     pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
+        self.goto_line_preview = None;
         self.editor_area.clear_all_drag_state();
         palette_view.localizer = self.localizer.clone();
         palette_view.file_icons = self.explorer.file_icons.clone();
@@ -664,9 +714,83 @@ impl WorkbenchView {
         self.focused_region = FocusedRegion::CommandPalette;
     }
 
+    /// Remember a command run from the palette, most recent first, like VS Code's
+    /// `workbench.commandPalette.history` (50 entries).
+    pub fn record_palette_command(&mut self, command_id: &str) {
+        self.command_palette_history.retain(|id| id != command_id);
+        self.command_palette_history.insert(0, command_id.to_string());
+        self.command_palette_history.truncate(50);
+    }
+
     pub fn close_command_palette(&mut self) {
         self.is_command_palette_open = false;
         self.focused_region = FocusedRegion::Editor;
+    }
+
+    /// While Go to Line is open, scroll the active editor so the typed line is in the
+    /// middle of the view, as VS Code does before the line is picked.
+    fn preview_goto_line(&mut self) {
+        let Some(palette) = self.command_palette.as_ref() else {
+            return;
+        };
+        if palette.model.mode != QuickInputMode::Line {
+            return;
+        }
+        let crate::quickinput::GotoLineParseResult::Valid { line_1based, .. } =
+            crate::quickinput::parse_goto_line_query(&palette.model.query)
+        else {
+            return;
+        };
+        let Some(uri) = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+        else {
+            return;
+        };
+        let Some(editor) = self.editor_area.active_editor_mut() else {
+            return;
+        };
+        let line = line_1based.saturating_sub(1);
+        match &self.goto_line_preview {
+            Some(p) if p.uri == uri && p.line == Some(line) => return,
+            Some(p) if p.uri == uri => {}
+            _ => {
+                self.goto_line_preview = Some(GotoLinePreview {
+                    uri: uri.clone(),
+                    scroll_top: editor.scroll_top,
+                    scroll_left: editor.scroll_left,
+                    line: None,
+                });
+            }
+        }
+        let pos = rustcode_editor::Position::new(line, 0);
+        editor.reveal_range(rustcode_editor::Range::new(pos, pos), 1);
+        if let Some(p) = self.goto_line_preview.as_mut() {
+            p.line = Some(line);
+        }
+    }
+
+    /// Put the editor back where it was before Go to Line previewed a line.
+    fn restore_goto_line_preview(&mut self) {
+        let Some(preview) = self.goto_line_preview.take() else {
+            return;
+        };
+        let same_editor = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .is_some_and(|t| t.uri == preview.uri);
+        if !same_editor {
+            return;
+        }
+        if let Some(editor) = self.editor_area.active_editor_mut() {
+            editor.scroll_top = preview.scroll_top;
+            editor.scroll_left = preview.scroll_left;
+        }
     }
 
     /// Returns `true` when any modal popup, overlay dialog, context menu, or titlebar dropdown is open.
@@ -1204,12 +1328,7 @@ impl WorkbenchView {
                 let title = path
                     .file_name()
                     .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                    String::new()
-                } else {
-                    std::fs::read_to_string(&path).unwrap_or_default()
-                };
-                self.editor_area.open_file(&target_uri, title, &content, true);
+                self.open_path_in_editor(&target_uri, title, &path, true);
                 if let Some(active_editor) = self.editor_area.active_editor_mut() {
                     active_editor.jump_to_position_and_unfold(rustcode_editor::Position::new(
                         line.saturating_sub(1),
@@ -1476,15 +1595,8 @@ impl WorkbenchView {
                     let title = path
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                        String::new()
-                    } else {
-                        std::fs::read_to_string(&path).unwrap_or_default()
-                    };
-                    crate::window::report_slow("open: read file", started);
-                    let started = std::time::Instant::now();
-                    self.editor_area.open_file(&target_uri, title, &content, true);
-                    crate::window::report_slow("open: create editor", started);
+                    self.open_path_in_editor(&target_uri, title, &path, true);
+                    crate::window::report_slow("open: read file and create editor", started);
                     let started = std::time::Instant::now();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     crate::window::report_slow("open: breadcrumbs", started);
@@ -1498,8 +1610,7 @@ impl WorkbenchView {
                     let title = path
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path).unwrap_or_default();
-                    self.editor_area.open_file(&target_uri, title, &content, false);
+                    self.open_path_in_editor(&target_uri, title, &path, false);
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     self.last_action =
                         Some(WorkbenchAction::ExplorerAction(ExplorerAction::CreateFile(path)));
@@ -1602,13 +1713,7 @@ impl WorkbenchView {
                         let title = path
                             .file_name()
                             .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                        let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some()
-                        {
-                            String::new()
-                        } else {
-                            std::fs::read_to_string(&path).unwrap_or_default()
-                        };
-                        self.editor_area.open_file(&target_uri, title, &content, false);
+                        self.open_path_in_editor(&target_uri, title, &path, false);
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                         self.focused_region = FocusedRegion::Editor;
                         self.last_action = Some(WorkbenchAction::OpenFile(path));
@@ -1939,12 +2044,7 @@ impl WorkbenchView {
                             .find_open_tab_uri_for_path(&path)
                             .unwrap_or_else(|| uri.clone())
                     };
-                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                        String::new()
-                    } else {
-                        std::fs::read_to_string(&path).unwrap_or_default()
-                    };
-                    self.editor_area.open_file(&target_uri, title, &content, true);
+                    self.open_path_in_editor(&target_uri, title, &path, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.jump_to_position_and_unfold(position);
                         if let Some(file_diags) = self.problems_panel.files.get(&uri) {
@@ -1981,8 +2081,7 @@ impl WorkbenchView {
                     let title = path_buf
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                    self.editor_area.open_file(p, title, &content, true);
+                    self.open_path_in_editor(p, title, &path_buf, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.set_primary_position(rustcode_editor::Position::new(
                             (*line as usize).saturating_sub(1),
@@ -2003,8 +2102,7 @@ impl WorkbenchView {
                     let title = path_buf
                         .file_name()
                         .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                    self.editor_area.open_file(path, title, &content, true);
+                    self.open_path_in_editor(path, title, &path_buf, true);
                     if let Some(active_editor) = self.editor_area.active_editor_mut() {
                         active_editor.set_primary_position(rustcode_editor::Position::new(
                             (*line as usize).saturating_sub(1),
@@ -2046,6 +2144,9 @@ impl WorkbenchView {
             }
             "scm" => {
                 let res = self.scm_view.handle_event(event, rect);
+                if let Some(anchor) = self.scm_view.commit_menu_request.take() {
+                    self.open_scm_commit_menu(anchor);
+                }
                 self.sync_scm_status_bar();
                 if let Some(scm_act) = self.scm_view.last_action.take() {
                     if let ScmAction::OpenDiff {
@@ -2365,6 +2466,25 @@ impl WorkbenchView {
         self.context_menu.open("explorer/title", pos, entries, None);
     }
 
+    /// The menu under the arrow beside the Commit button, with the other kinds of commit
+    /// VS Code offers there and in its `...` > Commit menu.
+    pub fn open_scm_commit_menu(&mut self, pos: Point) {
+        let item = |label: &str, command: &str| MenuDisplayEntry::Item {
+            command: command.to_string(),
+            label: label.to_string(),
+            shortcut: None,
+        };
+        let entries = vec![
+            item("Commit", "git.commit"),
+            item("Commit (Amend)", "git.commitAmend"),
+            item("Commit Staged (Signed Off)", "git.commitStagedSigned"),
+            item("Commit (No Verify)", "git.commitNoVerify"),
+            MenuDisplayEntry::Separator,
+            item("Undo Last Commit", "git.undoCommit"),
+        ];
+        self.context_menu.open("scm/commit", pos, entries, None);
+    }
+
     /// The `...` menu of the editor title.
     pub fn open_editor_title_menu(&mut self, pos: Point) {
         let item = |label: &str, command: &str| MenuDisplayEntry::Item {
@@ -2654,6 +2774,11 @@ impl WorkbenchView {
             ctx.set_bool("explorerResourceIsFolder", false);
             ctx.set_bool("explorerResourceIsRoot", false);
         }
+        ctx.set_bool("filesExplorerCanPaste", self.explorer.can_paste());
+        ctx.set_bool(
+            "resourceSelectedForCompare",
+            self.explorer.compare_source.is_some(),
+        );
         let entries = self.context_menu_registry.resolve(location.as_id(), &ctx);
         self.context_menu.open(location.as_id(), pos, entries, context_path);
     }
@@ -2808,6 +2933,7 @@ impl WorkbenchView {
             .editor_area
             .content_rect_for_group(group_id, group_rect);
         let pane_focused = editor_focused && is_active_group;
+        let first_content_child = parent.children.len();
 
         if let Some(tab) = group.active_tab() {
             if let Some(diff_view) = self.editor_area.diff_editors.get(&tab.uri) {
@@ -2998,6 +3124,20 @@ impl WorkbenchView {
                 )
                 .with_focused(pane_focused),
             );
+        }
+
+        // The same file can be shown in several groups. Keep the active group's ids as they
+        // are and scope the other groups' copies by group, so no two nodes share an id.
+        let shown_elsewhere = group.active_tab().is_some_and(|tab| {
+            self.editor_area.model.groups.iter().any(|g| {
+                g.id != group_id && g.active_tab().is_some_and(|t| t.uri == tab.uri)
+            })
+        });
+        if !legacy_ids && !is_active_group && shown_elsewhere {
+            let scope = format!("workbench.editorGroup.{group_id}/");
+            for child in &mut parent.children[first_content_child..] {
+                scope_accessible_ids(child, &scope);
+            }
         }
     }
 
@@ -4505,10 +4645,22 @@ impl View for WorkbenchView {
             }
             if let Some(palette) = &mut self.command_palette {
                 let res = palette.handle_event(event, regions.command_palette);
+                if palette.last_action.is_none() {
+                    self.preview_goto_line();
+                }
+                let Some(palette) = self.command_palette.as_mut() else {
+                    return res;
+                };
                 if let Some(action) = &palette.last_action {
+                    if !matches!(action, PaletteAction::Close) {
+                        self.goto_line_preview = None;
+                    }
                     match action {
                         PaletteAction::Execute(cmd) => {
                             let cmd_str = cmd.clone();
+                            if palette.model.mode == crate::quickinput::QuickInputMode::Command {
+                                self.record_palette_command(&cmd_str);
+                            }
                             self.close_command_palette();
                             self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd_str));
                             return EventResult::Consumed;
@@ -4525,12 +4677,7 @@ impl View for WorkbenchView {
                             let title = path_clone
                                 .file_name()
                                 .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                            let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                                String::new()
-                            } else {
-                                std::fs::read_to_string(&path_clone).unwrap_or_default()
-                            };
-                            self.editor_area.open_file(&target_uri, title, &content, false);
+                            self.open_path_in_editor(&target_uri, title, &path_clone, false);
                             if let Some(l) = line_val {
                                 let target_pos = rustcode_editor::Position::new(
                                     l.saturating_sub(1),
@@ -4560,6 +4707,7 @@ impl View for WorkbenchView {
                         }
                         PaletteAction::Close => {
                             self.close_command_palette();
+                            self.restore_goto_line_preview();
                             return EventResult::Consumed;
                         }
                     }
@@ -4568,6 +4716,7 @@ impl View for WorkbenchView {
                 if let InputEvent::MouseDown(mouse) = event {
                     if !regions.command_palette.contains(mouse.position) {
                         self.close_command_palette();
+                        self.restore_goto_line_preview();
                         return EventResult::Consumed;
                     }
                 }
@@ -5392,9 +5541,7 @@ impl View for WorkbenchView {
                                     .source_path
                                     .file_name()
                                     .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                let content =
-                                    std::fs::read_to_string(&drag.source_path).unwrap_or_default();
-                                self.editor_area.open_file(&uri, title, &content, false);
+                                self.open_path_in_editor(&uri, title, &drag.source_path, false);
                                 self.focused_region = FocusedRegion::Editor;
                                 self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                                 self.last_action = Some(WorkbenchAction::OpenFile(drag.source_path));
@@ -5501,6 +5648,13 @@ impl View for WorkbenchView {
     }
 }
 
+fn scope_accessible_ids(node: &mut AccessibleNode, scope: &str) {
+    node.id = format!("{scope}{}", node.id);
+    for child in &mut node.children {
+        scope_accessible_ids(child, scope);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5526,6 +5680,32 @@ mod tests {
 
         assert!(!scene.quads().is_empty());
         assert!(scene.contains_text("EXPLORER"));
+    }
+
+    #[test]
+    fn running_a_palette_command_puts_it_first_in_recently_used() {
+        let mut wb = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let enter = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            rustcode_platform::render::KeyCode::Enter,
+            rustcode_platform::keybindings::Modifiers::none(),
+        ));
+        for query in [">minimap", ">sidebar", ">minimap"] {
+            let mut palette = CommandPalette::new();
+            palette.set_items(vec![
+                PaletteItem::command("view.sidebar", "Toggle Sidebar", Some("View".into()), None),
+                PaletteItem::command("view.minimap", "Toggle Minimap", Some("View".into()), None),
+            ]);
+            palette.set_recent_commands(wb.command_palette_history.clone());
+            palette.open_mode(crate::quickinput::QuickInputMode::Command);
+            palette.set_query(query);
+            wb.open_command_palette(CommandPaletteView::new(palette));
+            wb.handle_event(&enter, bounds);
+        }
+        assert_eq!(
+            wb.command_palette_history,
+            vec!["view.minimap", "view.sidebar"]
+        );
     }
 
     #[test]
@@ -5596,7 +5776,7 @@ mod tests {
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
         assert!(scene.contains_text("PROBLEMS 1"));
-        assert!(scene.contains_text("src/main.rs"));
+        assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
         // Click diagnostic row in panel to jump to location
@@ -6327,6 +6507,39 @@ mod tests {
         view.toggle_panel();
         assert!(!view.layout.panel_visible);
         assert_eq!(view.focused_region, FocusedRegion::Editor);
+    }
+
+    /// Hand-test bug C2: splitting shows the same file in two groups; the accessibility tree
+    /// must still have one node per id, or AccessKit panics and the app closes.
+    #[test]
+    fn test_split_same_file_accessibility_ids_are_unique() {
+        let mut view = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1400.0, 900.0);
+        let font = FontMetrics::default_monospace();
+        view.editor_area
+            .open_file("file:///demo/main.rs", "main.rs", "fn main() {}\n", false);
+        view.editor_area
+            .split_active_group(crate::editor_area::SplitDirection::Horizontal);
+        assert!(view.editor_area.model.groups.len() > 1);
+
+        fn collect<'a>(node: &'a AccessibleNode, out: &mut Vec<&'a str>) {
+            out.push(&node.id);
+            for c in &node.children {
+                collect(c, out);
+            }
+        }
+        let tree = view.accessibility_tree(bounds, &font);
+        let mut ids = Vec::new();
+        collect(&tree.root, &mut ids);
+        let mut seen = std::collections::HashSet::new();
+        for id in &ids {
+            assert!(seen.insert(*id), "duplicate accessibility id {id}");
+        }
+        let editors = ids
+            .iter()
+            .filter(|id| id.ends_with("workbench.editor.text.file:///demo/main.rs"))
+            .count();
+        assert_eq!(editors, 2);
     }
 
     #[test]

@@ -2367,6 +2367,21 @@ impl LanguageFeatureBridge {
         Vec::new()
     }
 
+    /// Whether a language server, the built-in service or an extension can format
+    /// this document. Used to tell the user when Format Document has nothing to run.
+    pub fn has_document_formatter(&self, uri: &str, language_id: &str) -> bool {
+        self.lsp_manager.has_document_formatter(language_id)
+            || !self
+                .provider_registry
+                .get_providers_for_document(
+                    ProviderType::DocumentFormatting,
+                    language_id,
+                    uri,
+                    None,
+                )
+                .is_empty()
+    }
+
     /// Request code actions from LSP or registered JS extension providers.
     pub async fn request_code_actions(
         &self,

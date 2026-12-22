@@ -474,6 +474,23 @@ impl LspClientManager {
         }
     }
 
+    /// Whether any document formatter (a running server that advertises formatting,
+    /// or the built-in service) can format `language_id` documents. A server whose
+    /// capabilities are not known yet counts as a formatter.
+    pub fn has_document_formatter(&self, language_id: &str) -> bool {
+        if let Some(client) = self.get_client(language_id) {
+            let advertised = client.server_capabilities().map(|caps| {
+                caps.document_formatting_provider
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v, Value::Bool(false)))
+            });
+            if advertised.unwrap_or(true) {
+                return true;
+            }
+        }
+        BuiltinLanguageService::supports_formatting(language_id)
+    }
+
     pub async fn request_range_formatting(
         &self,
         uri: &str,

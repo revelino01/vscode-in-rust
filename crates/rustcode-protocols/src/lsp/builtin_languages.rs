@@ -444,6 +444,12 @@ impl BuiltinLanguageService {
         self.formatting_for_text(language_id, &text, options)
     }
 
+    /// Languages the built-in service can format (VS Code ships its own formatters
+    /// for these through the bundled language features extensions).
+    pub fn supports_formatting(language_id: &str) -> bool {
+        matches!(language_id, "json" | "jsonc")
+    }
+
     pub fn formatting_for_text(
         &self,
         language_id: &str,

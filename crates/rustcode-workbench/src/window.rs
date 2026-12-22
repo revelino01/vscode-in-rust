@@ -144,6 +144,10 @@ enum PendingLspResult {
         edits: Vec<LspTextEdit>,
         save_after: bool,
     },
+    /// Format Document found no formatter for this language.
+    NoFormatter {
+        language_id: String,
+    },
     SignatureHelp {
         uri: String,
         position: Position,
@@ -8150,6 +8154,9 @@ impl WorkbenchWindow {
             return;
         };
         let Some(bridge) = self.language_bridge.clone() else {
+            if !save_after {
+                self.notify_no_formatter(&lang_id);
+            }
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -8165,8 +8172,21 @@ impl WorkbenchWindow {
                     edits,
                     save_after,
                 });
+            } else if !bridge.has_document_formatter(&uri, &lang_id) {
+                queue.lock().push(PendingLspResult::NoFormatter {
+                    language_id: lang_id,
+                });
             }
         });
+    }
+
+    /// VS Code's message when Format Document has no formatter for the language.
+    fn notify_no_formatter(&self, language_id: &str) {
+        self.view.notifications.push_builtin_info(
+            "editor.noFormatter",
+            &format!("There is no formatter for '{language_id}' files installed."),
+            &[],
+        );
     }
 
     fn apply_lsp_text_edits_to_uri(&mut self, uri: &str, edits: Vec<LspTextEdit>) -> bool {
@@ -8326,6 +8346,9 @@ impl WorkbenchWindow {
                     if save_after {
                         let _ = self.save_active_file_without_format();
                     }
+                }
+                PendingLspResult::NoFormatter { language_id } => {
+                    self.notify_no_formatter(&language_id);
                 }
                 PendingLspResult::SignatureHelp {
                     uri,
@@ -13848,6 +13871,71 @@ mod tests {
             WorkbenchWindow::format_command_palette_label("workbench.action.closeAllEditors"),
             "View: Close All Editors"
         );
+    }
+
+    #[tokio::test]
+    async fn test_format_document_without_formatter_says_so() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.js");
+        std::fs::write(&path, "function  a( ){return 1}\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window.handle_builtin_command_effects("editor.action.formatDocument");
+        let message = "There is no formatter for 'javascript' files installed.";
+        let mut shown = false;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+            if window
+                .view
+                .notifications
+                .notifications()
+                .iter()
+                .any(|n| n.message == message)
+            {
+                shown = true;
+                break;
+            }
+        }
+        assert!(shown, "Format Document must say that no formatter is installed");
+    }
+
+    #[tokio::test]
+    async fn test_format_document_with_builtin_formatter_stays_quiet() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        std::fs::write(&path, "{\n  \"a\": 1\n}\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window.handle_builtin_command_effects("editor.action.formatDocument");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+        }
+        assert!(!window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.message.contains("no formatter")));
     }
 
     /// Hand-test note E2: undoing back to the saved text clears the unsaved dot.

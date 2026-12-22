@@ -8,3 +8,6 @@ alacritty_terminal = "0.26"
 parking_lot = { workspace = true }
 portable-pty = "0.9"
 serde = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

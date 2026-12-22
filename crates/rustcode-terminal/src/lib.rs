@@ -38,7 +38,7 @@ pub use selection::{
 pub use session_store::{
     LivePtySession, LiveSessionRegistry, PersistedTerminalSession, PersistedTerminalStore,
     PersistedTerminalTab, SessionRestoreReport, TerminalAppearance, TerminalLocation,
-    TerminalSessionStore, DEFAULT_PERSISTED_SCROLLBACK, SESSION_STORE_VERSION,
+    TerminalSessionStore, DEFAULT_PERSISTED_SCROLLBACK, HISTORY_RESTORED_MARKER, SESSION_STORE_VERSION,
 };
 pub use shell_integration::{
     locate_shell_integration_path, locate_shell_integration_path_by_name,

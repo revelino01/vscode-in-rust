@@ -1623,7 +1623,8 @@ pub fn bootstrap_app(
     window.set_webview_state_path(Some(app_paths.user_data_dir.join("webview-state.json")));
     if use_os_backends {
         let session_path = app_paths.user_data_dir.join("terminal-sessions.json");
-        let _ = window.configure_terminal_session_store(session_path, interactive_desktop);
+        // Restored after the folder opens below, so terminals come back per workspace.
+        let _ = window.configure_terminal_session_store(session_path, false);
         if interactive_desktop {
             let _ = window.restore_webview_states();
         }
@@ -1635,6 +1636,9 @@ pub fn bootstrap_app(
         true,
         interactive_desktop,
     );
+    if use_os_backends && interactive_desktop {
+        let _ = window.restore_terminal_sessions();
+    }
     apply_extended_cli_options(&mut window, opts);
     window.sync_extensions_workspace_context();
     if let Some(bridge) = &window.language_bridge {

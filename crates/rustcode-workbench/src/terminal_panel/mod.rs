@@ -910,6 +910,16 @@ impl TerminalPanelView {
         &mut self,
         respawn_if_detached: bool,
     ) -> Result<SessionRestoreReport, String> {
+        self.restore_sessions_in_workspace(respawn_if_detached, &[])
+    }
+
+    /// Restore persisted sessions, starting any session saved outside `workspace_roots` in the
+    /// first workspace root (see [`TerminalSessionStore::restore_into_manager_in_workspace`]).
+    pub fn restore_sessions_in_workspace(
+        &mut self,
+        respawn_if_detached: bool,
+        workspace_roots: &[std::path::PathBuf],
+    ) -> Result<SessionRestoreReport, String> {
         if !self.enable_persistent_sessions {
             return Ok(SessionRestoreReport::default());
         }
@@ -917,7 +927,11 @@ impl TerminalPanelView {
             .session_store
             .clone()
             .ok_or_else(|| "No TerminalSessionStore configured".to_string())?;
-        let report = store.restore_into_manager(&mut self.manager, respawn_if_detached)?;
+        let report = store.restore_into_manager_in_workspace(
+            &mut self.manager,
+            respawn_if_detached,
+            workspace_roots,
+        )?;
         for id in &report.restored_ids {
             self.auto_scroll.insert(id.clone(), true);
         }

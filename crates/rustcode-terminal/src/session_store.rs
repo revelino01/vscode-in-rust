@@ -190,6 +190,15 @@ impl TerminalSessionStore {
         }
     }
 
+    /// The same store (scrollback limit and live PTY registry) writing to another file.
+    pub fn retargeted(&self, store_path: impl Into<PathBuf>) -> Self {
+        Self {
+            store_path: store_path.into(),
+            max_persisted_scrollback: self.max_persisted_scrollback,
+            live_registry: self.live_registry.clone(),
+        }
+    }
+
     pub fn with_max_scrollback(mut self, max_lines: usize) -> Self {
         self.max_persisted_scrollback = max_lines;
         self
@@ -383,6 +392,19 @@ impl TerminalSessionStore {
         manager: &mut TerminalManager,
         respawn_if_detached: bool,
     ) -> Result<SessionRestoreReport, String> {
+        self.restore_into_manager_in_workspace(manager, respawn_if_detached, &[])
+    }
+
+    /// Like [`Self::restore_into_manager`], but a session whose saved folder is outside every
+    /// folder in `workspace_roots` starts in the first workspace root instead, so a restored
+    /// terminal never runs commands in another project. An empty `workspace_roots` keeps
+    /// every saved folder.
+    pub fn restore_into_manager_in_workspace(
+        &self,
+        manager: &mut TerminalManager,
+        respawn_if_detached: bool,
+        workspace_roots: &[PathBuf],
+    ) -> Result<SessionRestoreReport, String> {
         let Some(store) = self.load()? else {
             return Ok(SessionRestoreReport::default());
         };
@@ -391,7 +413,11 @@ impl TerminalSessionStore {
         let mut to_respawn: Vec<(String, u16, u16)> = Vec::new();
 
         for s in store.sessions {
-            let mut inst = TerminalInstance::new(&s.id, &s.title, &s.shell, s.cwd);
+            let cwd = match workspace_roots.first() {
+                Some(root) if !cwd_is_inside_any(&s.cwd, workspace_roots) => root.clone(),
+                _ => s.cwd,
+            };
+            let mut inst = TerminalInstance::new(&s.id, &s.title, &s.shell, cwd);
             inst.shell_args = s.shell_args;
             inst.env_vars = s.env_vars;
             inst.profile_id = s.profile_id;
@@ -409,7 +435,13 @@ impl TerminalSessionStore {
 
             // Replay bounded scrollback snapshot into both `lines` and VT grid.
             if !s.scrollback_lines.is_empty() {
-                inst.restore_scrollback_snapshot(&s.scrollback_lines);
+                // Mark where the restored text ends, as VS Code does, so the old output and
+                // the new shell's banner aren't read as one session.
+                let mut lines = s.scrollback_lines;
+                if lines.last().map(String::as_str) != Some(HISTORY_RESTORED_MARKER) {
+                    lines.push(HISTORY_RESTORED_MARKER.to_string());
+                }
+                inst.restore_scrollback_snapshot(&lines);
             }
 
             if let Some(live) = self.live_registry.take_alive(&s.id) {
@@ -453,6 +485,39 @@ impl TerminalSessionStore {
 
         Ok(report)
     }
+}
+
+/// Line appended after restored scrollback (VS Code prints the same words).
+pub const HISTORY_RESTORED_MARKER: &str = "* History restored";
+
+fn cwd_is_inside_any(cwd: &Path, roots: &[PathBuf]) -> bool {
+    if cwd.as_os_str().is_empty() {
+        return false;
+    }
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let cwd = norm(cwd);
+    let eq = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    roots.iter().any(|root| {
+        let root = norm(root);
+        eq(&cwd, &root)
+            || (cwd.len() > root.len()
+                && cwd.as_bytes()[root.len()] == b'/'
+                && cwd.get(..root.len()).is_some_and(|prefix| eq(prefix, &root)))
+    })
 }
 
 pub(crate) fn now_unix_ms() -> u64 {
@@ -1067,5 +1132,48 @@ mod tests {
             deep_obj.push('}');
         }
         assert!(decode_store_json(&deep_obj).is_err());
+    }
+
+    /// Hand-test bug C6: a terminal saved in another project must not come back there.
+    #[test]
+    fn test_restore_in_workspace_moves_outside_cwd_to_root_and_marks_history() {
+        use crate::TerminalManager;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("rustcode-test");
+        let inside = ws.join("src");
+        let other = dir.path().join("Termux dns");
+        for d in [&ws, &inside, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let store = TerminalSessionStore::new(dir.path().join("sessions.json"));
+        let mut mgr = TerminalManager::new();
+        let outside_id = mgr
+            .create_terminal(Some("a"), Some("cmd"), Some(other.clone()))
+            .id
+            .clone();
+        mgr.terminal_mut(&outside_id)
+            .unwrap()
+            .feed_vt_bytes(b"Microsoft Windows banner\r\n");
+        let inside_id = mgr
+            .create_terminal(Some("b"), Some("cmd"), Some(inside.clone()))
+            .id
+            .clone();
+        store.save_manager(&mgr).unwrap();
+
+        let mut restored = TerminalManager::new();
+        store
+            .restore_into_manager_in_workspace(&mut restored, false, std::slice::from_ref(&ws))
+            .unwrap();
+        assert_eq!(restored.terminal(&outside_id).unwrap().cwd, ws);
+        assert_eq!(restored.terminal(&inside_id).unwrap().cwd, inside);
+        let lines = restored.terminal(&outside_id).unwrap().all_text_lines();
+        assert!(lines.iter().any(|l| l.contains(HISTORY_RESTORED_MARKER)));
+
+        // With no workspace open, saved folders are kept.
+        let mut no_ws = TerminalManager::new();
+        store
+            .restore_into_manager_in_workspace(&mut no_ws, false, &[])
+            .unwrap();
+        assert_eq!(no_ws.terminal(&outside_id).unwrap().cwd, other);
     }
 }

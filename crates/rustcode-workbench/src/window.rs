@@ -13850,6 +13850,51 @@ mod tests {
         );
     }
 
+    /// Hand-test note E2: undoing back to the saved text clears the unsaved dot.
+    #[test]
+    fn test_undo_to_saved_text_clears_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("style.css");
+        std::fs::write(&path, "a {\n  color: red;\n}\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        assert!(window.open_path(&path, false));
+        let uri = rustcode_platform::path_to_file_uri(&path);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        window.view.focused_region = crate::workbench_view::FocusedRegion::Editor;
+        for ch in "xy".chars() {
+            window.dispatch_event(
+                &InputEvent::KeyDown(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        let dirty = |w: &WorkbenchWindow| {
+            w.view
+                .editor_area
+                .any_editor_for_uri(&uri)
+                .and_then(|e| e.document.as_ref().map(|d| d.read().is_dirty))
+                .unwrap()
+        };
+        assert!(dirty(&window));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        for _ in 0..4 {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('z'), ctrl)),
+                bounds,
+            );
+        }
+        assert_eq!(
+            window.view.editor_area.any_editor_for_uri(&uri).unwrap().text(),
+            "a {\n  color: red;\n}\n"
+        );
+        assert!(!dirty(&window), "undo back to the saved text must clear dirty");
+        assert!(!window.view.editor_area.model.current_group_ref().active_tab().unwrap().is_dirty);
+    }
+
     #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {
         let mut window = WorkbenchWindow::default();

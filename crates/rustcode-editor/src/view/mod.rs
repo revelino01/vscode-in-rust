@@ -507,6 +507,9 @@ pub struct EditorView {
     pub signature_help: SignatureHelpWidget,
     pub peek_view: PeekViewWidget,
     pub rename_input: RenameInputWidget,
+    /// Short message shown at the cursor, like VS Code's `MessageController` ("No definition
+    /// found for 'x'"). Holds the text and the cursor position it belongs to.
+    pub inline_message: Option<(String, Position)>,
     pub inlay_hints: Vec<EditorInlayHint>,
     pub code_lenses: Vec<EditorCodeLens>,
     pub document_links: Vec<EditorDocumentLink>,
@@ -665,6 +668,7 @@ impl EditorView {
             signature_help: SignatureHelpWidget::new(),
             peek_view: PeekViewWidget::new(),
             rename_input: RenameInputWidget::new(),
+            inline_message: None,
             inlay_hints: Vec::new(),
             code_lenses: Vec::new(),
             document_links: Vec::new(),
@@ -5623,6 +5627,19 @@ impl EditorView {
     /// Snapshot pending edits performed inside the embedded editable Peek View preview buffer.
     pub fn take_peek_preview_edit(&mut self) -> Option<PeekPreviewEdit> {
         self.peek_view.current_preview_edit()
+    }
+
+    /// Show a short message at the primary cursor until the next key, click or scroll.
+    pub fn show_inline_message(&mut self, text: impl Into<String>) {
+        self.inline_message = Some((text.into(), self.primary_position()));
+    }
+
+    /// The message shown at the cursor, if it is still showing.
+    pub fn visible_inline_message(&self) -> Option<&str> {
+        self.inline_message
+            .as_ref()
+            .filter(|(_, pos)| *pos == self.primary_position())
+            .map(|(text, _)| text.as_str())
     }
 
     /// Set or clear a validation error banner inside the active inline Rename input widget.
@@ -10600,6 +10617,7 @@ impl View for EditorView {
         let needs_cursor_anchor = self.autocomplete.is_visible
             || self.signature_help.is_visible
             || self.rename_input.is_visible
+            || self.inline_message.is_some()
             || has_snippet_choice;
         let cursor_anchor_pt = if needs_cursor_anchor {
             self.with_visual_layout(&buf, max_wrap_cols, |visual| {
@@ -11111,6 +11129,11 @@ impl View for EditorView {
             }
         }
 
+        // 8d2. Inline message at the cursor ("No definition found for 'x'")
+        if let (Some(message), Some(anchor)) = (self.visible_inline_message(), cursor_anchor_pt) {
+            render_inline_message(message, anchor, bounds, theme, font, scene);
+        }
+
         // 8e. Live Snippet Choice Dropdown UI overlay (`${1|a,b,c|}`)
         if let Some(ref sess) = self.snippet_session {
             if !sess.finished && sess.is_choice_dropdown_open() {
@@ -11215,6 +11238,17 @@ impl View for EditorView {
         let edits_before = self.undo_stack.past_len();
         let hist_before = self.selection_history.len();
         let redo_before = self.selection_redo_history.len();
+        if self.inline_message.is_some()
+            && matches!(
+                event,
+                InputEvent::KeyDown(_)
+                    | InputEvent::MouseDown(_)
+                    | InputEvent::ScrollWheel(_)
+                    | InputEvent::ImeCommit(_)
+            )
+        {
+            self.inline_message = None;
+        }
         let result = self.handle_editor_event(event, bounds);
         if self.undo_stack.past_len() == edits_before
             && self.selection_history.len() == hist_before
@@ -11226,6 +11260,52 @@ impl View for EditorView {
         }
         result
     }
+}
+
+/// Draw VS Code's inline message box just above the cursor line (below it at the top edge).
+fn render_inline_message(
+    message: &str,
+    anchor: Point,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
+    if !bounds.is_finite_positive() || !font.is_finite() {
+        return;
+    }
+    let text_w = measure_label_width(message, font, font.font_size);
+    let w = (text_w + 16.0).min((bounds.width() - 8.0).max(0.0));
+    let h = font.line_height + 8.0;
+    if w <= 0.0 {
+        return;
+    }
+    let x = anchor
+        .x
+        .clamp(bounds.min_x() + 4.0, (bounds.max_x() - w - 4.0).max(bounds.min_x() + 4.0));
+    let above = anchor.y - h - 2.0;
+    let y = if above >= bounds.min_y() {
+        above
+    } else {
+        anchor.y + font.line_height + 2.0
+    };
+    let rect = Rect::from_xywh(x, y, w, h);
+    let colors = &theme.interactive;
+    scene.push_finite_quad(
+        Quad::new(rect)
+            .with_background(colors.input_validation_info_bg)
+            .with_border_edges(colors.input_validation_info_border, Edges::all(1.0)),
+    );
+    scene.push_finite_text(
+        GlyphRun::new(
+            message.to_string(),
+            Point::new(x + 8.0, y + 4.0),
+            Rect::from_xywh(x + 8.0, y + 4.0, (w - 16.0).max(0.0), font.line_height),
+            colors.input_validation_info_fg,
+            font.font_size,
+        )
+        .with_font_metrics(font),
+    );
 }
 
 impl EditorView {
@@ -17264,6 +17344,30 @@ mod tests {
         let mut hl = view.syntax_highlighter.lock();
         let tokens_code = hl.as_mut().unwrap().get_line_tokens(2, &line2_restored);
         assert!(tokens_code.iter().any(|t| t.scope == SyntaxScope::Keyword));
+    }
+
+    #[test]
+    fn inline_message_shows_at_cursor_until_the_next_key() {
+        let buffer = Arc::new(RwLock::new(crate::model::PieceTable::from_str("let total = add(1, 2);\n")));
+        let mut view = EditorView::new(buffer);
+        view.jump_to_position_and_unfold(Position::new(0, 13));
+        view.show_inline_message("No definition found for 'add'");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("No definition found for 'add'"));
+
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.visible_inline_message(), None);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.contains_text("No definition found"));
     }
 
     #[test]

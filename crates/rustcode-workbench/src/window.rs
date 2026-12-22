@@ -122,6 +122,12 @@ impl Drop for SuppressCommandGuard<'_> {
 }
 
 enum PendingLspResult {
+    /// A navigation request found nothing; show `message` at `position` in `uri`.
+    NoResult {
+        uri: String,
+        position: Position,
+        message: String,
+    },
     Hover {
         uri: String,
         position: Position,
@@ -5596,16 +5602,50 @@ impl WorkbenchWindow {
             })
             .collect();
         let lang = lang_id.to_string();
+        let command = bridge
+            .lsp_manager
+            .get_config(lang_id)
+            .map(|cfg| cfg.command)
+            .unwrap_or_default();
+        let log = {
+            let lang_id = lang.clone();
+            let events = Arc::clone(&self.pending_lsp_server_events);
+            let wake = self.wake_callback.clone();
+            move |message: String| {
+                events.lock().push(phase6_dev_git::PendingLspServerEvent::Lifecycle {
+                    language_id: lang_id.clone(),
+                    message,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            }
+        };
+        log(format!(
+            "[info] Starting {command} for {} files in {}",
+            crate::statusbar::pickers::language_display_name(&lang),
+            ws_root.display()
+        ));
         handle.spawn(async move {
-            if let Ok(Some(client)) = bridge
+            match bridge
                 .lsp_manager
                 .ensure_server_for_language(&lang, &ws_root)
                 .await
             {
-                if client.is_running() {
-                    for (doc_uri, doc_lang, doc_ver, doc_text) in docs_for_lang {
-                        let _ = client.did_open(&doc_uri, &doc_lang, doc_ver, &doc_text).await;
+                Ok(Some(client)) => {
+                    log(format!("[info] {command} started."));
+                    if client.is_running() {
+                        for (doc_uri, doc_lang, doc_ver, doc_text) in docs_for_lang {
+                            let _ = client.did_open(&doc_uri, &doc_lang, doc_ver, &doc_text).await;
+                        }
                     }
+                }
+                Ok(None) | Err(_) => {
+                    let reason = bridge
+                        .lsp_manager
+                        .get_failure_reason(&lang)
+                        .unwrap_or_else(|| "the server did not start".to_string());
+                    log(lsp_start_failure_message(&command, &reason));
                 }
             }
         });
@@ -7631,14 +7671,54 @@ impl WorkbenchWindow {
         });
     }
 
+    /// VS Code's message for a navigation that found nothing: "No definition found for 'add'".
+    fn no_result_message(&self, kind: &str, pos: Position) -> String {
+        let word = self
+            .view
+            .editor_area
+            .active_editor()
+            .map(|ed| ed.word_at_position(pos))
+            .unwrap_or_default();
+        if word.is_empty() {
+            format!("No {kind} found")
+        } else {
+            format!("No {kind} found for '{word}'")
+        }
+    }
+
+    fn queue_no_result(&self, uri: String, position: Position, message: String) {
+        self.pending_lsp_results.lock().push(PendingLspResult::NoResult {
+            uri,
+            position,
+            message,
+        });
+        if let Some(cb) = &self.wake_callback {
+            cb();
+        }
+    }
+
+    fn show_no_result_message(&mut self, uri: &str, position: Position, message: String) {
+        let active_uri = self.active_editor_uri_and_lang().map(|(u, _)| u);
+        if active_uri.as_deref() != Some(uri) {
+            return;
+        }
+        if let Some(editor) = self.view.editor_area.active_editor_mut() {
+            if editor.primary_position() == position {
+                editor.show_inline_message(message);
+            }
+        }
+    }
+
     fn trigger_go_to_definition_at(&self, pos: Position) {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -7651,7 +7731,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue
                     .lock()
                     .push(PendingLspResult::Definition { locations });
@@ -7666,10 +7755,12 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -7682,7 +7773,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekDefinition {
                     uri,
                     anchor_line: pos.line,
@@ -7780,13 +7880,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("references", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_references(
@@ -7796,7 +7899,16 @@ impl WorkbenchWindow {
                     true,
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -7812,13 +7924,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("implementation", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_implementation(
@@ -7827,7 +7942,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -7843,13 +7967,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("type definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_type_definition(
@@ -7858,7 +7985,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -8297,6 +8433,13 @@ impl WorkbenchWindow {
                 } => {
                     self.apply_lsp_hover_to_editor(&uri, position, hover);
                 }
+                PendingLspResult::NoResult {
+                    uri,
+                    position,
+                    message,
+                } => {
+                    self.show_no_result_message(&uri, position, message);
+                }
                 PendingLspResult::Definition { locations } => {
                     self.navigate_to_definition_locations(&locations);
                 }
@@ -8733,6 +8876,10 @@ impl WorkbenchWindow {
             .extensions_view
             .set_profiler(Arc::clone(bridge.profiler()));
         self.language_bridge = Some(bridge);
+        self.log_to_main_channel(&format!(
+            "[info] RustCode {} started.",
+            env!("CARGO_PKG_VERSION")
+        ));
         self.reset_bridge_sync_state();
         self.sync_bridge_state();
         self.ensure_lsp_for_open_documents();
@@ -13676,6 +13823,23 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
 /// Readable title for a command with no registered title, instead of its raw id
 /// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
 /// `workbench.view.debug` -> "View: Show Debug".
+/// Output line for a language server that didn't start, with a hint when it isn't installed.
+fn lsp_start_failure_message(command: &str, reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    let not_found = lower.contains("not found")
+        || lower.contains("cannot find")
+        || lower.contains("os error 2")
+        || lower.contains("no such file");
+    if not_found {
+        format!(
+            "[error] Couldn't start {command}: {reason}. Install {command} or add it to PATH, \
+             then reopen the file."
+        )
+    } else {
+        format!("[error] Couldn't start {command}: {reason}")
+    }
+}
+
 pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
     let words = |segment: &str| -> String {
         let mut out = String::new();
@@ -13851,6 +14015,35 @@ mod tests {
     }
 
     #[test]
+    fn navigation_without_a_result_says_so_at_the_cursor() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///w/math.rs", "math.rs", "fn add() {}\nadd();\n", false);
+        let at_call = Position::new(1, 1);
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .jump_to_position_and_unfold(at_call);
+
+        window.handle_builtin_command_effects("editor.action.revealDefinition");
+        window.drain_pending_lsp_results();
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(
+            editor.visible_inline_message(),
+            Some("No definition found for 'add'")
+        );
+
+        window.handle_builtin_command_effects("editor.action.goToReferences");
+        window.drain_pending_lsp_results();
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(
+            editor.visible_inline_message(),
+            Some("No references found for 'add'")
+        );
+    }
+
+    #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {
         let mut window = WorkbenchWindow::default();
         window.open_file("file:///a.rs", "a.rs", "fn a() {}\n", false);
@@ -14011,6 +14204,57 @@ mod tests {
         let res3 = window.dispatch_event(&ctrl_w, bounds);
         assert_eq!(res3, EventResult::Consumed);
         assert_eq!(window.view.editor_area.model.current_group_ref().tabs.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn language_server_start_failure_is_written_to_output() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::{LspClientManager, LspServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let lsp = Arc::new(LspClientManager::new());
+        lsp.register_config(LspServerConfig::new(
+            "rust",
+            "rustcode-test-missing-analyzer",
+            Vec::new(),
+            vec!['.'],
+        ));
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            lsp,
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        let uri = rustcode_platform::path_to_file_uri(&file);
+        window.open_file(&uri, "main.rs", "fn main() {}\n", false);
+        window.ensure_lsp_for_open_documents();
+
+        let channel_text = |window: &WorkbenchWindow, id: &str| -> Option<(String, String)> {
+            let ch = window.view.output_panel.channels.iter().find(|c| c.id == id)?;
+            Some((ch.name.clone(), ch.lines.join("\n")))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            window.drain_lsp_server_events();
+            let failed = channel_text(&window, "lsp:rust")
+                .is_some_and(|(_, text)| text.contains("Couldn't start"));
+            if failed || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (name, text) = channel_text(&window, "lsp:rust").expect("language server channel");
+        assert_eq!(name, "Rust Language Server");
+        assert!(text.contains("Starting rustcode-test-missing-analyzer for Rust files"));
+        assert!(text.contains("[error] Couldn't start rustcode-test-missing-analyzer"));
+        let (main_name, main_text) =
+            channel_text(&window, "rustcode.main").expect("RustCode channel");
+        assert_eq!(main_name, "RustCode");
+        assert!(main_text.contains("RustCode"));
+        assert!(main_text.contains("Couldn't start rustcode-test-missing-analyzer"));
     }
 
     #[tokio::test]

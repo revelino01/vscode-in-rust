@@ -9101,6 +9101,24 @@ impl WorkbenchWindow {
             }
         }
 
+        // 1b. `Tab` after an Emmet abbreviation in HTML/CSS expands it, as in VS Code.
+        if let InputEvent::KeyDown(key_ev) = event {
+            if key_ev.key == rustcode_platform::render::KeyCode::Tab
+                && !key_ev.modifiers.ctrl
+                && !key_ev.modifiers.alt
+                && !key_ev.modifiers.meta
+                && !key_ev.modifiers.shift
+                && !self.tab_focus_mode
+                && self.view.focused_region == FocusedRegion::Editor
+                && !self.view.is_command_palette_open
+                && !self.view.is_prompt_open()
+                && no_blocking_popup
+                && self.try_expand_emmet_on_tab()
+            {
+                return EventResult::Consumed;
+            }
+        }
+
         // 2. Route event to workbench view hierarchy
         self.sync_terminal_pty_mode();
         if let Some(ed) = self.view.editor_area.active_editor_mut() {

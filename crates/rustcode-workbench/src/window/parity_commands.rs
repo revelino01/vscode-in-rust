@@ -2631,50 +2631,105 @@ impl WorkbenchWindow {
     }
 
     fn expand_emmet_at_cursor(&mut self) {
+        if let Some((start_byte, end_byte, expanded)) = self.emmet_expansion_at_cursor(false) {
+            self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+        }
+    }
+
+    /// VS Code expands an Emmet abbreviation when `Tab` is pressed after it in HTML and
+    /// style sheets. Returns `true` when the abbreviation before the cursor was expanded;
+    /// otherwise `Tab` keeps its usual meaning.
+    pub(super) fn try_expand_emmet_on_tab(&mut self) -> bool {
+        let lang = self
+            .active_editor_uri_and_lang()
+            .map(|(_, l)| l.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            lang.as_str(),
+            "html" | "css" | "scss" | "less" | "sass" | "stylus"
+        ) {
+            return false;
+        }
+        let ready = self.view.editor_area.active_editor().is_some_and(|ed| {
+            !ed.is_read_only
+                && !ed.autocomplete.is_visible
+                && !ed.find_replace.is_visible
+                && !ed.rename_input.is_visible
+                && ed.snippet_session.as_ref().is_none_or(|s| s.finished)
+                && ed.cursor_state.selections.len() == 1
+                && ed.cursor_state.primary().is_empty()
+        });
+        if !ready {
+            return false;
+        }
+        match self.emmet_expansion_at_cursor(true) {
+            Some((start_byte, end_byte, expanded)) => {
+                self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The abbreviation at the cursor (or the selection) and its expansion, as
+    /// `(start_byte, end_byte, text)`. With `on_tab`, only text that reads as an
+    /// abbreviation is taken, so `Tab` after plain words still indents.
+    fn emmet_expansion_at_cursor(&self, on_tab: bool) -> Option<(usize, usize, String)> {
         let lang = self
             .active_editor_uri_and_lang()
             .map(|(_, l)| l.to_ascii_lowercase())
             .unwrap_or_default();
         let is_css = matches!(lang.as_str(), "css" | "scss" | "less" | "sass" | "stylus");
-        let expansion: Option<(usize, usize, String)> = {
-            let Some(ed) = self.view.editor_area.active_editor() else {
-                return;
-            };
-            let primary = ed.cursor_state.primary();
-            let buf = ed.buffer.read();
-            let (start_byte, end_byte, raw) = if !primary.is_empty() {
-                let s = primary.start();
-                let e = primary.end();
-                let so = buf.position_to_offset(s.line, s.column);
-                let eo = buf.position_to_offset(e.line, e.column);
-                let (a, b) = if so <= eo { (so, eo) } else { (eo, so) };
-                (a, b, buf.get_range(a, b))
-            } else {
-                let pos = primary.active;
-                let line_start = buf.get_line_offsets(pos.line).map(|(s, _)| s).unwrap_or(0);
-                let cursor_off = buf.position_to_offset(pos.line, pos.column);
-                let prefix = buf.get_range(line_start, cursor_off);
-                let token_start_rel = prefix
-                    .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
-                    .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
-                let token = prefix[token_start_rel..].to_string();
-                (line_start + token_start_rel, cursor_off, token)
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let out = if is_css {
-                    expand_emmet_css(trimmed)
-                } else {
-                    expand_emmet_html(trimmed).or_else(|| expand_emmet_css(trimmed))
-                };
-                out.map(|expanded| (start_byte, end_byte, expanded))
+        let ed = self.view.editor_area.active_editor()?;
+        let primary = ed.cursor_state.primary();
+        let buf = ed.buffer.read();
+        let anchor_line = primary.start().line;
+        let line_start = buf.get_line_offsets(anchor_line).map(|(s, _)| s).unwrap_or(0);
+        let (start_byte, end_byte, raw) = if !primary.is_empty() {
+            let s = primary.start();
+            let e = primary.end();
+            let so = buf.position_to_offset(s.line, s.column);
+            let eo = buf.position_to_offset(e.line, e.column);
+            let (a, b) = if so <= eo { (so, eo) } else { (eo, so) };
+            (a, b, buf.get_range(a, b))
+        } else {
+            let pos = primary.active;
+            let cursor_off = buf.position_to_offset(pos.line, pos.column);
+            let prefix = buf.get_range(line_start, cursor_off);
+            let token_start_rel = prefix
+                .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
+                .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
+            if on_tab && !is_css && cursor_inside_html_tag(&prefix[..token_start_rel]) {
+                return None;
             }
+            let token = prefix[token_start_rel..].to_string();
+            (line_start + token_start_rel, cursor_off, token)
         };
-        if let Some((start_byte, end_byte, expanded)) = expansion {
-            self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        if on_tab && !is_css && !is_html_abbreviation_for_tab(trimmed) {
+            return None;
+        }
+        let expanded = if is_css {
+            expand_emmet_css(trimmed)
+        } else {
+            expand_emmet_html(trimmed).or_else(|| expand_emmet_css(trimmed))
+        }?;
+        // Later lines of a multi-line expansion keep the indentation of the line it
+        // starts on, as VS Code does.
+        let line_text = buf.get_range(line_start, start_byte.max(line_start));
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let expanded = if indent.is_empty() {
+            expanded
+        } else {
+            expanded.replace('\n', &format!("\n{indent}"))
+        };
+        Some((start_byte, end_byte, expanded))
     }
 
     // ── Git Change Navigation, Revert & Timeline Diff ─────────────────────
@@ -3640,6 +3695,43 @@ fn launch_json_template(active_lang: Option<&str>, root: &std::path::Path) -> St
     )
 }
 
+
+/// `true` when the text before an abbreviation leaves the cursor inside an open HTML tag,
+/// such as `<div cla|`, where `Tab` must not expand.
+fn cursor_inside_html_tag(before: &str) -> bool {
+    matches!((before.rfind('<'), before.rfind('>')), (Some(open), close) if close.is_none_or(|c| c < open))
+}
+
+/// VS Code's check before `Tab` expands an HTML abbreviation: it starts and ends with
+/// characters an abbreviation can have, and a bare word must be a known tag name, so
+/// ordinary words in text are left alone.
+fn is_html_abbreviation_for_tab(abbr: &str) -> bool {
+    let starts_ok = abbr
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '!' | '(' | '[' | '#' | '.' | '{'));
+    let ends_ok = abbr.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '!' | ')' | ']' | '#' | '.' | '}' | '*' | '$')
+    });
+    if !starts_ok || !ends_ok {
+        return false;
+    }
+    if abbr.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return abbr == "!" || EMMET_TAB_TAG_NAMES.contains(&abbr.to_ascii_lowercase().as_str());
+    }
+    abbr == "!" || abbr.chars().any(|c| matches!(c, '>' | '+' | '*' | '.' | '#' | '[' | '{' | '^' | '('))
+}
+
+const EMMET_TAB_TAG_NAMES: &[&str] = &[
+    "a", "abbr", "address", "article", "aside", "audio", "b", "blockquote", "body", "br",
+    "button", "canvas", "caption", "code", "col", "dd", "details", "dialog", "div", "dl", "dt",
+    "em", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hr", "html", "i", "iframe", "img", "input", "label", "legend",
+    "li", "link", "main", "meta", "nav", "ol", "option", "p", "pre", "section", "select",
+    "small", "span", "strong", "style", "summary", "table", "tbody", "td", "textarea", "tfoot",
+    "th", "thead", "title", "tr", "u", "ul", "video",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4022,6 +4114,54 @@ mod tests {
             win.clipboard_backend.read_text().unwrap(),
             "main (/src/main.rs:2:5)"
         );
+    }
+
+    fn press_tab_at_end(win: &mut WorkbenchWindow, uri: &str, name: &str, text: &str) -> String {
+        win.open_file(uri, name, text, false);
+        let last = text.lines().count().saturating_sub(1);
+        let col = text.lines().last().map_or(0, |l| l.chars().count());
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(last, col));
+        win.view.focused_region = FocusedRegion::Editor;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        win.view.editor_area.active_editor().unwrap().text()
+    }
+
+    #[test]
+    fn tab_expands_emmet_abbreviation_in_html() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///index.html", "index.html", "  ul>li*3");
+        assert!(text.starts_with("  <ul>\n"), "got {text:?}");
+        assert_eq!(text.matches("<li></li>").count(), 3);
+        assert!(text.ends_with("\n  </ul>"), "later lines keep the indentation: {text:?}");
+    }
+
+    #[test]
+    fn tab_expands_emmet_abbreviation_in_css() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///style.css", "style.css", "a {\n  df");
+        assert_eq!(text, "a {\n  display: flex;");
+    }
+
+    #[test]
+    fn tab_after_plain_word_or_inside_tag_still_indents() {
+        let mut win = make_window();
+        let text = press_tab_at_end(&mut win, "file:///a.html", "a.html", "hello");
+        assert!(text.starts_with("hello") && !text.contains('<'), "got {text:?}");
+        assert!(text.len() > "hello".len(), "Tab must still insert indentation");
+
+        let text = press_tab_at_end(&mut win, "file:///b.html", "b.html", "<div span");
+        assert!(text.starts_with("<div span") && !text.contains("</"), "got {text:?}");
+
+        let text = press_tab_at_end(&mut win, "file:///c.rs", "c.rs", "ul>li");
+        assert!(!text.contains('<'), "no Emmet outside HTML and CSS: {text:?}");
     }
 
     #[test]

@@ -10070,8 +10070,20 @@ impl WorkbenchWindow {
             }
             WorkbenchAction::TestingAction(act) => match act {
                 TestingAction::RunAll => {
-                    if let Some(bridge) = &self.language_bridge {
-                        let controllers = bridge.test_manager.list_controllers();
+                    let controllers = self
+                        .language_bridge
+                        .as_ref()
+                        .map(|bridge| bridge.test_manager.list_controllers())
+                        .unwrap_or_default();
+                    if controllers.iter().all(|c| c.items.is_empty()) {
+                        // VS Code's Run All Tests says so instead of doing nothing.
+                        self.view.notifications.push_builtin_info(
+                            "builtin:testingNoTests",
+                            "No tests found in this workspace. You may need to install a test \
+                             provider extension",
+                            &[],
+                        );
+                    } else if let Some(bridge) = &self.language_bridge {
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
                             for ctrl in controllers {
                                 let b = Arc::clone(bridge);
@@ -18215,6 +18227,26 @@ mod tests {
         );
         assert!(win.view.layout.panel_visible);
         assert_eq!(pty.drain_input().concat(), "\x0a");
+    }
+
+    #[test]
+    fn testing_run_all_with_no_tests_says_so() {
+        let mut win = WorkbenchWindow::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let dummy_ev = InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+            position: rustcode_platform::render::Point::zero(),
+        });
+        win.handle_workbench_action(
+            WorkbenchAction::TestingAction(crate::testing::TestingAction::RunAll),
+            &dummy_ev,
+            bounds,
+        );
+        let notes = win.view.notifications.notifications();
+        let note = notes
+            .iter()
+            .find(|n| n.id == "builtin:testingNoTests")
+            .expect("Run All with nothing to run shows a notification");
+        assert!(note.message.starts_with("No tests found in this workspace"));
     }
 
     #[test]

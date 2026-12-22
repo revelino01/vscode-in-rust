@@ -7300,6 +7300,9 @@ impl WorkbenchWindow {
             DebugViewAction::StartDebugging { config_index } => {
                 if let Some(idx) = config_index {
                     self.view.debug_sidebar.select_launch_configuration(*idx);
+                } else if !self.view.debug_sidebar.session.is_active {
+                    // The Run and Debug button with nothing configured explains what is missing.
+                    self.prompt_if_debugging_not_configured();
                 }
             }
             DebugViewAction::ToggleVariables

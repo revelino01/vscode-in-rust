@@ -1858,19 +1858,8 @@ impl WorkbenchWindow {
                 self.start_debug_compound_sync(&name);
             }
             DebugExtendedAction::AddLaunchConfiguration => {
-                if let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) {
-                    let launch_path = root.join(".vscode").join("launch.json");
-                    if !launch_path.exists() {
-                        if let Some(parent) = launch_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(
-                            &launch_path,
-                            "{\n  \"version\": \"0.2.0\",\n  \"configurations\": []\n}\n",
-                        );
-                    }
-                    self.open_path(&launch_path, false);
-                }
+                // Same as Debug: Add Configuration: write a starter launch.json, not an empty list.
+                self.open_launch_json(true);
             }
             DebugExtendedAction::RequestCompletions { text, column } => {
                 if let (Some(client), Ok(handle)) =

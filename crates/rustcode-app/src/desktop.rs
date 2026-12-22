@@ -7,8 +7,8 @@ use crate::multi_window::{
 };
 use crate::native_menu::NativeMenuSyncTracker;
 use crate::runtime::{
-    apply_open_request, bootstrap_app, finalize_window_hot_exit, save_workbench_state,
-    workspace_storage_key, BootstrappedApp, RuntimeLoop,
+    apply_open_request, bootstrap_app, finalize_window_hot_exit, restore_workbench_state,
+    save_workbench_state, workspace_storage_key, BootstrappedApp, RuntimeLoop,
 };
 use crate::test_driver::{
     key_event, parse_script, report_path, DriverReport, DriverStep, StepResult,
@@ -2995,7 +2995,11 @@ impl DesktopApp {
             return;
         };
         match &stored.folder {
-            Some(folder) => window.open_workspace(folder),
+            Some(folder) => {
+                window.open_workspace(folder);
+                // Saved tabs come back too, not only the unsaved ones.
+                let _ = restore_workbench_state(window, Some(folder.as_path()));
+            }
             // The service stays: the crash handler holds it too.
             None => window.backup_service.use_empty_dir(stored.dir),
         }
@@ -3020,6 +3024,7 @@ impl DesktopApp {
                     continue;
                 }
                 window.open_workspace(folder);
+                let _ = restore_workbench_state(&mut window, Some(folder.as_path()));
             }
             window.set_backup_service(Arc::new(BackupService::reopen(root.clone(), &stored)));
             if window.restore_workspace_backups() == 0 {

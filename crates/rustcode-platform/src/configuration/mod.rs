@@ -237,8 +237,11 @@ impl ConfigurationService {
                 "eol": "auto",
                 "exclude": {
                     "**/.git": true,
-                    "**/node_modules": true,
-                    "**/target": true
+                    "**/.svn": true,
+                    "**/.hg": true,
+                    "**/CVS": true,
+                    "**/.DS_Store": true,
+                    "**/Thumbs.db": true
                 },
                 "watcherExclude": {
                     "**/.git/objects/**": true,
@@ -2216,6 +2219,10 @@ mod tests {
         assert_eq!(config.get::<bool>("files.exclude.**/.git"), None);
         let files_excl = config.get_value("files.exclude").unwrap();
         assert_eq!(files_excl["**/.git"], json!(true));
+        assert_eq!(files_excl["**/Thumbs.db"], json!(true));
+        // Like VS Code, build output stays visible in the Explorer.
+        assert!(files_excl.get("**/target").is_none());
+        assert!(files_excl.get("**/node_modules").is_none());
 
         assert_eq!(config.get::<u32>("terminal.integrated.fontSize"), Some(14));
         assert_eq!(
@@ -2360,8 +2367,11 @@ mod tests {
         });
         let expected_files = json!({
             "**/.git": true,
-            "**/node_modules": true,
-            "**/target": true,
+            "**/.svn": true,
+            "**/.hg": true,
+            "**/CVS": true,
+            "**/.DS_Store": true,
+            "**/Thumbs.db": true,
             "**/*.log": true,
             ".DS_Store": true,
             "Thumbs.db": true,

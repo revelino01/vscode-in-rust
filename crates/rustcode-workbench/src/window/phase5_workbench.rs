@@ -373,6 +373,24 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .set_workspace(Some(&self.view.workspace));
+        let untracked_mode = self
+            .config
+            .get::<String>("git.untrackedChanges")
+            .map(|v| crate::scm::UntrackedChangesMode::from_config_str(&v))
+            .unwrap_or_default();
+        self.view.scm_view.set_untracked_mode(untracked_mode);
+        // VS Code signs commits with GPG through `git.enableCommitSigning`.
+        self.view.scm_view.commit_options.gpg_sign = self
+            .config
+            .get::<bool>("git.enableCommitSigning")
+            .unwrap_or(false);
+        self.view.problems_panel.workspace_roots = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
 
         // 4. Explorer M5.2 settings (`files.exclude`, `files.enableTrash`, `explorer.autoReveal`,
         //    `explorer.sortOrder`, `workbench.tree.renderIndentGuides`)
@@ -1304,10 +1322,7 @@ impl WorkbenchWindow {
         content: &str,
         source: Option<&str>,
     ) {
-        if self.view.explorer.local_history_store.is_none() {
-            let history_root = AppPaths::default().user_data_dir.join("History");
-            self.view.explorer.local_history_store = Some(LocalHistoryStore::new(history_root));
-        }
+        self.ensure_local_history_store();
         let _ = self
             .view
             .explorer
@@ -1328,6 +1343,14 @@ impl WorkbenchWindow {
         if self.view.explorer.timeline.file_path.is_none() || active_matches {
             self.view.explorer.timeline.file_path = Some(file_path.to_path_buf());
             self.view.explorer.refresh_local_history();
+        }
+    }
+
+    /// Open the local history store, so the Timeline lists saves from earlier sessions too.
+    pub(crate) fn ensure_local_history_store(&mut self) {
+        if self.view.explorer.local_history_store.is_none() {
+            let history_root = AppPaths::default().user_data_dir.join("History");
+            self.view.explorer.local_history_store = Some(LocalHistoryStore::new(history_root));
         }
     }
 
@@ -2961,6 +2984,46 @@ mod tests {
             .tabs
             .iter()
             .any(|t| t.uri == "file:///demo.rs"));
+    }
+
+    #[test]
+    fn test_timeline_lists_local_history_without_git_and_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("plain");
+        std::fs::create_dir_all(&ws).unwrap();
+        let a = ws.join("a.txt");
+        let b = ws.join("b.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(&b, "bee\n").unwrap();
+        let history = tmp.path().join("history");
+
+        let mut win = WorkbenchWindow::default();
+        win.set_local_history_root(history.clone());
+        win.open_workspace(&ws);
+        assert!(!win.view.scm_view.is_repo_active());
+        assert!(win.open_path(&a, false));
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.insert_text("two ");
+        }
+        assert!(win.save_active_file());
+
+        // Switching files and back shows the saves of the file in focus.
+        assert!(win.open_path(&b, false));
+        win.sync_git_blame_and_timeline();
+        assert_eq!(win.view.explorer.timeline.file_path.as_deref(), Some(b.as_path()));
+        assert!(win.view.explorer.timeline.local_history.is_empty());
+        assert!(win.open_path(&a, false));
+        win.sync_git_blame_and_timeline();
+        assert_eq!(win.view.explorer.timeline.file_path.as_deref(), Some(a.as_path()));
+        assert_eq!(win.view.explorer.timeline.local_history.len(), 1);
+
+        // A new window lists the saves of the earlier session.
+        let mut next = WorkbenchWindow::default();
+        next.set_local_history_root(history);
+        next.open_workspace(&ws);
+        assert!(next.open_path(&a, false));
+        next.sync_git_blame_and_timeline();
+        assert_eq!(next.view.explorer.timeline.local_history.len(), 1);
     }
 
     #[test]

@@ -727,7 +727,7 @@ fn shorten_label_paths(entries: &[LabelPathParts], sep: char) -> Vec<String> {
 
 /// Truncate plain text (such as a folder description) with `…` to fit strictly within
 /// `max_width` pixels, returning an empty string when not even one meaningful character fits.
-fn truncate_plain_text_to_width(
+pub(crate) fn truncate_plain_text_to_width(
     text: &str,
     max_width: f32,
     font: &FontMetrics,

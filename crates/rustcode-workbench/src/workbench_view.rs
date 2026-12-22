@@ -2133,6 +2133,9 @@ impl WorkbenchView {
             }
             "scm" => {
                 let res = self.scm_view.handle_event(event, rect);
+                if let Some(anchor) = self.scm_view.commit_menu_request.take() {
+                    self.open_scm_commit_menu(anchor);
+                }
                 self.sync_scm_status_bar();
                 if let Some(scm_act) = self.scm_view.last_action.take() {
                     if let ScmAction::OpenDiff {
@@ -2450,6 +2453,25 @@ impl WorkbenchView {
             ),
         ];
         self.context_menu.open("explorer/title", pos, entries, None);
+    }
+
+    /// The menu under the arrow beside the Commit button, with the other kinds of commit
+    /// VS Code offers there and in its `...` > Commit menu.
+    pub fn open_scm_commit_menu(&mut self, pos: Point) {
+        let item = |label: &str, command: &str| MenuDisplayEntry::Item {
+            command: command.to_string(),
+            label: label.to_string(),
+            shortcut: None,
+        };
+        let entries = vec![
+            item("Commit", "git.commit"),
+            item("Commit (Amend)", "git.commitAmend"),
+            item("Commit Staged (Signed Off)", "git.commitStagedSigned"),
+            item("Commit (No Verify)", "git.commitNoVerify"),
+            MenuDisplayEntry::Separator,
+            item("Undo Last Commit", "git.undoCommit"),
+        ];
+        self.context_menu.open("scm/commit", pos, entries, None);
     }
 
     /// The `...` menu of the editor title.
@@ -5709,7 +5731,7 @@ mod tests {
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
         assert!(scene.contains_text("PROBLEMS 1"));
-        assert!(scene.contains_text("src/main.rs"));
+        assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
         // Click diagnostic row in panel to jump to location

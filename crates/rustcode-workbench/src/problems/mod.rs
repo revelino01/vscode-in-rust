@@ -14,6 +14,7 @@ use rustcode_platform::render::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +100,35 @@ pub struct ProblemsPanel {
     /// Cached layout rows for mouse hit testing: (file, maybe_diag_index, row_rect)
     pub row_bounds: Arc<RwLock<Vec<ProblemRowBound>>>,
     control_bounds: RwLock<ProblemsControlBounds>,
+    /// Workspace folders, so a file's folder is shown relative to the one that holds it.
+    pub workspace_roots: Vec<PathBuf>,
+}
+
+/// The name and the dimmed folder that a Problems file row shows, as VS Code does:
+/// `index.html` and `web` for `file:///…/project/web/index.html`. The folder is relative
+/// to the workspace folder that holds the file, and empty for a file at its top.
+pub fn problem_file_label(uri: &str, roots: &[PathBuf]) -> (String, String) {
+    if !rustcode_platform::is_file_uri(uri) && uri.contains("://") {
+        let name = uri.trim_end_matches('/').rsplit('/').next().unwrap_or(uri);
+        return (name.to_string(), String::new());
+    }
+    let path = rustcode_platform::strip_windows_verbatim_prefix(
+        rustcode_platform::file_uri_to_path(uri),
+    );
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| uri.to_string());
+    let Some(parent) = path.parent() else {
+        return (name, String::new());
+    };
+    let folder = roots
+        .iter()
+        .filter_map(|root| rustcode_platform::path_strip_prefix(parent, root))
+        .min_by_key(|rel| rel.components().count())
+        .map(|rel| rel.display().to_string())
+        .unwrap_or_else(|| Path::new(parent).display().to_string());
+    (name, folder)
 }
 
 impl Default for ProblemsPanel {
@@ -131,6 +161,7 @@ impl ProblemsPanel {
             scroll_top: 0.0,
             row_bounds: Arc::new(RwLock::new(Vec::new())),
             control_bounds: RwLock::new(ProblemsControlBounds::default()),
+            workspace_roots: Vec::new(),
         }
     }
 
@@ -854,32 +885,66 @@ impl View for ProblemsPanel {
                         }
 
                         let arrow = if is_collapsed { "▶ " } else { "▼ " };
-                        let file_label = format!("{}{}", arrow, uri);
-                        let badge = format!(" ({})", diags.len());
-
-                        let file_w = font.text_width_sized(&file_label, font.font_size * 0.9);
-                        let badge_w = font.text_width_sized(&badge, font.font_size * 0.85);
+                        let (name, folder) = problem_file_label(&uri, &self.workspace_roots);
+                        let label_size = font.font_size * 0.9;
+                        let badge_size = font.font_size * 0.85;
+                        let badge = diags.len().to_string();
+                        let badge_w =
+                            font.text_width_sized(&badge, badge_size) + font.line_height * 0.6;
+                        // The count sits at the right edge; name and folder stop short of it.
+                        let badge_x = (file_row_rect.max_x() - badge_w - 8.0)
+                            .max(bounds.min_x() + 8.0);
+                        let text_x = bounds.min_x() + 8.0;
+                        let text_room = (badge_x - 6.0 - text_x).max(0.0);
+                        let name_label = crate::editor_area::truncate_plain_text_to_width(
+                            &format!("{arrow}{name}"),
+                            text_room,
+                            font,
+                            label_size,
+                        );
+                        let name_w = font.text_width_sized(&name_label, label_size);
 
                         scene.push_finite_text(
                             GlyphRun::new(
-                                file_label,
-                                Point::new(bounds.min_x() + 8.0, cur_y + 3.0),
-                                Rect::from_xywh(
-                                    bounds.min_x() + 8.0,
-                                    cur_y + 3.0,
-                                    file_w,
-                                    font.line_height,
-                                ),
+                                name_label,
+                                Point::new(text_x, cur_y + 3.0),
+                                Rect::from_xywh(text_x, cur_y + 3.0, name_w, font.line_height),
                                 theme.editor_foreground,
-                                font.font_size * 0.9,
+                                label_size,
                             )
                             .with_style(true, false, false)
                             .with_font_metrics(font),
                         );
 
+                        let folder_x = text_x + name_w + 6.0;
+                        let folder_label = crate::editor_area::truncate_plain_text_to_width(
+                            &folder,
+                            (badge_x - 6.0 - folder_x).max(0.0),
+                            font,
+                            label_size,
+                        );
+                        if !folder_label.is_empty() {
+                            let folder_w = font.text_width_sized(&folder_label, label_size);
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    folder_label,
+                                    Point::new(folder_x, cur_y + 3.0),
+                                    Rect::from_xywh(
+                                        folder_x,
+                                        cur_y + 3.0,
+                                        folder_w,
+                                        font.line_height,
+                                    ),
+                                    theme.chrome.description_fg,
+                                    label_size,
+                                )
+                                .with_font_metrics(font),
+                            );
+                        }
+
                         scene.push_finite_quad(
                             Quad::new(Rect::from_xywh(
-                                bounds.min_x() + 8.0 + file_w,
+                                badge_x,
                                 cur_y + 3.0,
                                 badge_w,
                                 font.line_height,
@@ -887,18 +952,15 @@ impl View for ProblemsPanel {
                             .with_background(theme.chrome.badge_bg)
                             .with_corner_radius(font.line_height / 2.0),
                         );
+                        let count_w = font.text_width_sized(&badge, badge_size);
+                        let count_x = badge_x + (badge_w - count_w) / 2.0;
                         scene.push_finite_text(
                             GlyphRun::new(
                                 badge,
-                                Point::new(bounds.min_x() + 8.0 + file_w, cur_y + 3.0),
-                                Rect::from_xywh(
-                                    bounds.min_x() + 8.0 + file_w,
-                                    cur_y + 3.0,
-                                    badge_w,
-                                    font.line_height,
-                                ),
+                                Point::new(count_x, cur_y + 3.0),
+                                Rect::from_xywh(count_x, cur_y + 3.0, count_w, font.line_height),
                                 theme.chrome.badge_fg,
-                                font.font_size * 0.85,
+                                badge_size,
                             )
                             .with_font_metrics(font),
                         );
@@ -1191,7 +1253,7 @@ impl View for ProblemsPanel {
                         );
                         scene.push_finite_text(
                             GlyphRun::new(
-                                uri.clone(),
+                                problem_file_label(uri, &self.workspace_roots).0,
                                 Point::new(col_file, cur_y + 3.0),
                                 Rect::from_xywh(
                                     col_file,
@@ -1819,6 +1881,54 @@ mod tests {
     }
 
     #[test]
+    fn test_problems_panel_file_row_shows_name_dim_folder_and_count_on_the_right() {
+        let root = std::env::temp_dir().join("problems_ws");
+        let file = root.join("web").join("index.html");
+        let uri = rustcode_platform::path_to_file_uri(&file);
+        let mut panel = ProblemsPanel::new();
+        panel.workspace_roots = vec![root.clone()];
+        let diag = |line| {
+            EditorDiagnostic::error(
+                Range::new(Position::new(line, 0), Position::new(line, 4)),
+                "unclosed tag",
+            )
+        };
+        panel.set_file_diagnostics(&uri, vec![diag(1), diag(3)]);
+        panel.set_file_diagnostics(
+            &rustcode_platform::path_to_file_uri(&root.join("top.css")),
+            vec![diag(0)],
+        );
+
+        assert_eq!(
+            problem_file_label(&uri, &panel.workspace_roots),
+            ("index.html".to_string(), "web".to_string())
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 200.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        let runs = scene.glyph_runs();
+        assert!(!runs.iter().any(|r| r.text.contains("file://")));
+        let name = runs.iter().find(|r| r.text.ends_with("index.html")).unwrap();
+        let folder = runs
+            .iter()
+            .find(|r| r.text == "web" && r.color == theme.chrome.description_fg)
+            .unwrap();
+        let count = runs
+            .iter()
+            .find(|r| r.text == "2" && r.color == theme.chrome.badge_fg)
+            .unwrap();
+        assert!(folder.origin.x > name.origin.x);
+        assert!(count.origin.x > folder.origin.x + folder.bounds.width());
+        assert!(count.origin.x > bounds.max_x() - 60.0);
+        // A file at the top of the folder has no folder text.
+        assert!(runs.iter().any(|r| r.text.ends_with("top.css")));
+    }
+
+    #[test]
     fn test_problems_panel_render_and_jump_click() {
         let mut panel = ProblemsPanel::new();
         panel.set_file_diagnostics(
@@ -1838,7 +1948,8 @@ mod tests {
         let mut scene = Scene::new();
         panel.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("src/app.rs"));
+        assert!(scene.contains_text("app.rs"));
+        assert!(!scene.contains_text("src/app.rs"));
         assert!(scene.contains_text("unknown identifier `foo`"));
         assert!(scene.contains_text("[Error]"));
         assert!(scene.contains_text("[16:3]"));

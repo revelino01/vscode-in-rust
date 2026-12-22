@@ -1033,6 +1033,12 @@ pub fn capture_workspace_state(window: &WorkbenchWindow) -> PersistedWorkspaceSt
             )
         };
 
+    let active_uri = current_group
+        .active_tab_index
+        .and_then(|idx| current_group.tabs.get(idx))
+        .map(|tab| tab.uri.clone())
+        .filter(|uri| open_files.contains(uri));
+
     PersistedWorkspaceState {
         open_files,
         active_tab_index: current_group.active_tab_index,
@@ -1049,7 +1055,69 @@ pub fn capture_workspace_state(window: &WorkbenchWindow) -> PersistedWorkspaceSt
         title_bar_visible: tb_vis,
         zoom_level: window.view.layout.zoom_level,
         zen_mode: window.view.layout.zen_mode,
+        active_uri,
+        expanded_folders: window
+            .view
+            .explorer
+            .model
+            .expanded_folder_paths()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
     }
+}
+
+const LAST_SESSION_MEMENTO_EXT: &str = "rustcode.workbench";
+const LAST_SESSION_MEMENTO_KEY: &str = "lastSessionFolder";
+
+/// Remember which folder this window had open, so a plain start reopens it as VS Code does.
+fn save_last_session_folder(
+    storage: &dyn StorageBackend,
+    folder: Option<&Path>,
+) -> Result<(), StorageError> {
+    let value = folder.map_or(Value::Null, |f| Value::String(f.to_string_lossy().into_owned()));
+    storage.memento_update(
+        MementoScope::Global,
+        LAST_SESSION_MEMENTO_EXT,
+        LAST_SESSION_MEMENTO_KEY,
+        Some(value),
+    )
+}
+
+/// The folder the last closed window had open, if it still exists.
+pub fn last_session_folder(storage: &dyn StorageBackend) -> Option<PathBuf> {
+    let value = storage
+        .memento_get(
+            MementoScope::Global,
+            LAST_SESSION_MEMENTO_EXT,
+            LAST_SESSION_MEMENTO_KEY,
+        )
+        .ok()
+        .flatten()?;
+    let path = PathBuf::from(value.as_str()?);
+    path.is_dir().then_some(path)
+}
+
+/// Save tabs and Explorer state when they changed since `last`, so a crash loses little.
+/// Returns the state that is now on disk.
+pub fn save_workbench_session_if_changed(
+    window: &WorkbenchWindow,
+    last: Option<&PersistedWorkspaceState>,
+) -> Option<PersistedWorkspaceState> {
+    let state = capture_workspace_state(window);
+    if last == Some(&state) {
+        return None;
+    }
+    let ws_root = window
+        .view
+        .workspace
+        .folders()
+        .first()
+        .map(|f| f.path.as_path());
+    let key = workspace_storage_key(ws_root);
+    window.storage_backend.save_workspace_state(&key, &state).ok()?;
+    let _ = save_last_session_folder(window.storage_backend.as_ref(), ws_root);
+    Some(state)
 }
 
 /// Persist current workspace state and recent workspace entry to `window.storage_backend`.
@@ -1066,6 +1134,7 @@ pub fn save_workbench_state(window: &WorkbenchWindow) -> Result<(), StorageError
     let key = workspace_storage_key(ws_root);
     let state = capture_workspace_state(window);
     window.storage_backend.save_workspace_state(&key, &state)?;
+    save_last_session_folder(window.storage_backend.as_ref(), ws_root)?;
     let layout = capture_workbench_layout(window);
     save_workbench_layout(window.storage_backend.as_ref(), &key, &layout)
 }
@@ -1166,7 +1235,24 @@ pub fn restore_workbench_state(
             });
     }
 
-    if let Some(idx) = state.active_tab_index {
+    let expanded: Vec<PathBuf> = state.expanded_folders.iter().map(PathBuf::from).collect();
+    window
+        .view
+        .explorer
+        .model
+        .restore_expanded_folders(&expanded);
+
+    let active_by_uri = state.active_uri.as_ref().and_then(|uri| {
+        window
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .tabs
+            .iter()
+            .position(|tab| &tab.uri == uri)
+    });
+    if let Some(idx) = active_by_uri.or(state.active_tab_index) {
         let tab_count = window.view.editor_area.model.current_group_ref().tabs.len();
         if idx < tab_count {
             window
@@ -1288,13 +1374,20 @@ fn apply_paths_and_goto(
         {
             let _ = restore_workbench_state(window, Some(first_dir));
         }
-    } else if restore_saved
-        && restore_mode.should_restore_workbench_session(false)
-        && file_paths.is_empty()
-        && goto.is_empty()
-        && allow_empty_restore
-    {
-        let _ = restore_workbench_state(window, None);
+    } else if restore_saved && file_paths.is_empty() && goto.is_empty() && allow_empty_restore {
+        // A plain start reopens the folder of the last session, with its tabs.
+        let last_folder = last_session_folder(window.storage_backend.as_ref())
+            .filter(|_| window.view.workspace.folders().is_empty());
+        match last_folder {
+            Some(folder) if restore_mode.should_restore_workbench_session(true) => {
+                window.open_workspace(&folder);
+                let _ = restore_workbench_state(window, Some(&folder));
+            }
+            _ if restore_mode.should_restore_workbench_session(false) => {
+                let _ = restore_workbench_state(window, None);
+            }
+            _ => {}
+        }
     }
 
     for file in &file_paths {
@@ -1893,6 +1986,9 @@ struct PerWindowRuntimeState {
     last_auto_save_setting: Option<(String, u64)>,
     last_auto_save_config_rev: u64,
     last_hot_exit_config_rev: u64,
+    /// Tabs and Explorer state last written for crash recovery, and when.
+    last_saved_session: Option<PersistedWorkspaceState>,
+    last_session_save_at: Option<Instant>,
     deferred_trust_events: Vec<String>,
     last_known_trusted: Option<bool>,
     attempted_pty_upgrade_ids: HashSet<String>,
@@ -1956,6 +2052,8 @@ impl PerWindowRuntimeState {
             last_auto_save_setting: None,
             last_auto_save_config_rev: u64::MAX,
             last_hot_exit_config_rev: u64::MAX,
+            last_saved_session: None,
+            last_session_save_at: None,
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
             attempted_pty_upgrade_ids: HashSet::new(),
@@ -3765,6 +3863,7 @@ impl RuntimeLoop {
         }
         window.sync_backups();
         window.backup_service.flush_due();
+        self.save_session_for_recovery(window);
         report_slow("auto save and backups", started);
 
         // 3c. Flush any pending Settings UI edits to settings.json on disk
@@ -5610,6 +5709,24 @@ impl RuntimeLoop {
         });
     }
 
+    /// Keep the saved tab list current while the window runs, so a crash restores it too.
+    /// Writes at most once a second, and only when something changed.
+    fn save_session_for_recovery(&mut self, window: &WorkbenchWindow) {
+        const MIN_INTERVAL: Duration = Duration::from_secs(1);
+        let state = self.window_state_mut(window);
+        if state
+            .last_session_save_at
+            .is_some_and(|at| at.elapsed() < MIN_INTERVAL)
+        {
+            return;
+        }
+        let last = state.last_saved_session.take();
+        let saved = save_workbench_session_if_changed(window, last.as_ref());
+        let state = self.window_state_mut(window);
+        state.last_saved_session = saved.or(last);
+        state.last_session_save_at = Some(Instant::now());
+    }
+
     /// Gracefully shut down watchers, deactivate extensions, and stop all per-window child
     /// processes synchronously.
     pub fn shutdown(&mut self, window: &mut WorkbenchWindow) {
@@ -5946,6 +6063,50 @@ mod tests {
         assert_eq!(active.primary_position(), Position::new(1, 4));
         assert_eq!(active.scroll_top, 24.0);
         assert_eq!(storage.recent_workspaces().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_plain_start_reopens_last_folder_with_saved_tabs_after_crash() {
+        let tmp = TempDirGuard::new("rustcode_runtime_session_reopen");
+        let ws = tmp.path.join("proj");
+        let src = ws.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let f1 = src.join("a.rs");
+        let f2 = ws.join("b.rs");
+        std::fs::write(&f1, "fn a() {\n    let x = 1;\n}\n").unwrap();
+        std::fs::write(&f2, "fn b() {}\n").unwrap();
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let ctx = RustCodeContext::new();
+        {
+            let mut win = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+            win.open_workspace(&ws);
+            win.view.explorer.model.toggle_expanded(&src);
+            win.open_path(&f1, false);
+            win.open_path(&f2, false);
+            win.open_path(&f1, false);
+            if let Some(ed) = win.view.editor_area.active_editor_mut() {
+                ed.set_primary_position(Position::new(1, 4));
+            }
+            // Written while running; the window is never closed, as in a crash.
+            let saved = save_workbench_session_if_changed(&win, None);
+            assert!(saved.is_some());
+            assert!(save_workbench_session_if_changed(&win, saved.as_ref()).is_none());
+        }
+
+        let mut win = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+        apply_paths_and_goto(&mut win, &[], &[], true, true);
+        let folders = win.view.workspace.folders();
+        assert_eq!(folders.len(), 1);
+        assert!(rustcode_platform::paths_equivalent(&folders[0].path, &ws));
+        let group = win.view.editor_area.model.current_group_ref();
+        let titles: Vec<&str> = group.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["a.rs", "b.rs"]);
+        let active = group.active_tab_index.and_then(|i| group.tabs.get(i)).unwrap();
+        assert_eq!(active.title, "a.rs");
+        assert!(win.view.explorer.model.expanded_paths.contains(&src));
+        let editor = win.view.editor_area.active_editor().unwrap();
+        assert_eq!(editor.primary_position(), Position::new(1, 4));
     }
 
     #[tokio::test]

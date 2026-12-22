@@ -5126,6 +5126,7 @@ impl WorkbenchWindow {
                 let current = self.view.scm_view.git_backend.as_ref();
                 if current.is_some_and(|backend| backend.root() == repo.root) {
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.apply_untracked_mode();
                     self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
                     self.sync_active_editor_git_gutter();
@@ -5143,6 +5144,7 @@ impl WorkbenchWindow {
                 {
                     self.view.scm_view.set_git_backend(backend);
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.apply_untracked_mode();
                     self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
                     self.invalidate_git_caches();
@@ -12670,7 +12672,24 @@ impl WorkbenchWindow {
     fn sync_git_blame_and_timeline_reporting_change(&mut self) -> bool {
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
             self.view.status_bar.model.set_git_blame(None, None);
-            self.view.explorer.set_timeline(None, Vec::new());
+            // Without git the Timeline still lists the file's local history, as in VS Code.
+            let file = self
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.uri.as_str())
+                .filter(|uri| rustcode_platform::is_file_uri(uri))
+                .map(rustcode_platform::file_uri_to_path);
+            if self.last_timeline_file != file || !self.view.explorer.timeline.commits.is_empty() {
+                self.last_timeline_file = file.clone();
+                if file.is_some() {
+                    self.ensure_local_history_store();
+                }
+                self.view.explorer.set_timeline(file, Vec::new());
+                return true;
+            }
             return false;
         };
 
@@ -12725,6 +12744,7 @@ impl WorkbenchWindow {
         }
         if self.last_timeline_file.as_ref() != Some(&file_path) {
             self.last_timeline_file = Some(file_path.clone());
+            self.ensure_local_history_store();
             let commits = if self.background_git {
                 let (query, path) = (Arc::clone(&backend), rel_path.clone());
                 let wake = self.wake_callback.clone();
@@ -16654,7 +16674,16 @@ mod tests {
         window.handle_builtin_command_effects("git.init");
         assert!(window.view.scm_view.is_repo_active());
         assert!(tmp.join(".git").exists());
-        assert_eq!(window.view.scm_view.repo.untracked.len(), 2);
+        // Untracked files are listed in Changes, as with VS Code's default.
+        let untracked_in_changes = window
+            .view
+            .scm_view
+            .repo
+            .changes
+            .iter()
+            .filter(|e| e.status == rustcode_protocols::git::GitStatusKind::Untracked)
+            .count();
+        assert_eq!(untracked_in_changes, 2);
         assert_eq!(window.view.activity_bar.model.items[2].badge, Some(2));
         let branch_item = window
             .view
@@ -16667,7 +16696,8 @@ mod tests {
 
         let active_scene = window.build_scene(bounds.size);
         assert!(active_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(active_scene.contains_text("UNTRACKED (2)"));
+        assert!(active_scene.contains_text("CHANGES (2)"));
+        assert!(!active_scene.contains_text("UNTRACKED"));
         assert!(!active_scene.contains_text("Initialize Repository"));
 
         // 4. Stage all, paste commit message via Ctrl+V through WorkbenchWindow, test missing identity error toast

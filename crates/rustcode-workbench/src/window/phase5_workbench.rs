@@ -2405,12 +2405,9 @@ impl WorkbenchWindow {
             (true, false) => "running",
         };
         keys.set_string("debugState", debug_state);
-        keys.set_bool(
-            "debuggersAvailable",
-            !self.view.debug_sidebar.launch_configurations.is_empty()
-                || !self.view.debug_sidebar.contributed_debuggers.is_empty()
-                || self.dap_client.is_some(),
-        );
+        // Always true, as in VS Code (which ships a debugger): F5 must reach
+        // `workbench.action.debug.start`, which explains what to set up when nothing can run.
+        keys.set_bool("debuggersAvailable", true);
 
         // Real LSP / Builtin provider capability keys (NOT blindly hardcoded to `true`!)
         let has_builtin = rustcode_protocols::lsp::BuiltinLanguageService::supports_language(&lang_id);

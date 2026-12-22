@@ -1469,6 +1469,7 @@ impl WorkbenchWindow {
             "workbench.action.debug.run" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
+                } else if self.prompt_if_debugging_not_configured() {
                 } else {
                     self.pending_debug_no_debug = true;
                     self.pending_debug_start = true;
@@ -3379,6 +3380,32 @@ impl WorkbenchWindow {
     /// Open `.vscode/launch.json` of the first workspace folder, creating VS Code's template
     /// if missing. When `place_cursor_in_configs` is `true` (`debug.addConfiguration`), move the
     /// cursor onto the `"configurations"` line.
+    /// F5 always answers (hand-test note T1): with no launch configuration and no attached
+    /// adapter there is nothing to start, so say so and offer the next step instead of doing
+    /// nothing. Returns `true` when it showed that prompt.
+    pub(crate) fn prompt_if_debugging_not_configured(&mut self) -> bool {
+        if !self.view.debug_sidebar.launch_configurations.is_empty() || self.dap_client.is_some()
+        {
+            return false;
+        }
+        let has_folder = !self.view.workspace.folders().is_empty();
+        let message = if has_folder {
+            "There is nothing to run and debug yet. Create a launch.json file to choose a \
+             debugger, or install a debugger extension."
+        } else {
+            "Open a folder to run and debug, or install a debugger extension."
+        };
+        let actions: &[&str] = if has_folder {
+            &[DEBUG_CREATE_LAUNCH_JSON, DEBUG_FIND_EXTENSIONS]
+        } else {
+            &[DEBUG_FIND_EXTENSIONS]
+        };
+        self.view
+            .notifications
+            .push_builtin_info(DEBUG_NOT_CONFIGURED_ID, message, actions);
+        true
+    }
+
     fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
         let Some(root) = self.view.workspace.folders().first().map(|f| f.path.clone()) else {
             self.view.notifications.push_builtin_info(
@@ -3390,19 +3417,17 @@ impl WorkbenchWindow {
         };
         let path = root.join(".vscode").join("launch.json");
         if !path.exists() {
-            let template = concat!(
-                "{\n",
-                "\t// Use IntelliSense to learn about possible attributes.\n",
-                "\t// Hover to view descriptions of existing attributes.\n",
-                "\t// For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387\n",
-                "\t\"version\": \"0.2.0\",\n",
-                "\t\"configurations\": []\n",
-                "}\n",
-            );
+            let active_lang = self
+                .view
+                .editor_area
+                .active_editor()
+                .and_then(|ed| ed.document.as_ref())
+                .map(|d| d.read().language_id.clone());
+            let template = launch_json_template(active_lang.as_deref(), &root);
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if std::fs::write(&path, template).is_err() {
+            if std::fs::write(&path, &template).is_err() {
                 return;
             }
         }
@@ -3556,6 +3581,63 @@ fn reveal_in_file_manager(path: &Path) {
         };
         let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
     }
+}
+
+pub(crate) const DEBUG_NOT_CONFIGURED_ID: &str = "builtin:debugNotConfigured";
+pub(crate) const DEBUG_CREATE_LAUNCH_JSON: &str = "Create launch.json";
+pub(crate) const DEBUG_FIND_EXTENSIONS: &str = "Find Debugger Extensions";
+
+/// Starter `launch.json` for the active file's language, or the workspace's project kind
+/// (Cargo, Python, Node), so Add Configuration doesn't leave an empty list (hand-test note T2).
+fn launch_json_template(active_lang: Option<&str>, root: &std::path::Path) -> String {
+    let rust = r#"{
+			"type": "lldb",
+			"request": "launch",
+			"name": "Debug executable",
+			"cargo": {
+				"args": ["build"]
+			},
+			"args": [],
+			"cwd": "${workspaceFolder}"
+		}"#;
+    let python = r#"{
+			"name": "Python Debugger: Current File",
+			"type": "debugpy",
+			"request": "launch",
+			"program": "${file}",
+			"console": "integratedTerminal"
+		}"#;
+    let node = r#"{
+			"type": "node",
+			"request": "launch",
+			"name": "Launch Program",
+			"skipFiles": ["<node_internals>/**"],
+			"program": "${file}"
+		}"#;
+    let config = match active_lang {
+        Some("rust") => Some(rust),
+        Some("python") => Some(python),
+        Some("javascript" | "typescript" | "javascriptreact" | "typescriptreact") => Some(node),
+        _ if root.join("Cargo.toml").is_file() => Some(rust),
+        _ if root.join("pyproject.toml").is_file() || root.join("requirements.txt").is_file() => {
+            Some(python)
+        }
+        _ if root.join("package.json").is_file() => Some(node),
+        _ => None,
+    };
+    let configurations = match config {
+        Some(c) => format!("[\n\t\t{c}\n\t]"),
+        None => "[]".to_string(),
+    };
+    format!(
+        "{{\n\
+         \t// Use IntelliSense to learn about possible attributes.\n\
+         \t// Hover to view descriptions of existing attributes.\n\
+         \t// For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387\n\
+         \t\"version\": \"0.2.0\",\n\
+         \t\"configurations\": {configurations}\n\
+         }}\n"
+    )
 }
 
 #[cfg(test)]
@@ -3888,6 +3970,32 @@ mod tests {
             .unwrap()
             .breakpoints
             .is_empty());
+
+        // Hand-test note T1: with nothing configured, F5 explains instead of doing nothing.
+        assert!(win.view.debug_sidebar.launch_configurations.is_empty());
+        win.handle_builtin_command_effects("workbench.action.debug.start");
+        assert!(!win.pending_debug_start);
+        assert!(win
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == DEBUG_NOT_CONFIGURED_ID));
+        win.view
+            .debug_sidebar
+            .launch_configurations
+            .push(rustcode_protocols::dap::LaunchConfiguration {
+                name: "Launch".to_string(),
+                adapter_type: "lldb".to_string(),
+                request: "launch".to_string(),
+                program: None,
+                args: Vec::new(),
+                cwd: None,
+                env: HashMap::new(),
+                stop_on_entry: None,
+                pre_launch_task: None,
+                extra: serde_json::Map::new(),
+            });
 
         // Run without debugging sets both pending flags; subsequent debug.start clears noDebug
         win.handle_builtin_command_effects("workbench.action.debug.run");
@@ -6419,5 +6527,19 @@ mod tests {
         );
         win.dispatch_event(&esc, bounds);
         assert!(!win.view.editor_area.is_accessible_diff_viewer_visible());
+    }
+
+    /// Hand-test note T2: Add Configuration offers a starter entry, not an empty list.
+    #[test]
+    fn test_launch_json_template_matches_project_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(launch_json_template(None, dir.path()).contains("\"configurations\": []"));
+        assert!(launch_json_template(Some("python"), dir.path()).contains("\"debugpy\""));
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let rust = launch_json_template(None, dir.path());
+        assert!(rust.contains("\"lldb\""));
+        let stripped = crate::workspace::strip_jsonc_comments_and_trailing_commas(&rust);
+        let parsed: serde_json::Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["configurations"][0]["request"], "launch");
     }
 }

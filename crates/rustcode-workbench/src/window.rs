@@ -1421,6 +1421,17 @@ impl WorkbenchWindow {
             NotificationUiAction::SelectAction {
                 ref id,
                 ref action_title,
+            } if id == parity_commands::DEBUG_NOT_CONFIGURED_ID => {
+                self.view.notifications.dismiss_local(id);
+                if action_title == parity_commands::DEBUG_CREATE_LAUNCH_JSON {
+                    self.handle_builtin_command_effects("debug.addConfiguration");
+                } else if action_title == parity_commands::DEBUG_FIND_EXTENSIONS {
+                    self.handle_builtin_command_effects("workbench.view.extensions");
+                }
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
             } if id == "builtin:crashRecovery" => {
                 self.view.notifications.dismiss_local(id);
                 if action_title.eq_ignore_ascii_case("Open Crash Report") {

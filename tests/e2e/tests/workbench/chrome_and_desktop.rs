@@ -968,8 +968,9 @@ fn explorer_f2_rename_updates_disk_and_open_editor_tab() {
     win.window.view.explorer.model.selected_path = Some(old_path);
     let _ = win.render();
 
+    // Rename selects only the stem, as in VS Code, so the extension is kept.
     win.dispatch_key(KeyCode::F2, Modifiers::none(), None);
-    win.type_text("after.rs");
+    win.type_text("after");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
 
     assert!(!ws.exists("before.rs") && ws.exists("after.rs"));
@@ -1105,6 +1106,8 @@ fn explorer_rejects_dot_dotdot_and_windows_invalid_chars() {
         "a*b.rs",
     ] {
         assert!(win.dispatch_key(KeyCode::F2, Modifiers::none(), None).is_consumed());
+        // Rename selects only the stem; select the whole name so `bad_name` replaces it.
+        win.dispatch_ctrl_char('a');
         win.type_text(bad_name);
         win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
         win.dispatch_key(KeyCode::Escape, Modifiers::none(), None);
@@ -1134,7 +1137,7 @@ fn explorer_prevents_clobbering_existing_file_on_create_and_rename() {
 
     win.window.view.explorer.model.selected_path = Some(other);
     win.dispatch_key(KeyCode::F2, Modifiers::none(), None);
-    win.type_text("existing.rs");
+    win.type_text("existing");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
     win.dispatch_key(KeyCode::Escape, Modifiers::none(), None);
 
@@ -1877,7 +1880,7 @@ async fn explorer_crud_and_contributed_treeviews() {
     assert!(ws.exists("created_e2e.rs"));
 
     win.dispatch_key(KeyCode::F2, Modifiers::none(), None);
-    win.type_text("renamed_e2e.rs");
+    win.type_text("renamed_e2e");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
     assert!(ws.exists("renamed_e2e.rs") && !ws.exists("created_e2e.rs"));
     assert!(win.render().contains_text("PROJECT OUTLINE"));
@@ -2016,7 +2019,7 @@ async fn sandbox_error_and_explorer_invalid_rename() {
     win.dispatch_key(KeyCode::Escape, Modifiers::none(), None);
     assert!(win.click_a11y_node("safe.rs") || win.click_scene_text("safe.rs"));
     win.dispatch_key(KeyCode::F2, Modifiers::none(), None);
-    win.type_text("safe_renamed.rs");
+    win.type_text("safe_renamed");
     win.dispatch_key(KeyCode::Enter, Modifiers::none(), None);
     assert!(ws.exists("safe_renamed.rs") && !ws.exists("safe.rs"));
 }

@@ -1886,6 +1886,7 @@ impl TerminalPanelView {
                 self.should_spawn_pty() && Self::is_untouched_headless_placeholder(active);
             if needs_pty_upgrade {
                 let (rows, cols) = self.current_grid_size(Some(&id));
+                let default_launch = self.default_shell_launch();
                 let needs_env_merge = !self.manager.has_pty_spawner();
                 let pre_merged_env = if needs_env_merge {
                     self.manager
@@ -1898,8 +1899,9 @@ impl TerminalPanelView {
                     if let Some(dir) = resolved_cwd {
                         term.cwd = dir;
                     }
-                    if let Some(shell) = &self.default_shell {
+                    if let (Some(shell), args) = &default_launch {
                         term.shell = shell.clone();
+                        term.shell_args = args.clone();
                     }
                     if let Some(merged_env) = pre_merged_env {
                         term.env_vars = merged_env;
@@ -1913,11 +1915,12 @@ impl TerminalPanelView {
             }
             return id;
         }
+        let (shell, shell_args) = self.default_shell_launch();
         if self.should_spawn_pty() {
-            let shell = self.default_shell.clone();
-            let id = match self.spawn_pty_shell_inner(
+            let id = match self.spawn_pty_shell_inner_with_args(
                 Some("sh"),
                 shell.as_deref(),
+                &shell_args,
                 resolved_cwd.clone(),
                 false,
             ) {
@@ -1937,14 +1940,27 @@ impl TerminalPanelView {
             self.auto_scroll.insert(id.clone(), true);
             return id;
         }
-        let shell = self.default_shell.as_deref();
         let id = self
             .manager
-            .create_terminal(Some("sh"), shell, resolved_cwd)
+            .create_terminal(Some("sh"), shell.as_deref(), resolved_cwd)
             .id
             .clone();
         self.auto_scroll.insert(id.clone(), true);
         id
+    }
+
+    /// Shell and arguments a new terminal starts with: the legacy
+    /// `terminal.integrated.shell.<os>` setting when it is set, otherwise the default profile
+    /// (`terminal.integrated.defaultProfile.<os>`), so `+` opens the shell the profile list
+    /// marks "(default)".
+    pub fn default_shell_launch(&self) -> (Option<String>, Vec<String>) {
+        if let Some(shell) = &self.default_shell {
+            return (Some(shell.clone()), Vec::new());
+        }
+        match self.profile_registry.default_profile() {
+            Some(profile) => (Some(profile.path.clone()), profile.args.clone()),
+            None => (None, Vec::new()),
+        }
     }
 
     pub fn create_terminal(&mut self, title: Option<&str>, shell: Option<&str>, cwd: Option<PathBuf>) -> String {
@@ -1959,7 +1975,19 @@ impl TerminalPanelView {
         cwd: Option<PathBuf>,
     ) -> String {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
-        let resolved_shell_owned = shell.map(str::to_string).or_else(|| self.default_shell.clone());
+        let (resolved_shell_owned, launch_args) = match shell {
+            Some(shell) => (Some(shell.to_string()), shell_args.to_vec()),
+            None => {
+                let (default_shell, default_args) = self.default_shell_launch();
+                let args = if shell_args.is_empty() {
+                    default_args
+                } else {
+                    shell_args.to_vec()
+                };
+                (default_shell, args)
+            }
+        };
+        let shell_args = launch_args.as_slice();
         let resolved_shell = resolved_shell_owned.as_deref();
         if self.should_spawn_pty() {
             let id = if !shell_args.is_empty()
@@ -5713,6 +5741,38 @@ mod tests {
             handle.take_written_input(),
             b"\x1b[<0;4;2M\x1b[<0;4;2m\x1b[<64;4;2M"
         );
+    }
+
+    #[test]
+    fn new_terminal_opens_the_profile_marked_default() {
+        let mut panel = TerminalPanelView::new();
+        panel.profile_registry = TerminalProfileRegistry::detect_for_platform_with_probe(
+            rustcode_terminal::profiles::TerminalProfilePlatform::Windows,
+            |key| (key == "COMSPEC").then(|| r"C:\Windows\system32\cmd.exe".to_string()),
+            |candidate| {
+                candidate == r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+                    || candidate == r"C:\Windows\system32\cmd.exe"
+            },
+        );
+        let default = panel.default_profile().expect("default profile").clone();
+        assert_eq!(default.name, "PowerShell");
+
+        // `+` and Terminal: New Terminal start the shell the dropdown marks "(default)".
+        let id = panel.create_terminal(Some("sh"), None, None);
+        assert_eq!(panel.manager.terminal(&id).unwrap().shell, default.path);
+
+        // Picking another default in settings moves both together.
+        panel.configure_profiles_from_json(None, Some("Command Prompt".to_string()));
+        let id = panel.create_terminal(Some("sh"), None, None);
+        assert_eq!(
+            panel.manager.terminal(&id).unwrap().shell,
+            r"C:\Windows\system32\cmd.exe"
+        );
+
+        // The legacy `terminal.integrated.shell.<os>` setting still wins when set.
+        panel.default_shell = Some("/bin/sh".to_string());
+        let id = panel.create_terminal(Some("sh"), None, None);
+        assert_eq!(panel.manager.terminal(&id).unwrap().shell, "/bin/sh");
     }
 
     #[test]

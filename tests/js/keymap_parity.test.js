@@ -278,6 +278,8 @@ describe('default keymap parity with VS Code', () => {
         'workbench.action.quickOpenLeastRecentlyUsedEditorInGroup',
         'workbench.action.quickOpenNavigatePreviousInEditorPicker',
       ],
+      // The built-in Markdown extension's binding outranks the workbench one (higher weight).
+      'ctrl+shift+v': ['workbench.action.terminal.paste', 'markdown.showPreview'],
       'ctrl+tab': [
         'workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup',
         'workbench.action.quickOpenNavigateNextInEditorPicker',

@@ -597,7 +597,12 @@ pub fn render_minimap_extended(
                     let last_cached = highlighter.cache_len();
                     if last_cached < total_lines {
                         for l in last_cached..total_lines {
-                            if buf.copy_line_content_into(l, &mut line_content) {
+                            // Skip lines past `editor.maxTokenizationLineLength`, as the text
+                            // area does: tokenizing a 300 KB line here took tens of seconds.
+                            if buf.line_len_bytes(l).is_some_and(|len| {
+                                len <= super::DEFAULT_MAX_TOKENIZATION_LINE_LENGTH
+                            }) && buf.copy_line_content_into(l, &mut line_content)
+                            {
                                 highlighter.get_line_tokens(l, &line_content);
                             }
                         }

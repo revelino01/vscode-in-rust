@@ -1,7 +1,5 @@
 [
   {"key":"cmd+shift+p","command":"workbench.action.showCommands"},
-  {"key":"cmd+shift+v","command":"markdown.showPreview","when":"!notebookEditorFocused && editorLangId == 'markdown'"},
-  {"key":"cmd+k v","command":"markdown.showPreviewToSide","when":"!notebookEditorFocused && editorLangId == 'markdown'"},
   {"key":"cmd+p","command":"workbench.action.quickOpen"},
   {"key":"cmd+b","command":"workbench.action.toggleSidebarVisibility"},
   {"key":"cmd+s","command":"workbench.action.files.save"},
@@ -242,5 +240,7 @@
   {"key":"escape","command":"editor.action.cancelSelectionAnchor","when":"editorTextFocus && selectionAnchorSet"},
   {"key":"cmd+k f12","command":"editor.action.revealDefinitionAside","when":"editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor"},
   {"key":"shift+cmd+j","command":"workbench.action.search.toggleQueryDetails","when":"inSearchEditor || searchViewletFocus"},
-  {"key":"cmd+k e","command":"workbench.files.action.focusOpenEditorsView"}
+  {"key":"cmd+k e","command":"workbench.files.action.focusOpenEditorsView"},
+  {"key":"cmd+shift+v","command":"markdown.showPreview","when":"!notebookEditorFocused && editorLangId == 'markdown'"},
+  {"key":"cmd+k v","command":"markdown.showPreviewToSide","when":"!notebookEditorFocused && editorLangId == 'markdown'"}
 ]

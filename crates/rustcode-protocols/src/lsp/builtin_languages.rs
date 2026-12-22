@@ -881,17 +881,21 @@ pub fn format_json_document(
         text.to_string()
     };
 
-    let Ok(val) = serde_json::from_str::<Value>(&parse_src) else {
+    // Only format documents that parse, but format from the source tokens rather than the
+    // parsed value: re-printing a `serde_json::Value` sorts object keys and drops comments,
+    // number spellings and duplicate keys. Like VS Code, only whitespace changes.
+    if serde_json::from_str::<serde::de::IgnoredAny>(&parse_src).is_err() {
         return Vec::new();
-    };
+    }
 
     let indent_unit = if options.insert_spaces {
         " ".repeat(options.tab_size.max(1) as usize)
     } else {
         "\t".to_string()
     };
-    let mut formatted = String::new();
-    format_json_value(&val, &indent_unit, 0, &mut formatted);
+    let Some(mut formatted) = format_json_tokens(text, &indent_unit) else {
+        return Vec::new();
+    };
     if options.insert_final_newline.unwrap_or(true) {
         formatted.push('\n');
     }
@@ -907,56 +911,171 @@ pub fn format_json_document(
     )]
 }
 
-fn format_json_value(val: &Value, indent: &str, level: usize, out: &mut String) {
-    match val {
-        Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonTok<'a> {
+    Open(char),
+    Close(char),
+    Comma,
+    Colon,
+    LineComment(&'a str),
+    BlockComment(&'a str),
+    Value(&'a str),
+}
+
+/// Split JSON/JSONC source into tokens, each tagged with whether a line break preceded it.
+fn scan_json_tokens(text: &str) -> Option<Vec<(JsonTok<'_>, bool)>> {
+    let bytes = text.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    let mut newline_before = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'\n' => {
+                newline_before = true;
+                i += 1;
             }
-            out.push_str("{\n");
-            for (i, (k, v)) in map.iter().enumerate() {
-                for _ in 0..=level {
-                    out.push_str(indent);
+            b'{' | b'[' => {
+                toks.push((JsonTok::Open(c as char), newline_before));
+                i += 1;
+            }
+            b'}' | b']' => {
+                toks.push((JsonTok::Close(c as char), newline_before));
+                i += 1;
+            }
+            b',' => {
+                toks.push((JsonTok::Comma, newline_before));
+                i += 1;
+            }
+            b':' => {
+                toks.push((JsonTok::Colon, newline_before));
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+                toks.push((JsonTok::LineComment(text[i..end].trim_end()), newline_before));
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let end = text[i + 2..].find("*/").map(|n| i + 2 + n + 2)?;
+                toks.push((JsonTok::BlockComment(&text[i..end]), newline_before));
+                i = end;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                loop {
+                    match bytes.get(j)? {
+                        b'\\' => j += 2,
+                        b'"' => break,
+                        _ => j += 1,
+                    }
                 }
-                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k)));
-                out.push_str(": ");
-                format_json_value(v, indent, level + 1, out);
-                if i + 1 < map.len() {
-                    out.push(',');
+                toks.push((JsonTok::Value(&text[i..=j]), newline_before));
+                i = j + 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"'
+                    )
+                    && !(bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')))
+                {
+                    i += 1;
                 }
-                out.push('\n');
+                toks.push((JsonTok::Value(&text[start..i]), newline_before));
             }
-            for _ in 0..level {
-                out.push_str(indent);
-            }
-            out.push('}');
         }
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push_str("[\n");
-            for (i, item) in arr.iter().enumerate() {
-                for _ in 0..=level {
-                    out.push_str(indent);
-                }
-                format_json_value(item, indent, level + 1, out);
-                if i + 1 < arr.len() {
-                    out.push(',');
-                }
-                out.push('\n');
-            }
-            for _ in 0..level {
-                out.push_str(indent);
-            }
-            out.push(']');
-        }
-        other => {
-            out.push_str(&serde_json::to_string(other).unwrap_or_default());
+        if !matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+            newline_before = false;
         }
     }
+    Some(toks)
+}
+
+/// Re-indent JSON/JSONC source, changing whitespace only: keys keep their order, and
+/// comments, number spellings, string escapes and duplicate keys are kept as written.
+fn format_json_tokens(text: &str, indent: &str) -> Option<String> {
+    let toks = scan_json_tokens(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    let mut level: usize = 0;
+    let mut need_newline = false;
+    let mut prev: Option<JsonTok<'_>> = None;
+    let newline = |out: &mut String, level: usize| {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('\n');
+        for _ in 0..level {
+            out.push_str(indent);
+        }
+    };
+    let mut idx = 0;
+    while idx < toks.len() {
+        let (tok, nl_before) = toks[idx];
+        let after_comment = matches!(
+            prev,
+            Some(JsonTok::LineComment(_)) | Some(JsonTok::BlockComment(_))
+        );
+        match tok {
+            JsonTok::LineComment(c) | JsonTok::BlockComment(c) => {
+                // A comment keeps its place: on its own line if it had one, otherwise
+                // trailing the token before it (`"a": 1, // note`).
+                let is_line = matches!(tok, JsonTok::LineComment(_));
+                if out.is_empty() {
+                    need_newline = is_line;
+                } else if nl_before {
+                    newline(&mut out, level);
+                    need_newline = is_line;
+                } else {
+                    out.push(' ');
+                    need_newline |= is_line;
+                }
+                out.push_str(c);
+            }
+            JsonTok::Close(c) => {
+                level = level.saturating_sub(1);
+                if matches!(prev, Some(JsonTok::Open(_))) {
+                    out.push(c);
+                } else {
+                    newline(&mut out, level);
+                    out.push(c);
+                }
+                need_newline = false;
+            }
+            _ => {
+                if need_newline || (after_comment && nl_before) {
+                    newline(&mut out, level);
+                } else if after_comment && !matches!(tok, JsonTok::Comma) {
+                    out.push(' ');
+                }
+                need_newline = false;
+                match tok {
+                    JsonTok::Open(c) => {
+                        out.push(c);
+                        level += 1;
+                        need_newline =
+                            !matches!(toks.get(idx + 1), Some((JsonTok::Close(_), _)));
+                    }
+                    JsonTok::Comma => {
+                        out.push(',');
+                        need_newline = true;
+                    }
+                    JsonTok::Colon => out.push_str(": "),
+                    JsonTok::Value(v) => out.push_str(v),
+                    _ => {}
+                }
+            }
+        }
+        prev = Some(tok);
+        idx += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
 }
 
 fn json_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
@@ -2591,5 +2710,50 @@ impl FloorCharBoundaryCompat for str {
             i -= 1;
         }
         i
+    }
+}
+
+#[cfg(test)]
+mod json_format_tests {
+    use super::*;
+
+    fn fmt(text: &str, jsonc: bool) -> String {
+        let options = FormattingOptions::new(2, true);
+        let edits = format_json_document(text, jsonc, &options);
+        match edits.into_iter().next() {
+            Some(e) => e.new_text,
+            None => text.to_string(),
+        }
+    }
+
+    /// Hand-test bug C5: Format Document must never reorder keys.
+    #[test]
+    fn json_format_keeps_key_order_numbers_and_duplicates() {
+        let out = fmt(r#"{"b":1,"a":[1,2,{"c":true}],"needle":"needle"}"#, false);
+        assert_eq!(
+            out,
+            "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2,\n    {\n      \"c\": true\n    }\n  ],\n  \"needle\": \"needle\"\n}\n"
+        );
+        let out = fmt(r#"{"z":1.50,"z":1e3,"e":"a\"b","x":{},"y":[]}"#, false);
+        assert_eq!(
+            out,
+            "{\n  \"z\": 1.50,\n  \"z\": 1e3,\n  \"e\": \"a\\\"b\",\n  \"x\": {},\n  \"y\": []\n}\n"
+        );
+    }
+
+    #[test]
+    fn jsonc_format_keeps_comments_in_place() {
+        let src = "{\n// lead\n\"b\": 1, // trailing\n   /* block */ \"a\": [1,2,]}";
+        assert_eq!(
+            fmt(src, true),
+            "{\n  // lead\n  \"b\": 1, // trailing\n  /* block */ \"a\": [\n    1,\n    2,\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn json_format_leaves_invalid_and_formatted_text_alone() {
+        let options = FormattingOptions::new(2, true);
+        assert!(format_json_document("{\"a\": ", false, &options).is_empty());
+        assert!(format_json_document("{\n  \"a\": 1\n}\n", false, &options).is_empty());
     }
 }

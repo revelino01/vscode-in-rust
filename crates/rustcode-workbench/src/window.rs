@@ -254,6 +254,9 @@ use git_jobs::{
 
 /// The button of the startup trust prompt that grants trust.
 const TRUST_YES: &str = "Yes, I trust the authors";
+const UNTRUSTED_FILE_PROMPT_ID: &str = "builtin:untrustedExternalFilePrompt";
+const UNTRUSTED_FILE_OPEN: &str = "Open";
+const UNTRUSTED_FILE_RESTRICTED: &str = "Open in Restricted Mode";
 
 /// Default workspace storage key for folderless (empty) windows, matching `rustcode-app`.
 const DEFAULT_EMPTY_WORKSPACE_STORAGE_KEY: &str = "__default_empty_workspace__";
@@ -529,6 +532,8 @@ pub struct WorkbenchWindow {
     pub accessibility_signal_sink: Arc<RecordingSignalSink>,
     /// Files outside the trusted workspace requesting a new restricted window (`untrustedFiles == "newWindow"`).
     pub pending_restricted_file_opens: Vec<PathBuf>,
+    /// A file outside the trusted workspace waiting on the untrusted-files dialog.
+    pending_untrusted_file_open: Option<(PathBuf, bool)>,
     /// Keep an empty (folderless) window in Restricted Mode even when `security.workspace.trust.emptyWindow` is `true`
     /// (used for windows spawned via `untrustedFiles == "newWindow"` so opening the untrusted file does not loop).
     pub force_restricted_empty_window: bool,
@@ -950,6 +955,7 @@ impl WorkbenchWindow {
                 RecordingSignalSink::new(),
             )),
             pending_restricted_file_opens: Vec::new(),
+            pending_untrusted_file_open: None,
             force_restricted_empty_window: false,
             trust_banner_workspace_key: None,
             trust_banner_session_dismissed: false,
@@ -1425,6 +1431,15 @@ impl WorkbenchWindow {
             {
                 self.view.notifications.dismiss_local(id);
                 self.pending_trust_action = None;
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == UNTRUSTED_FILE_PROMPT_ID => {
+                self.answer_untrusted_file_prompt(Some(action_title));
+            }
+            NotificationUiAction::Dismiss { ref id } if id == UNTRUSTED_FILE_PROMPT_ID => {
+                self.answer_untrusted_file_prompt(None);
             }
             NotificationUiAction::SelectAction {
                 ref id,
@@ -5799,12 +5814,8 @@ impl WorkbenchWindow {
                     return false;
                 }
                 rustcode_platform::trust::UntrustedFileDecision::PromptUser => {
-                    let banner = self.localizer.chrome("trust.promptTitle");
-                    self.view.notifications.push_builtin_info(
-                        "builtin:untrustedExternalFilePrompt",
-                        &format!("'{}' is outside the trusted workspace. {banner}", title),
-                        &[],
-                    );
+                    self.prompt_untrusted_file_open(cleaned, is_preview);
+                    return false;
                 }
                 rustcode_platform::trust::UntrustedFileDecision::AllowTrusted
                 | rustcode_platform::trust::UntrustedFileDecision::AllowUntrusted => {}
@@ -5812,6 +5823,63 @@ impl WorkbenchWindow {
         }
 
         self.open_decoded_file(&uri, &title, &cleaned, is_preview)
+    }
+
+    /// VS Code's dialog for opening a file from outside a trusted workspace
+    /// (`security.workspace.trust.untrustedFiles: "prompt"`): Open, Open in Restricted Mode, or
+    /// Cancel, with a box to remember the choice.
+    fn prompt_untrusted_file_open(&mut self, path: PathBuf, is_preview: bool) {
+        let detail = format!(
+            "You are trying to open untrusted files in a workspace which is trusted.\n\n\
+             This is equivalent to adding the files to the trusted workspace. If you don't \
+             trust the source of these files, we recommend to open them in Restricted Mode in a \
+             new window as the files may be malicious.\n\n{}",
+            path.display()
+        );
+        self.pending_untrusted_file_open = Some((path, is_preview));
+        self.view.notifications.push_builtin_modal(
+            UNTRUSTED_FILE_PROMPT_ID,
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            "Do you want to allow untrusted files in this workspace?",
+            Some(&detail),
+            &[UNTRUSTED_FILE_OPEN, UNTRUSTED_FILE_RESTRICTED, "Cancel"],
+        );
+        self.view.notifications.set_dialog_extras(
+            UNTRUSTED_FILE_PROMPT_ID,
+            &[],
+            Some("Remember my decision for all workspaces".to_string()),
+        );
+        self.sync_focus_context_keys();
+    }
+
+    fn answer_untrusted_file_prompt(&mut self, choice: Option<&str>) {
+        let remember = self.view.notifications.checkbox_checked(UNTRUSTED_FILE_PROMPT_ID);
+        self.view.notifications.dismiss_local(UNTRUSTED_FILE_PROMPT_ID);
+        let Some((path, is_preview)) = self.pending_untrusted_file_open.take() else {
+            return;
+        };
+        let remembered = match choice {
+            Some(UNTRUSTED_FILE_OPEN) => Some("open"),
+            Some(UNTRUSTED_FILE_RESTRICTED) => Some("newWindow"),
+            _ => None,
+        };
+        if let (true, Some(value)) = (remember, remembered) {
+            self.persist_user_setting("security.workspace.trust.untrustedFiles", serde_json::json!(value));
+        }
+        match choice {
+            Some(UNTRUSTED_FILE_OPEN) => {
+                let uri = rustcode_platform::path_to_file_uri(&path);
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("untitled")
+                    .to_string();
+                self.open_decoded_file(&uri, &title, &path, is_preview);
+            }
+            Some(UNTRUSTED_FILE_RESTRICTED) => self.pending_restricted_file_opens.push(path),
+            _ => {}
+        }
     }
 
     /// Open `path` under `uri` after decoding its bytes (BOM, UTF-8, encoding fallback).
@@ -14012,6 +14080,60 @@ mod tests {
             WorkbenchWindow::format_command_palette_label("workbench.action.closeAllEditors"),
             "View: Close All Editors"
         );
+    }
+
+    #[test]
+    fn file_outside_a_trusted_folder_asks_open_restricted_or_cancel() {
+        use crate::notifications::NotificationUiAction;
+        use rustcode_platform::trust::WorkspaceTrustService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let outside = dir.path().join("notes.txt");
+        std::fs::write(&outside, "hello\n").unwrap();
+        let trust = WorkspaceTrustService::in_memory();
+        trust.trust_folder(&folder.to_string_lossy()).unwrap();
+        let mut window = WorkbenchWindow::default().with_trust_service(trust);
+        window
+            .config
+            .update(
+                "security.workspace.trust.untrustedFiles",
+                serde_json::json!("prompt"),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        window.open_workspace(&folder);
+        assert!(window.is_workspace_trusted());
+        let uri = rustcode_platform::path_to_file_uri(&outside);
+
+        // The file waits on the dialog instead of opening behind an info toast.
+        assert!(!window.open_path(&outside, false));
+        assert!(window.view.notifications.has_modal());
+        assert!(window.view.editor_area.any_editor_for_uri(&uri).is_none());
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+            action_title: UNTRUSTED_FILE_OPEN.to_string(),
+        });
+        assert!(!window.view.notifications.has_modal());
+        assert!(window.view.editor_area.any_editor_for_uri(&uri).is_some());
+
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "x\n").unwrap();
+        assert!(!window.open_path(&other, false));
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+            action_title: UNTRUSTED_FILE_RESTRICTED.to_string(),
+        });
+        assert_eq!(window.pending_restricted_file_opens, vec![other.clone()]);
+
+        assert!(!window.open_path(&other, false));
+        window.handle_notification_action(NotificationUiAction::Dismiss {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+        });
+        assert_eq!(window.pending_restricted_file_opens.len(), 1);
+        let other_uri = rustcode_platform::path_to_file_uri(&other);
+        assert!(window.view.editor_area.any_editor_for_uri(&other_uri).is_none());
     }
 
     #[test]

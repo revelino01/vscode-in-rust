@@ -174,11 +174,8 @@ pub(crate) enum ScmClickTarget {
     SyncButton,
     ToggleViewModeButton,
     CommitButton,
-    ToggleCommitAmend,
-    ToggleCommitSignoff,
-    ToggleCommitGpgSign,
-    ToggleCommitNoVerify,
-    UndoLastCommitButton,
+    /// The arrow beside Commit that opens the menu of other commit kinds.
+    CommitMenuButton,
     ConfirmDiscardButton,
     CancelDiscardButton,
     StageAllButton,
@@ -216,6 +213,8 @@ pub struct ScmView {
     pub commit_input_focused: bool,
     pub cursor_blink_visible: bool,
     pub commit_options: GitCommitOptions,
+    /// Where to open the commit menu, set when its arrow is pressed.
+    pub commit_menu_request: Option<Point>,
     pub view_mode: ScmViewMode,
     pub collapsed_tree_dirs: HashSet<String>,
     pub pending_discard_confirm: Option<PendingDiscardConfirm>,
@@ -290,6 +289,7 @@ impl ScmView {
             commit_input_focused: false,
             cursor_blink_visible: true,
             commit_options: GitCommitOptions::default(),
+            commit_menu_request: None,
             view_mode: ScmViewMode::List,
             collapsed_tree_dirs: HashSet::new(),
             pending_discard_confirm: None,
@@ -2450,10 +2450,18 @@ impl View for ScmView {
         }
         cur_y += 15.0;
 
-        // 4. Commit Button
+        // 4. Commit button, with an arrow for the other kinds of commit, as in VS Code.
         let commit_btn_h = 28.0;
-        let commit_btn_rect = Rect::from_xywh(bounds.min_x() + input_padding, cur_y, input_w, commit_btn_h);
+        let arrow_w = 26.0_f32.min(input_w * 0.3);
+        let commit_btn_rect = Rect::from_xywh(
+            bounds.min_x() + input_padding,
+            cur_y,
+            (input_w - arrow_w - 1.0).max(0.0),
+            commit_btn_h,
+        );
+        let arrow_rect = Rect::from_xywh(commit_btn_rect.max_x() + 1.0, cur_y, arrow_w, commit_btn_h);
         targets.push((commit_btn_rect, ScmClickTarget::CommitButton));
+        targets.push((arrow_rect, ScmClickTarget::CommitMenuButton));
         let commit_label = if self.commit_options.amend {
             "$(check) Commit (Amend)"
         } else {
@@ -2468,53 +2476,16 @@ impl View for ScmView {
             theme.chrome.button_fg,
             font,
         );
-        cur_y += commit_btn_h + 4.0;
-
-        // 4b. Commit Action Option Pills: Amend | Signoff | GPG | No-Verify | Undo
-        let opt_h = 18.0;
-        let mut ox = bounds.min_x() + input_padding;
-        let opts_pills = [
-            ("Amend", self.commit_options.amend, ScmClickTarget::ToggleCommitAmend),
-            ("Sign", self.commit_options.signoff, ScmClickTarget::ToggleCommitSignoff),
-            ("GPG", self.commit_options.gpg_sign, ScmClickTarget::ToggleCommitGpgSign),
-            ("NoVer", self.commit_options.no_verify, ScmClickTarget::ToggleCommitNoVerify),
-            ("Undo", false, ScmClickTarget::UndoLastCommitButton),
-        ];
-        for (label, active, target) in opts_pills {
-            let psize = font.font_size * 0.72;
-            let pw = (font.text_width_sized(label, psize) + 8.0).max(28.0);
-            if ox + pw > bounds.max_x() - input_padding + 1.0 {
-                break;
-            }
-            let prect = Rect::from_xywh(ox, cur_y, pw, opt_h);
-            targets.push((prect, target));
-            scene.push_quad(
-                Quad::new(prect)
-                    .with_background(if active {
-                        theme.editor_selection
-                    } else {
-                        theme.panel_bg
-                    })
-                    .with_border_edges(theme.panel_border, Edges::all(1.0))
-                    .with_corner_radius(2.0),
-            );
-            scene.push_text(
-                GlyphRun::new(
-                    label.to_string(),
-                    Point::new(ox + 4.0, cur_y + 2.0),
-                    prect,
-                    if active {
-                        theme.editor_foreground
-                    } else {
-                        theme.chrome.description_fg
-                    },
-                    psize,
-                )
-                .with_font_metrics(font),
-            );
-            ox += pw + 4.0;
-        }
-        cur_y += opt_h + 6.0;
+        push_action_button(
+            scene,
+            arrow_rect,
+            "$(chevron-down)",
+            theme.widgets.button_bg,
+            theme.chrome.button_border,
+            theme.chrome.button_fg,
+            font,
+        );
+        cur_y += commit_btn_h + 6.0;
 
         // 4c. Pending Discard Confirmation Banner (never silently discards!)
         if let Some(ref confirm) = self.pending_discard_confirm {
@@ -3375,24 +3346,9 @@ impl View for ScmView {
                                 let _ = self.execute_commit();
                                 return EventResult::Consumed;
                             }
-                            ScmClickTarget::ToggleCommitAmend => {
-                                self.commit_options.amend = !self.commit_options.amend;
-                                return EventResult::Consumed;
-                            }
-                            ScmClickTarget::ToggleCommitSignoff => {
-                                self.commit_options.signoff = !self.commit_options.signoff;
-                                return EventResult::Consumed;
-                            }
-                            ScmClickTarget::ToggleCommitGpgSign => {
-                                self.commit_options.gpg_sign = !self.commit_options.gpg_sign;
-                                return EventResult::Consumed;
-                            }
-                            ScmClickTarget::ToggleCommitNoVerify => {
-                                self.commit_options.no_verify = !self.commit_options.no_verify;
-                                return EventResult::Consumed;
-                            }
-                            ScmClickTarget::UndoLastCommitButton => {
-                                let _ = self.undo_last_commit();
+                            ScmClickTarget::CommitMenuButton => {
+                                self.commit_menu_request =
+                                    Some(Point::new(rect.min_x(), rect.max_y()));
                                 return EventResult::Consumed;
                             }
                             ScmClickTarget::ConfirmDiscardButton => {
@@ -4486,6 +4442,9 @@ impl ScmView {
                 | "git.unstageAll"
                 | "git.cleanAll"
                 | "git.commit"
+                | "git.commitAmend"
+                | "git.commitStagedSigned"
+                | "git.commitNoVerify"
                 | "git.refresh"
         ) {
             return false;
@@ -4546,6 +4505,17 @@ impl ScmView {
             },
             "git.commit" => {
                 let _ = self.commit(None);
+                Ok(())
+            }
+            "git.commitAmend" | "git.commitStagedSigned" | "git.commitNoVerify" => {
+                let mut options = self.commit_options.clone();
+                match command {
+                    "git.commitAmend" => options.amend = true,
+                    "git.commitStagedSigned" => options.signoff = true,
+                    _ => options.no_verify = true,
+                }
+                let message = self.commit_message.clone();
+                let _ = self.commit_with_options(&message, &options);
                 Ok(())
             }
             "git.refresh" => {
@@ -4765,6 +4735,81 @@ mod tests {
             &InputEvent::MouseDown(MouseEvent::new(pt, MouseButton::Left)),
             bounds,
         )
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A repository with one commit and a staged edit, or `None` without git.
+    fn repo_with_staged_edit() -> Option<tempfile::TempDir> {
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.email", "dev@example.com"]);
+        git_in(dir, &["config", "user.name", "Dev"]);
+        git_in(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git_in(dir, &["add", "."]);
+        Some(tmp)
+    }
+
+    #[test]
+    fn test_scm_commit_kinds_live_in_a_menu_beside_the_commit_button() {
+        let Some(tmp) = repo_with_staged_edit() else {
+            return;
+        };
+        let mut scm = ScmView::default();
+        assert!(scm.open_workspace_git(tmp.path()).unwrap());
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        scm.render(bounds, &theme, &font, &mut scene);
+        for old_button in ["Amend", "Sign", "GPG", "NoVer", "Undo"] {
+            assert!(!scene.glyph_runs().iter().any(|r| r.text == old_button));
+        }
+        let commit = scm.target_rect(ScmClickTarget::CommitButton).unwrap();
+        let arrow = scm.target_rect(ScmClickTarget::CommitMenuButton).unwrap();
+        assert!(arrow.min_x() >= commit.max_x());
+
+        assert_eq!(
+            click_rect_center(&mut scm, bounds, ScmClickTarget::CommitMenuButton),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            scm.commit_menu_request,
+            Some(Point::new(arrow.min_x(), arrow.max_y()))
+        );
+
+        // "Commit Staged (Signed Off)" from that menu adds the sign-off line.
+        scm.set_commit_message("second");
+        assert!(scm.run_context_command("git.commitStagedSigned"));
+        let body = git_in(tmp.path(), &["log", "-1", "--format=%B"]);
+        assert!(body.contains("second"));
+        assert!(body.contains("Signed-off-by: Dev <dev@example.com>"));
+        // The sign-off was for that one commit.
+        assert!(!scm.commit_options.signoff);
+
+        // "Commit (Amend)" rewrites the last commit instead of adding one.
+        std::fs::write(tmp.path().join("a.txt"), "three\n").unwrap();
+        git_in(tmp.path(), &["add", "."]);
+        scm.refresh_from_git().unwrap();
+        assert!(scm.run_context_command("git.commitAmend"));
+        assert_eq!(git_in(tmp.path(), &["rev-list", "--count", "HEAD"]).trim(), "2");
+        assert_eq!(git_in(tmp.path(), &["show", "HEAD:a.txt"]), "three\n");
     }
 
     #[test]

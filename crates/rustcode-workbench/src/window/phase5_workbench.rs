@@ -373,6 +373,11 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .set_workspace(Some(&self.view.workspace));
+        // VS Code signs commits with GPG through `git.enableCommitSigning`.
+        self.view.scm_view.commit_options.gpg_sign = self
+            .config
+            .get::<bool>("git.enableCommitSigning")
+            .unwrap_or(false);
         self.view.problems_panel.workspace_roots = self
             .view
             .workspace

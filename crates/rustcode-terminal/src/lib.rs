@@ -583,6 +583,29 @@ fn has_shell_meta(cmd: &str) -> bool {
         || cmd.contains('\n')
 }
 
+/// Windows consoles title themselves with the full executable path
+/// (`C:\WINDOWS\system32\cmd.exe`, `Administrator: ...\pwsh.exe`). VS Code names such tabs by
+/// the process (`cmd`, `pwsh`), so keep only the executable's name.
+fn short_process_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        return title.to_string();
+    }
+    let file = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .rsplit(": ")
+        .next()
+        .unwrap_or(trimmed);
+    let name = &file[..file.len() - 4];
+    if name.is_empty() {
+        title.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 impl TerminalInstance {
     pub fn new(id: &str, title: &str, shell: &str, cwd: PathBuf) -> Self {
         Self {
@@ -914,7 +937,7 @@ impl TerminalInstance {
         }
         if let Some(vt_title) = self.grid.title() {
             if !vt_title.trim().is_empty() && self.custom_title.is_none() {
-                self.title = vt_title;
+                self.title = short_process_title(&vt_title);
             }
         }
     }
@@ -2811,6 +2834,19 @@ mod tests {
             "expected forked-grandchild timeout to return in <500ms, took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn windows_console_path_titles_show_the_process_name() {
+        assert_eq!(short_process_title(r"C:\WINDOWS\system32\cmd.exe"), "cmd");
+        assert_eq!(
+            short_process_title(r"Administrator: C:\Program Files\PowerShell\7\pwsh.EXE"),
+            "pwsh"
+        );
+        assert_eq!(short_process_title("pwsh.exe"), "pwsh");
+        // Titles a shell sets on purpose are kept as they are.
+        assert_eq!(short_process_title("user@host: ~/src"), "user@host: ~/src");
+        assert_eq!(short_process_title("vim notes.txt"), "vim notes.txt");
     }
 
     #[test]

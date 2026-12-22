@@ -16,7 +16,8 @@ use super::features::{
 };
 use super::TerminalClickTarget;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
+    push_label_glyph_runs, Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene,
+    WorkbenchThemeStyles,
 };
 use rustcode_terminal::{
     CommandDecorationState, StickyCommandInfo, TerminalManager, TerminalProfile,
@@ -726,16 +727,22 @@ pub fn render_tabs_sidebar(
                     .with_corner_radius(3.0),
             );
 
-            // Right-aligned inline action buttons (Kill, Move-to-Editor, Appearance, Rename, Split)
-            let btn_w = 15.0;
+            // Right-aligned inline action icons (Rename, Appearance, Move-to-Editor, Kill). Like
+            // VS Code they show on the selected row only, so other rows keep the full width for
+            // their title.
+            let btn_w = 18.0;
             let kill_r = Rect::from_xywh(row_rect.max_x() - btn_w - 2.0, y + 3.0, btn_w, row_h - 6.0);
             let move_r = Rect::from_xywh(kill_r.min_x() - btn_w - 1.0, y + 3.0, btn_w, row_h - 6.0);
             let style_r = Rect::from_xywh(move_r.min_x() - btn_w - 1.0, y + 3.0, btn_w, row_h - 6.0);
             let rename_r = Rect::from_xywh(style_r.min_x() - btn_w - 1.0, y + 3.0, btn_w, row_h - 6.0);
-            let label_max_x = if sidebar_rect.width() >= 140.0 {
+            let show_actions = is_active;
+            let show_extra_actions = show_actions && sidebar_rect.width() >= 140.0;
+            let label_max_x = if show_extra_actions {
                 rename_r.min_x() - 2.0
-            } else {
+            } else if show_actions {
                 kill_r.min_x() - 2.0
+            } else {
+                row_rect.max_x() - 4.0
             };
 
             let text_x = dot_x + 9.0;
@@ -762,7 +769,12 @@ pub fn render_tabs_sidebar(
             } else {
                 let glyph = icon_short_glyph(term.icon.as_deref());
                 let stale_prefix = if is_stale { "! " } else { "" };
-                let label = format!("{stale_prefix}{glyph} {}", term.display_title());
+                let label_size = ui_font.font_size * 0.78;
+                let label = ui_font.truncate_text_to_width(
+                    &format!("{stale_prefix}{glyph} {}", term.display_title()),
+                    text_w,
+                    label_size,
+                );
                 scene.push_finite_text(
                     GlyphRun::new(
                         label,
@@ -773,7 +785,7 @@ pub fn render_tabs_sidebar(
                         } else {
                             theme.tab_inactive_fg
                         }),
-                        ui_font.font_size * 0.78,
+                        label_size,
                     )
                     .with_font_metrics(ui_font),
                 );
@@ -787,39 +799,44 @@ pub fn render_tabs_sidebar(
                 },
             ));
 
-            if sidebar_rect.width() >= 140.0 {
-                for (r, ch, target) in [
-                    (rename_r, "R", TerminalClickTarget::SidebarBeginRename(term.id.clone())),
-                    (style_r, "C", TerminalClickTarget::SidebarToggleAppearance(term.id.clone())),
-                    (move_r, "E", TerminalClickTarget::SidebarMoveToEditor(term.id.clone())),
-                ] {
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            ch.to_string(),
-                            Point::new(r.min_x() + 3.0, r.min_y() + 2.0),
-                            r,
-                            theme.sidebar_header_fg,
-                            ui_font.font_size * 0.68,
-                        )
-                        .with_font_metrics(ui_font),
+            if show_actions {
+                let mut actions = Vec::with_capacity(4);
+                if show_extra_actions {
+                    actions.extend([
+                        (rename_r, "$(edit)", TerminalClickTarget::SidebarBeginRename(term.id.clone())),
+                        (
+                            style_r,
+                            "$(symbol-color)",
+                            TerminalClickTarget::SidebarToggleAppearance(term.id.clone()),
+                        ),
+                        (
+                            move_r,
+                            "$(go-to-file)",
+                            TerminalClickTarget::SidebarMoveToEditor(term.id.clone()),
+                        ),
+                    ]);
+                }
+                actions.push((kill_r, "$(trash)", TerminalClickTarget::SidebarKillTerminal(term.id.clone())));
+                let icon_size = (ui_font.font_size * 0.85).min(btn_w);
+                for (r, icon, target) in actions {
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        icon,
+                        Point::new(
+                            r.min_x() + (r.width() - icon_size) / 2.0,
+                            r.min_y() + (r.height() - ui_font.line_height) / 2.0,
+                        ),
+                        r,
+                        ui_font,
+                        icon_size,
+                        theme.sidebar_header_fg,
+                        false,
+                        false,
+                        false,
                     );
                     click_targets.push((r, target));
                 }
             }
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "x".to_string(),
-                    Point::new(kill_r.min_x() + 3.0, kill_r.min_y() + 2.0),
-                    kill_r,
-                    theme.sidebar_header_fg,
-                    ui_font.font_size * 0.72,
-                )
-                .with_font_metrics(ui_font),
-            );
-            click_targets.push((
-                kill_r,
-                TerminalClickTarget::SidebarKillTerminal(term.id.clone()),
-            ));
 
             if is_stale {
                 let stale_r = Rect::from_xywh(dot_x - 2.0, y + 2.0, 10.0, row_h - 4.0);

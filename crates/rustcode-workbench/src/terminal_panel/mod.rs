@@ -5744,6 +5744,38 @@ mod tests {
     }
 
     #[test]
+    fn tabs_list_cuts_long_titles_and_shows_actions_on_the_selected_row() {
+        let mut panel = TerminalPanelView::new();
+        let first = panel.create_terminal(Some("sh"), None, None);
+        let second = panel.create_terminal(Some("sh"), None, None);
+        let long_title = "a terminal title far too long to fit beside the row actions";
+        panel.rename_terminal(&first, Some(long_title.to_string()));
+        panel.manager.set_active_terminal(&second);
+        assert!(panel.tabs_sidebar_visible());
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 260.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        // The list row's long title ends in "..." instead of running under the buttons.
+        assert!(!scene.contains_text(&format!(">_ {long_title}")));
+        assert!(scene.contains_text(">_ a terminal"));
+        assert!(scene.contains_text("..."));
+        // Only the selected row carries the inline actions.
+        let targets = panel.click_targets.read();
+        let kill_targets: Vec<&String> = targets
+            .iter()
+            .filter_map(|(_, t)| match t {
+                TerminalClickTarget::SidebarKillTerminal(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kill_targets, vec![&second]);
+    }
+
+    #[test]
     fn new_terminal_opens_the_profile_marked_default() {
         let mut panel = TerminalPanelView::new();
         panel.profile_registry = TerminalProfileRegistry::detect_for_platform_with_probe(

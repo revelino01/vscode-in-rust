@@ -122,6 +122,12 @@ impl Drop for SuppressCommandGuard<'_> {
 }
 
 enum PendingLspResult {
+    /// A navigation request found nothing; show `message` at `position` in `uri`.
+    NoResult {
+        uri: String,
+        position: Position,
+        message: String,
+    },
     Hover {
         uri: String,
         position: Position,
@@ -252,6 +258,9 @@ use git_jobs::{
 
 /// The button of the startup trust prompt that grants trust.
 const TRUST_YES: &str = "Yes, I trust the authors";
+const UNTRUSTED_FILE_PROMPT_ID: &str = "builtin:untrustedExternalFilePrompt";
+const UNTRUSTED_FILE_OPEN: &str = "Open";
+const UNTRUSTED_FILE_RESTRICTED: &str = "Open in Restricted Mode";
 
 /// Default workspace storage key for folderless (empty) windows, matching `rustcode-app`.
 const DEFAULT_EMPTY_WORKSPACE_STORAGE_KEY: &str = "__default_empty_workspace__";
@@ -527,6 +536,8 @@ pub struct WorkbenchWindow {
     pub accessibility_signal_sink: Arc<RecordingSignalSink>,
     /// Files outside the trusted workspace requesting a new restricted window (`untrustedFiles == "newWindow"`).
     pub pending_restricted_file_opens: Vec<PathBuf>,
+    /// A file outside the trusted workspace waiting on the untrusted-files dialog.
+    pending_untrusted_file_open: Option<(PathBuf, bool)>,
     /// Keep an empty (folderless) window in Restricted Mode even when `security.workspace.trust.emptyWindow` is `true`
     /// (used for windows spawned via `untrustedFiles == "newWindow"` so opening the untrusted file does not loop).
     pub force_restricted_empty_window: bool,
@@ -948,6 +959,7 @@ impl WorkbenchWindow {
                 RecordingSignalSink::new(),
             )),
             pending_restricted_file_opens: Vec::new(),
+            pending_untrusted_file_open: None,
             force_restricted_empty_window: false,
             trust_banner_workspace_key: None,
             trust_banner_session_dismissed: false,
@@ -1423,6 +1435,15 @@ impl WorkbenchWindow {
             {
                 self.view.notifications.dismiss_local(id);
                 self.pending_trust_action = None;
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == UNTRUSTED_FILE_PROMPT_ID => {
+                self.answer_untrusted_file_prompt(Some(action_title));
+            }
+            NotificationUiAction::Dismiss { ref id } if id == UNTRUSTED_FILE_PROMPT_ID => {
+                self.answer_untrusted_file_prompt(None);
             }
             NotificationUiAction::SelectAction {
                 ref id,
@@ -5602,16 +5623,50 @@ impl WorkbenchWindow {
             })
             .collect();
         let lang = lang_id.to_string();
+        let command = bridge
+            .lsp_manager
+            .get_config(lang_id)
+            .map(|cfg| cfg.command)
+            .unwrap_or_default();
+        let log = {
+            let lang_id = lang.clone();
+            let events = Arc::clone(&self.pending_lsp_server_events);
+            let wake = self.wake_callback.clone();
+            move |message: String| {
+                events.lock().push(phase6_dev_git::PendingLspServerEvent::Lifecycle {
+                    language_id: lang_id.clone(),
+                    message,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            }
+        };
+        log(format!(
+            "[info] Starting {command} for {} files in {}",
+            crate::statusbar::pickers::language_display_name(&lang),
+            ws_root.display()
+        ));
         handle.spawn(async move {
-            if let Ok(Some(client)) = bridge
+            match bridge
                 .lsp_manager
                 .ensure_server_for_language(&lang, &ws_root)
                 .await
             {
-                if client.is_running() {
-                    for (doc_uri, doc_lang, doc_ver, doc_text) in docs_for_lang {
-                        let _ = client.did_open(&doc_uri, &doc_lang, doc_ver, &doc_text).await;
+                Ok(Some(client)) => {
+                    log(format!("[info] {command} started."));
+                    if client.is_running() {
+                        for (doc_uri, doc_lang, doc_ver, doc_text) in docs_for_lang {
+                            let _ = client.did_open(&doc_uri, &doc_lang, doc_ver, &doc_text).await;
+                        }
                     }
+                }
+                Ok(None) | Err(_) => {
+                    let reason = bridge
+                        .lsp_manager
+                        .get_failure_reason(&lang)
+                        .unwrap_or_else(|| "the server did not start".to_string());
+                    log(lsp_start_failure_message(&command, &reason));
                 }
             }
         });
@@ -5764,20 +5819,108 @@ impl WorkbenchWindow {
                     );
                     return false;
                 }
-                rustcode_platform::trust::UntrustedFileDecision::PromptUser => {
-                    let banner = self.localizer.chrome("trust.promptTitle");
-                    self.view.notifications.push_builtin_info(
-                        "builtin:untrustedExternalFilePrompt",
-                        &format!("'{}' is outside the trusted workspace. {banner}", title),
-                        &[],
-                    );
+                // VS Code asks only when a folder is open: files opened into an empty window
+                // just open.
+                rustcode_platform::trust::UntrustedFileDecision::PromptUser
+                    if !self.view.workspace.folders().is_empty() =>
+                {
+                    self.prompt_untrusted_file_open(cleaned, is_preview);
+                    return false;
                 }
+                rustcode_platform::trust::UntrustedFileDecision::PromptUser => {}
                 rustcode_platform::trust::UntrustedFileDecision::AllowTrusted
                 | rustcode_platform::trust::UntrustedFileDecision::AllowUntrusted => {}
             }
         }
 
         self.open_decoded_file(&uri, &title, &cleaned, is_preview)
+    }
+
+    /// Explorer "Compare with Selected": open a diff of `left` (the file selected for compare)
+    /// against `right`.
+    fn compare_files(&mut self, left: &Path, right: &Path) {
+        let read = |p: &Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
+        match (read(left), read(right)) {
+            (Ok(original), Ok(modified)) => {
+                let name = |p: &Path| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                let title = format!("{} \u{2194} {}", name(left), name(right));
+                let uri = format!(
+                    "diff://compare/{}|{}",
+                    left.to_string_lossy().replace('\\', "/"),
+                    right.to_string_lossy().replace('\\', "/")
+                );
+                self.view.editor_area.open_diff(&uri, &title, &original, &modified);
+                self.view.focused_region = FocusedRegion::Editor;
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                self.view.notifications.push_builtin_info(
+                    "builtin:compareFiles",
+                    &format!("Unable to compare the files: {err}"),
+                    &[],
+                );
+            }
+        }
+    }
+
+    /// VS Code's dialog for opening a file from outside a trusted workspace
+    /// (`security.workspace.trust.untrustedFiles: "prompt"`): Open, Open in Restricted Mode, or
+    /// Cancel, with a box to remember the choice.
+    fn prompt_untrusted_file_open(&mut self, path: PathBuf, is_preview: bool) {
+        let detail = format!(
+            "You are trying to open untrusted files in a workspace which is trusted.\n\n\
+             This is equivalent to adding the files to the trusted workspace. If you don't \
+             trust the source of these files, we recommend to open them in Restricted Mode in a \
+             new window as the files may be malicious.\n\n{}",
+            path.display()
+        );
+        self.pending_untrusted_file_open = Some((path, is_preview));
+        self.view.notifications.push_builtin_modal(
+            UNTRUSTED_FILE_PROMPT_ID,
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            "Do you want to allow untrusted files in this workspace?",
+            Some(&detail),
+            &[UNTRUSTED_FILE_OPEN, UNTRUSTED_FILE_RESTRICTED, "Cancel"],
+        );
+        self.view.notifications.set_dialog_extras(
+            UNTRUSTED_FILE_PROMPT_ID,
+            &[],
+            Some("Remember my decision for all workspaces".to_string()),
+        );
+        self.sync_focus_context_keys();
+    }
+
+    fn answer_untrusted_file_prompt(&mut self, choice: Option<&str>) {
+        let remember = self.view.notifications.checkbox_checked(UNTRUSTED_FILE_PROMPT_ID);
+        self.view.notifications.dismiss_local(UNTRUSTED_FILE_PROMPT_ID);
+        let Some((path, is_preview)) = self.pending_untrusted_file_open.take() else {
+            return;
+        };
+        let remembered = match choice {
+            Some(UNTRUSTED_FILE_OPEN) => Some("open"),
+            Some(UNTRUSTED_FILE_RESTRICTED) => Some("newWindow"),
+            _ => None,
+        };
+        if let (true, Some(value)) = (remember, remembered) {
+            self.persist_user_setting("security.workspace.trust.untrustedFiles", serde_json::json!(value));
+        }
+        match choice {
+            Some(UNTRUSTED_FILE_OPEN) => {
+                let uri = rustcode_platform::path_to_file_uri(&path);
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("untitled")
+                    .to_string();
+                self.open_decoded_file(&uri, &title, &path, is_preview);
+            }
+            Some(UNTRUSTED_FILE_RESTRICTED) => self.pending_restricted_file_opens.push(path),
+            _ => {}
+        }
     }
 
     /// Open `path` under `uri` after decoding its bytes (BOM, UTF-8, encoding fallback).
@@ -7640,14 +7783,54 @@ impl WorkbenchWindow {
         });
     }
 
+    /// VS Code's message for a navigation that found nothing: "No definition found for 'add'".
+    fn no_result_message(&self, kind: &str, pos: Position) -> String {
+        let word = self
+            .view
+            .editor_area
+            .active_editor()
+            .map(|ed| ed.word_at_position(pos))
+            .unwrap_or_default();
+        if word.is_empty() {
+            format!("No {kind} found")
+        } else {
+            format!("No {kind} found for '{word}'")
+        }
+    }
+
+    fn queue_no_result(&self, uri: String, position: Position, message: String) {
+        self.pending_lsp_results.lock().push(PendingLspResult::NoResult {
+            uri,
+            position,
+            message,
+        });
+        if let Some(cb) = &self.wake_callback {
+            cb();
+        }
+    }
+
+    fn show_no_result_message(&mut self, uri: &str, position: Position, message: String) {
+        let active_uri = self.active_editor_uri_and_lang().map(|(u, _)| u);
+        if active_uri.as_deref() != Some(uri) {
+            return;
+        }
+        if let Some(editor) = self.view.editor_area.active_editor_mut() {
+            if editor.primary_position() == position {
+                editor.show_inline_message(message);
+            }
+        }
+    }
+
     fn trigger_go_to_definition_at(&self, pos: Position) {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -7660,7 +7843,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue
                     .lock()
                     .push(PendingLspResult::Definition { locations });
@@ -7675,10 +7867,12 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -7691,7 +7885,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekDefinition {
                     uri,
                     anchor_line: pos.line,
@@ -7789,13 +7992,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("references", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_references(
@@ -7805,7 +8011,16 @@ impl WorkbenchWindow {
                     true,
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -7821,13 +8036,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("implementation", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_implementation(
@@ -7836,7 +8054,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -7852,13 +8079,16 @@ impl WorkbenchWindow {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let no_result = self.no_result_message("type definition", pos);
+        let (Some(bridge), Ok(handle)) = (
+            self.language_bridge.clone(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.queue_no_result(uri, pos, no_result);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_type_definition(
@@ -7867,7 +8097,16 @@ impl WorkbenchWindow {
                     LspPosition::new(pos.line as u32, pos.column as u32),
                 )
                 .await;
-            if !locations.is_empty() {
+            if locations.is_empty() {
+                queue.lock().push(PendingLspResult::NoResult {
+                    uri,
+                    position: pos,
+                    message: no_result,
+                });
+                if let Some(cb) = &wake {
+                    cb();
+                }
+            } else {
                 queue.lock().push(PendingLspResult::PeekLocations {
                     uri,
                     anchor_line: pos.line,
@@ -8370,6 +8609,13 @@ impl WorkbenchWindow {
                 } => {
                     self.apply_lsp_hover_to_editor(&uri, position, hover);
                 }
+                PendingLspResult::NoResult {
+                    uri,
+                    position,
+                    message,
+                } => {
+                    self.show_no_result_message(&uri, position, message);
+                }
                 PendingLspResult::Definition { locations } => {
                     self.navigate_to_definition_locations(&locations);
                 }
@@ -8805,6 +9051,10 @@ impl WorkbenchWindow {
             .extensions_view
             .set_profiler(Arc::clone(bridge.profiler()));
         self.language_bridge = Some(bridge);
+        self.log_to_main_channel(&format!(
+            "[info] RustCode {} started.",
+            env!("CARGO_PKG_VERSION")
+        ));
         self.reset_bridge_sync_state();
         self.sync_bridge_state();
         self.ensure_lsp_for_open_documents();
@@ -9428,6 +9678,20 @@ impl WorkbenchWindow {
                                 .map(|ed| ed.primary_position())
                             {
                                 self.trigger_completions_at(pos, typed_char);
+                            }
+                        } else if typed_char.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                            // editor.quickSuggestions: ask the language service when a word starts
+                            // (or the list is closed), like VS Code; typing on filters the list.
+                            let quick = self.view.editor_area.active_editor().and_then(|ed| {
+                                let (_, word) = ed.completion_word_before_cursor();
+                                let starts_word = word.chars().count() == 1;
+                                (ed.quick_suggestions_enabled
+                                    && ed.quick_suggest_allowed_at_cursor()
+                                    && (starts_word || !ed.autocomplete.is_visible))
+                                    .then(|| ed.primary_position())
+                            });
+                            if let Some(pos) = quick {
+                                self.trigger_completions_at(pos, None);
                             }
                         }
                         if matches!(typed_char, Some('(') | Some(',')) {
@@ -11134,6 +11398,41 @@ impl WorkbenchWindow {
             "explorer.delete" | "deleteFile" => {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.explorer.start_delete();
+            }
+            "filesExplorer.cut" | "filesExplorer.copy" => {
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view
+                    .explorer
+                    .copy_selected(command_id == "filesExplorer.cut");
+            }
+            "filesExplorer.paste" => {
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view.explorer.paste_entry();
+            }
+            "openInTerminal" => {
+                let cwd = self.view.explorer.resolve_target_dir();
+                self.view.layout.mutate(|l| {
+                    l.panel_visible = true;
+                    l.set_panel_tab("terminal");
+                });
+                self.view.terminal_panel.create_terminal(None, None, cwd);
+                self.view.focused_region = FocusedRegion::Panel;
+            }
+            "selectForCompare" => {
+                self.view.explorer.compare_source = self
+                    .active_context_path
+                    .clone()
+                    .or_else(|| self.view.explorer.model.selected_path.clone())
+                    .filter(|p| p.is_file());
+            }
+            "compareFiles" => {
+                let target = self
+                    .active_context_path
+                    .clone()
+                    .or_else(|| self.view.explorer.model.selected_path.clone());
+                if let (Some(left), Some(right)) = (self.view.explorer.compare_source.clone(), target) {
+                    self.compare_files(&left, &right);
+                }
             }
             cmd if cmd.starts_with("quickfix:") || cmd.starts_with("codeaction:") => {
                 if let Some(idx_str) = cmd.strip_prefix("quickfix:").or_else(|| cmd.strip_prefix("codeaction:")) {
@@ -13808,6 +14107,23 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
 /// Readable title for a command with no registered title, instead of its raw id
 /// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
 /// `workbench.view.debug` -> "View: Show Debug".
+/// Output line for a language server that didn't start, with a hint when it isn't installed.
+fn lsp_start_failure_message(command: &str, reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    let not_found = lower.contains("not found")
+        || lower.contains("cannot find")
+        || lower.contains("os error 2")
+        || lower.contains("no such file");
+    if not_found {
+        format!(
+            "[error] Couldn't start {command}: {reason}. Install {command} or add it to PATH, \
+             then reopen the file."
+        )
+    } else {
+        format!("[error] Couldn't start {command}: {reason}")
+    }
+}
+
 pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
     let words = |segment: &str| -> String {
         let mut out = String::new();
@@ -14177,6 +14493,171 @@ mod tests {
     }
 
     #[test]
+    fn file_outside_a_trusted_folder_asks_open_restricted_or_cancel() {
+        use crate::notifications::NotificationUiAction;
+        use rustcode_platform::trust::WorkspaceTrustService;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let outside = dir.path().join("notes.txt");
+        std::fs::write(&outside, "hello\n").unwrap();
+        let trust = WorkspaceTrustService::in_memory();
+        trust.trust_folder(&folder.to_string_lossy()).unwrap();
+        let mut window = WorkbenchWindow::default().with_trust_service(trust);
+        window
+            .config
+            .update(
+                "security.workspace.trust.untrustedFiles",
+                serde_json::json!("prompt"),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        window.open_workspace(&folder);
+        assert!(window.is_workspace_trusted());
+        let uri = rustcode_platform::path_to_file_uri(&outside);
+
+        // The file waits on the dialog instead of opening behind an info toast.
+        assert!(!window.open_path(&outside, false));
+        assert!(window.view.notifications.has_modal());
+        assert!(window.view.editor_area.any_editor_for_uri(&uri).is_none());
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+            action_title: UNTRUSTED_FILE_OPEN.to_string(),
+        });
+        assert!(!window.view.notifications.has_modal());
+        assert!(window.view.editor_area.any_editor_for_uri(&uri).is_some());
+
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "x\n").unwrap();
+        assert!(!window.open_path(&other, false));
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+            action_title: UNTRUSTED_FILE_RESTRICTED.to_string(),
+        });
+        assert_eq!(window.pending_restricted_file_opens, vec![other.clone()]);
+
+        assert!(!window.open_path(&other, false));
+        window.handle_notification_action(NotificationUiAction::Dismiss {
+            id: UNTRUSTED_FILE_PROMPT_ID.to_string(),
+        });
+        assert_eq!(window.pending_restricted_file_opens.len(), 1);
+        let other_uri = rustcode_platform::path_to_file_uri(&other);
+        assert!(window.view.editor_area.any_editor_for_uri(&other_uri).is_none());
+
+        // With no folder open there is no trusted folder to be outside of: the file just opens.
+        let mut empty = WorkbenchWindow::default()
+            .with_trust_service(WorkspaceTrustService::in_memory());
+        assert!(empty.open_path(&other, false));
+        assert!(!empty.view.notifications.has_modal());
+        assert!(empty.view.editor_area.any_editor_for_uri(&other_uri).is_some());
+    }
+
+    #[test]
+    fn typing_a_css_property_name_suggests_it() {
+        use rustcode_platform::render::MockRenderSurface;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.css");
+        std::fs::write(&path, "a {\n  \n}\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        assert!(window.open_path(&path, false));
+        window.render(&mut surface);
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .jump_to_position_and_unfold(Position::new(1, 2));
+        for ch in ['d', 'i', 's'] {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+            window.drain_pending_lsp_results();
+        }
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(editor.text(), "a {\n  dis\n}\n");
+        assert!(editor.autocomplete.is_visible);
+        let labels: Vec<&str> = editor
+            .autocomplete
+            .filtered_items
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        assert_eq!(labels.first().copied(), Some("display"), "{labels:?}");
+    }
+
+    #[test]
+    fn explorer_select_for_compare_then_compare_with_selected_opens_a_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        std::fs::write(&left, "one\n").unwrap();
+        std::fs::write(&right, "two\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        window.open_workspace(dir.path());
+
+        window.active_context_path = Some(left.clone());
+        window.handle_builtin_command_effects("selectForCompare");
+        assert_eq!(window.view.explorer.compare_source, Some(left.clone()));
+        window.active_context_path = Some(right.clone());
+        window.handle_builtin_command_effects("compareFiles");
+        window.active_context_path = None;
+        let tab = window
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .cloned()
+            .unwrap();
+        assert_eq!(tab.title, "a.txt \u{2194} b.txt");
+        assert!(window.view.editor_area.diff_editors.contains_key(&tab.uri));
+
+        // Copy then Paste through the Explorer menu commands duplicates the file.
+        window.view.explorer.model.selected_path = Some(left.clone());
+        window.handle_builtin_command_effects("filesExplorer.copy");
+        assert!(window.view.explorer.can_paste());
+        window.handle_builtin_command_effects("filesExplorer.paste");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+    }
+
+    #[test]
+    fn navigation_without_a_result_says_so_at_the_cursor() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///w/math.rs", "math.rs", "fn add() {}\nadd();\n", false);
+        let at_call = Position::new(1, 1);
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .jump_to_position_and_unfold(at_call);
+
+        window.handle_builtin_command_effects("editor.action.revealDefinition");
+        window.drain_pending_lsp_results();
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(
+            editor.visible_inline_message(),
+            Some("No definition found for 'add'")
+        );
+
+        window.handle_builtin_command_effects("editor.action.goToReferences");
+        window.drain_pending_lsp_results();
+        let editor = window.view.editor_area.active_editor().unwrap();
+        assert_eq!(
+            editor.visible_inline_message(),
+            Some("No references found for 'add'")
+        );
+    }
+
+    #[test]
     fn test_toggle_word_wrap_minimap_and_close_all_editors() {
         let mut window = WorkbenchWindow::default();
         window.open_file("file:///a.rs", "a.rs", "fn a() {}\n", false);
@@ -14337,6 +14818,57 @@ mod tests {
         let res3 = window.dispatch_event(&ctrl_w, bounds);
         assert_eq!(res3, EventResult::Consumed);
         assert_eq!(window.view.editor_area.model.current_group_ref().tabs.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn language_server_start_failure_is_written_to_output() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::{LspClientManager, LspServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let lsp = Arc::new(LspClientManager::new());
+        lsp.register_config(LspServerConfig::new(
+            "rust",
+            "rustcode-test-missing-analyzer",
+            Vec::new(),
+            vec!['.'],
+        ));
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            lsp,
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        let uri = rustcode_platform::path_to_file_uri(&file);
+        window.open_file(&uri, "main.rs", "fn main() {}\n", false);
+        window.ensure_lsp_for_open_documents();
+
+        let channel_text = |window: &WorkbenchWindow, id: &str| -> Option<(String, String)> {
+            let ch = window.view.output_panel.channels.iter().find(|c| c.id == id)?;
+            Some((ch.name.clone(), ch.lines.join("\n")))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            window.drain_lsp_server_events();
+            let failed = channel_text(&window, "lsp:rust")
+                .is_some_and(|(_, text)| text.contains("Couldn't start"));
+            if failed || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (name, text) = channel_text(&window, "lsp:rust").expect("language server channel");
+        assert_eq!(name, "Rust Language Server");
+        assert!(text.contains("Starting rustcode-test-missing-analyzer for Rust files"));
+        assert!(text.contains("[error] Couldn't start rustcode-test-missing-analyzer"));
+        let (main_name, main_text) =
+            channel_text(&window, "rustcode.main").expect("RustCode channel");
+        assert_eq!(main_name, "RustCode");
+        assert!(main_text.contains("RustCode"));
+        assert!(main_text.contains("Couldn't start rustcode-test-missing-analyzer"));
     }
 
     #[tokio::test]

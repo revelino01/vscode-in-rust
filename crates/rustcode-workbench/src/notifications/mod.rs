@@ -2357,6 +2357,34 @@ impl PromptOverlay {
         }
     }
 
+    /// Make item `item_index` of the open quick pick the active row and scroll it into view, like
+    /// VS Code's `activeItems` (the theme picker opens on the current theme).
+    pub fn set_quick_pick_active_item(&self, item_index: usize) {
+        let mut guard = self.active.write();
+        let Some(prompt) = guard.as_mut() else {
+            return;
+        };
+        if let ActivePromptKind::QuickPick {
+            items,
+            filtered_indices,
+            selected_index,
+            ..
+        } = &mut prompt.kind
+        {
+            let selectable = items
+                .get(item_index)
+                .is_some_and(|it| !quick_pick_item_is_separator(it));
+            if let Some(pos) = filtered_indices
+                .iter()
+                .position(|&idx| idx == item_index)
+                .filter(|_| selectable)
+            {
+                *selected_index = pos;
+                *self.scroll_offset.write() = pos;
+            }
+        }
+    }
+
     /// Report arrow-key selection changes of the open quick pick (`SelectQuickPickItem`).
     pub fn watch_selection(&self) {
         if let Some(prompt) = self.active.write().as_mut() {

@@ -555,6 +555,30 @@ fn parse_blocks_from_lines(lines: &[&str]) -> Vec<MdBlock> {
     blocks
 }
 
+/// Byte index of the `]` that closes a link label starting right after `[`, when it is directly
+/// followed by `(`.
+fn matching_link_label_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth == 0 => {
+                return text[idx + 1..].starts_with('(').then_some(idx);
+            }
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The alt text of a label that is a single image `![alt](src)` (or `"image"` without alt).
+fn linked_image_alt(label: &str) -> Option<&str> {
+    let inner = label.trim().strip_prefix("![")?;
+    let (alt, after) = inner.split_once("](")?;
+    after.ends_with(')').then_some(if alt.trim().is_empty() { "image" } else { alt })
+}
+
 fn find_closing_delimiter(text: &str, delim: &str) -> Option<usize> {
     let mut offset = 0usize;
     while let Some(pos) = text[offset..].find(delim) {
@@ -631,9 +655,10 @@ fn parse_inlines(text: &str, style: InlineStyle) -> Vec<MdInline> {
             }
         }
 
-        // Link: [label](url)
+        // Link: [label](url). The label may hold brackets, such as an image badge
+        // `[![alt](img)](url)`, so match the closing `]` by nesting depth.
         if let Some(after) = rest.strip_prefix('[') {
-            if let Some(close_bracket) = after.find("](") {
+            if let Some(close_bracket) = matching_link_label_end(after) {
                 let label = &after[..close_bracket];
                 let after_paren = &after[close_bracket + 2..];
                 if let Some(close_paren) = after_paren.find(')') {
@@ -644,6 +669,8 @@ fn parse_inlines(text: &str, style: InlineStyle) -> Vec<MdInline> {
                         .unwrap_or(raw_target)
                         .trim_matches(|c| c == '<' || c == '>');
                     flush_plain(&mut plain_buf, &mut out, style);
+                    // A linked image shows its alt text as the link (remote images aren't loaded).
+                    let label = linked_image_alt(label).unwrap_or(label);
                     let clean_label = strip_inline_markers(label);
                     out.push(MdInline::Link {
                         label: if clean_label.is_empty() {
@@ -2511,6 +2538,40 @@ mod tests {
             w.write_image_data(&pixels).unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn linked_image_badge_reads_as_one_link() {
+        let inlines = parse_inlines(
+            "[![Dracula PRO](https://draculatheme.com/pro.png)](https://draculatheme.com/pro) and [b](c)",
+            InlineStyle::default(),
+        );
+        let links: Vec<(&str, &str)> = inlines
+            .iter()
+            .filter_map(|i| match i {
+                MdInline::Link { label, url, .. } => Some((label.as_str(), url.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![("Dracula PRO", "https://draculatheme.com/pro"), ("b", "c")]
+        );
+        let plain: String = inlines
+            .iter()
+            .filter_map(|i| match i {
+                MdInline::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!plain.contains("]("), "no raw markdown left: {plain:?}");
+
+        // A bracket that doesn't start a link doesn't swallow the next link.
+        let inlines = parse_inlines("[note] see [docs](https://x.dev)", InlineStyle::default());
+        assert!(inlines.iter().any(|i| matches!(
+            i,
+            MdInline::Link { label, url, .. } if label == "docs" && url == "https://x.dev"
+        )));
     }
 
     #[test]

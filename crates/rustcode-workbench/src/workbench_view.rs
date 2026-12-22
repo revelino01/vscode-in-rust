@@ -187,6 +187,8 @@ pub struct WorkbenchView {
     /// 1-based line clicked on a Git gutter diff indicator (consumed by `WorkbenchWindow`).
     pub pending_git_gutter_peek_line: Option<usize>,
     pub command_palette: Option<CommandPaletteView>,
+    /// Commands run from the Command Palette, most recent first ("recently used").
+    pub command_palette_history: Vec<String>,
     pub is_command_palette_open: bool,
     /// Where the active editor was scrolled before Go to Line started previewing, so
     /// cancelling the picker puts the view back.
@@ -306,6 +308,7 @@ impl WorkbenchView {
             debug_hover: DebugHoverModel::new(),
             pending_git_gutter_peek_line: None,
             command_palette: None,
+            command_palette_history: Vec::new(),
             is_command_palette_open: false,
             goto_line_preview: None,
             notifications: NotificationsOverlay::new(),
@@ -709,6 +712,14 @@ impl WorkbenchView {
         self.command_palette = Some(palette_view);
         self.is_command_palette_open = true;
         self.focused_region = FocusedRegion::CommandPalette;
+    }
+
+    /// Remember a command run from the palette, most recent first, like VS Code's
+    /// `workbench.commandPalette.history` (50 entries).
+    pub fn record_palette_command(&mut self, command_id: &str) {
+        self.command_palette_history.retain(|id| id != command_id);
+        self.command_palette_history.insert(0, command_id.to_string());
+        self.command_palette_history.truncate(50);
     }
 
     pub fn close_command_palette(&mut self) {
@@ -2763,6 +2774,11 @@ impl WorkbenchView {
             ctx.set_bool("explorerResourceIsFolder", false);
             ctx.set_bool("explorerResourceIsRoot", false);
         }
+        ctx.set_bool("filesExplorerCanPaste", self.explorer.can_paste());
+        ctx.set_bool(
+            "resourceSelectedForCompare",
+            self.explorer.compare_source.is_some(),
+        );
         let entries = self.context_menu_registry.resolve(location.as_id(), &ctx);
         self.context_menu.open(location.as_id(), pos, entries, context_path);
     }
@@ -4642,6 +4658,9 @@ impl View for WorkbenchView {
                     match action {
                         PaletteAction::Execute(cmd) => {
                             let cmd_str = cmd.clone();
+                            if palette.model.mode == crate::quickinput::QuickInputMode::Command {
+                                self.record_palette_command(&cmd_str);
+                            }
                             self.close_command_palette();
                             self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd_str));
                             return EventResult::Consumed;
@@ -5661,6 +5680,32 @@ mod tests {
 
         assert!(!scene.quads().is_empty());
         assert!(scene.contains_text("EXPLORER"));
+    }
+
+    #[test]
+    fn running_a_palette_command_puts_it_first_in_recently_used() {
+        let mut wb = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let enter = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            rustcode_platform::render::KeyCode::Enter,
+            rustcode_platform::keybindings::Modifiers::none(),
+        ));
+        for query in [">minimap", ">sidebar", ">minimap"] {
+            let mut palette = CommandPalette::new();
+            palette.set_items(vec![
+                PaletteItem::command("view.sidebar", "Toggle Sidebar", Some("View".into()), None),
+                PaletteItem::command("view.minimap", "Toggle Minimap", Some("View".into()), None),
+            ]);
+            palette.set_recent_commands(wb.command_palette_history.clone());
+            palette.open_mode(crate::quickinput::QuickInputMode::Command);
+            palette.set_query(query);
+            wb.open_command_palette(CommandPaletteView::new(palette));
+            wb.handle_event(&enter, bounds);
+        }
+        assert_eq!(
+            wb.command_palette_history,
+            vec!["view.minimap", "view.sidebar"]
+        );
     }
 
     #[test]

@@ -3739,11 +3739,12 @@ impl EditorAreaView {
     pub fn breadcrumbs_rect_for_group(&self, group_id: usize, bounds: Rect) -> Option<Rect> {
         let font = self.last_ui_font.read().clone();
         let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
+        // VS Code shows no breadcrumbs above the extension page.
         let has_active_tab = self
             .model
             .group_by_id(group_id)
             .and_then(|g| g.active_tab())
-            .is_some();
+            .is_some_and(|t| !t.uri.starts_with("extension-detail:"));
         if !bounds.is_finite_positive()
             || !(bounds.min_y() + tab_bar_h).is_finite()
             || !self.breadcrumbs_enabled
@@ -9500,6 +9501,31 @@ mod tests {
         assert_eq!(g2_tabs[0].uri, "file:///x.rs");
         assert!(g2_tabs[0].is_pinned);
         assert_eq!(area.group_by_id(g2).unwrap().active_tab_index, Some(0));
+    }
+
+    #[test]
+    fn extension_page_has_no_breadcrumb_path() {
+        let mut area = EditorAreaView::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        area.open_file("file:///w/a.rs", "a.rs", "fn a() {}\n", false);
+        assert!(area.breadcrumbs_rect(bounds).is_some());
+
+        let detail = crate::extensions_view::ExtensionDetailView::new(
+            "dracula-theme.theme-dracula",
+            "Dracula Theme Official",
+            "Dracula Theme",
+            "2.25.1",
+            "",
+        );
+        area.open_extension_detail(
+            "extension-detail:dracula-theme.theme-dracula",
+            "Extension: Dracula Theme Official",
+            detail,
+        );
+        assert!(area.breadcrumbs_rect(bounds).is_none());
+        let mut scene = Scene::new();
+        area.render(bounds, &WorkbenchThemeStyles::dark_default(), &FontMetrics::default_monospace(), &mut scene);
+        assert!(!scene.contains_text("extension-detail:"));
     }
 
     #[test]

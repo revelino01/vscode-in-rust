@@ -1860,6 +1860,8 @@ pub struct FileExplorerView {
     pub file_nesting: NestingPatterns,
     /// Copied or cut entries; `true` means cut.
     clipboard: Option<(Vec<PathBuf>, bool)>,
+    /// File chosen with "Select for Compare", waiting for "Compare with Selected".
+    pub compare_source: Option<PathBuf>,
     /// Open editors, set while the workbench renders.
     pub open_editors: RwLock<Vec<OpenEditorEntry>>,
     pub show_open_editors: bool,
@@ -1918,6 +1920,7 @@ impl FileExplorerView {
             sticky_scroll_max: 7,
             file_nesting: Vec::new(),
             clipboard: None,
+            compare_source: None,
             open_editors: RwLock::new(Vec::new()),
             show_open_editors: false,
             open_editors_collapsed: false,
@@ -2310,7 +2313,13 @@ impl FileExplorerView {
         }
     }
 
-    fn resolve_target_dir(&self) -> Option<PathBuf> {
+    /// Whether Cut or Copy left entries to paste.
+    pub fn can_paste(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// The selected folder, or the folder of the selected file (the workspace root otherwise).
+    pub(crate) fn resolve_target_dir(&self) -> Option<PathBuf> {
         if let Some(sel) = &self.model.selected_path {
             let is_dir = self
                 .model

@@ -507,6 +507,9 @@ pub struct EditorView {
     pub signature_help: SignatureHelpWidget,
     pub peek_view: PeekViewWidget,
     pub rename_input: RenameInputWidget,
+    /// Short message shown at the cursor, like VS Code's `MessageController` ("No definition
+    /// found for 'x'"). Holds the text and the cursor position it belongs to.
+    pub inline_message: Option<(String, Position)>,
     pub inlay_hints: Vec<EditorInlayHint>,
     pub code_lenses: Vec<EditorCodeLens>,
     pub document_links: Vec<EditorDocumentLink>,
@@ -665,6 +668,7 @@ impl EditorView {
             signature_help: SignatureHelpWidget::new(),
             peek_view: PeekViewWidget::new(),
             rename_input: RenameInputWidget::new(),
+            inline_message: None,
             inlay_hints: Vec::new(),
             code_lenses: Vec::new(),
             document_links: Vec::new(),
@@ -2875,6 +2879,13 @@ impl EditorView {
             let current_filter = self.autocomplete.filter_query.clone();
             self.autocomplete.all_items = merged;
             self.autocomplete.update_filter(&current_filter);
+        } else if trigger_char.is_none() {
+            // Quick suggestions / Ctrl+Space: anchor at the word being typed and filter by it.
+            let (word_start, prefix) = self.completion_word_before_cursor();
+            self.autocomplete.show(lsp_items, word_start, None);
+            if !prefix.is_empty() {
+                self.autocomplete.update_filter(&prefix);
+            }
         } else {
             self.autocomplete.show(lsp_items, trigger_pos, trigger_char);
         }
@@ -3265,6 +3276,17 @@ impl EditorView {
     /// Trigger autocomplete when `autocomplete.quick_suggestions` allows quick suggestions
     /// at the current cursor position (respecting live comment/string token scopes).
     pub fn maybe_trigger_quick_suggest(&mut self) -> bool {
+        if self.quick_suggest_allowed_at_cursor() {
+            self.trigger_suggest(None);
+            self.autocomplete.is_visible
+        } else {
+            false
+        }
+    }
+
+    /// Whether `editor.quickSuggestions` wants suggestions for the word before the cursor (not in
+    /// a comment or string unless configured, and the word is long enough).
+    pub fn quick_suggest_allowed_at_cursor(&self) -> bool {
         if self.is_read_only || self.is_large_file() {
             return false;
         }
@@ -3278,18 +3300,32 @@ impl EditorView {
         let scope = self.active_token_scope_at(pos.line, byte_col);
         let in_comment = scope == "comment";
         let in_string = scope == "string";
-        if crate::completion::should_trigger_quick_suggest(
+        crate::completion::should_trigger_quick_suggest(
             &line,
             pos.column,
             in_comment,
             in_string,
             &self.autocomplete.quick_suggestions,
-        ) {
-            self.trigger_suggest(None);
-            self.autocomplete.is_visible
-        } else {
-            false
-        }
+        )
+    }
+
+    /// The word being typed before the cursor and where it starts, as the suggest widget filters
+    /// it (CSS words include `-`, as in `font-family`).
+    pub fn completion_word_before_cursor(&self) -> (Position, String) {
+        let pos = self.primary_position();
+        let lang = self.detected_language_id().unwrap_or_default();
+        let line = self.buffer.read().get_line_content(pos.line).unwrap_or_default();
+        let col_byte = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        let start_byte = line[..col_byte]
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_completion_word_char(&lang, *ch))
+            .last()
+            .map_or(col_byte, |(idx, _)| idx);
+        (
+            Position::new(pos.line, byte_offset_to_utf16_col(&line, start_byte)),
+            line[start_byte..col_byte].to_string(),
+        )
     }
 
     pub fn trigger_suggest(&mut self, trigger_char: Option<char>) {
@@ -3312,7 +3348,7 @@ impl EditorView {
                             .map(|(i, _)| i)
                             .unwrap_or(0);
                         let ch = line[prev_idx..word_start_byte].chars().next().unwrap();
-                        if ch.is_alphanumeric() || ch == '_' {
+                        if is_completion_word_char(&lang, ch) {
                             word_start_byte = prev_idx;
                         } else {
                             break;
@@ -5646,6 +5682,19 @@ impl EditorView {
     /// Snapshot pending edits performed inside the embedded editable Peek View preview buffer.
     pub fn take_peek_preview_edit(&mut self) -> Option<PeekPreviewEdit> {
         self.peek_view.current_preview_edit()
+    }
+
+    /// Show a short message at the primary cursor until the next key, click or scroll.
+    pub fn show_inline_message(&mut self, text: impl Into<String>) {
+        self.inline_message = Some((text.into(), self.primary_position()));
+    }
+
+    /// The message shown at the cursor, if it is still showing.
+    pub fn visible_inline_message(&self) -> Option<&str> {
+        self.inline_message
+            .as_ref()
+            .filter(|(_, pos)| *pos == self.primary_position())
+            .map(|(text, _)| text.as_str())
     }
 
     /// Set or clear a validation error banner inside the active inline Rename input widget.
@@ -10633,6 +10682,7 @@ impl View for EditorView {
         let needs_cursor_anchor = self.autocomplete.is_visible
             || self.signature_help.is_visible
             || self.rename_input.is_visible
+            || self.inline_message.is_some()
             || has_snippet_choice;
         let cursor_anchor_pt = if needs_cursor_anchor {
             self.with_visual_layout(&buf, max_wrap_cols, |visual| {
@@ -11144,6 +11194,11 @@ impl View for EditorView {
             }
         }
 
+        // 8d2. Inline message at the cursor ("No definition found for 'x'")
+        if let (Some(message), Some(anchor)) = (self.visible_inline_message(), cursor_anchor_pt) {
+            render_inline_message(message, anchor, bounds, theme, font, scene);
+        }
+
         // 8e. Live Snippet Choice Dropdown UI overlay (`${1|a,b,c|}`)
         if let Some(ref sess) = self.snippet_session {
             if !sess.finished && sess.is_choice_dropdown_open() {
@@ -11248,6 +11303,17 @@ impl View for EditorView {
         let edits_before = self.undo_stack.past_len();
         let hist_before = self.selection_history.len();
         let redo_before = self.selection_redo_history.len();
+        if self.inline_message.is_some()
+            && matches!(
+                event,
+                InputEvent::KeyDown(_)
+                    | InputEvent::MouseDown(_)
+                    | InputEvent::ScrollWheel(_)
+                    | InputEvent::ImeCommit(_)
+            )
+        {
+            self.inline_message = None;
+        }
         let result = self.handle_editor_event(event, bounds);
         if self.undo_stack.past_len() == edits_before
             && self.selection_history.len() == hist_before
@@ -11259,6 +11325,60 @@ impl View for EditorView {
         }
         result
     }
+}
+
+/// Characters that make up a word for the suggest widget: letters, digits and `_`, plus `-` in
+/// CSS-like languages.
+fn is_completion_word_char(lang: &str, ch: char) -> bool {
+    ch.is_alphanumeric()
+        || ch == '_'
+        || (ch == '-' && matches!(lang, "css" | "scss" | "less"))
+}
+
+/// Draw VS Code's inline message box just above the cursor line (below it at the top edge).
+fn render_inline_message(
+    message: &str,
+    anchor: Point,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
+    if !bounds.is_finite_positive() || !font.is_finite() {
+        return;
+    }
+    let text_w = measure_label_width(message, font, font.font_size);
+    let w = (text_w + 16.0).min((bounds.width() - 8.0).max(0.0));
+    let h = font.line_height + 8.0;
+    if w <= 0.0 {
+        return;
+    }
+    let x = anchor
+        .x
+        .clamp(bounds.min_x() + 4.0, (bounds.max_x() - w - 4.0).max(bounds.min_x() + 4.0));
+    let above = anchor.y - h - 2.0;
+    let y = if above >= bounds.min_y() {
+        above
+    } else {
+        anchor.y + font.line_height + 2.0
+    };
+    let rect = Rect::from_xywh(x, y, w, h);
+    let colors = &theme.interactive;
+    scene.push_finite_quad(
+        Quad::new(rect)
+            .with_background(colors.input_validation_info_bg)
+            .with_border_edges(colors.input_validation_info_border, Edges::all(1.0)),
+    );
+    scene.push_finite_text(
+        GlyphRun::new(
+            message.to_string(),
+            Point::new(x + 8.0, y + 4.0),
+            Rect::from_xywh(x + 8.0, y + 4.0, (w - 16.0).max(0.0), font.line_height),
+            colors.input_validation_info_fg,
+            font.font_size,
+        )
+        .with_font_metrics(font),
+    );
 }
 
 impl EditorView {
@@ -17297,6 +17417,49 @@ mod tests {
         let mut hl = view.syntax_highlighter.lock();
         let tokens_code = hl.as_mut().unwrap().get_line_tokens(2, &line2_restored);
         assert!(tokens_code.iter().any(|t| t.scope == SyntaxScope::Keyword));
+    }
+
+    #[test]
+    fn completion_word_includes_dashes_only_in_css() {
+        let text = "  font-fa\n";
+        let mut css = EditorView::new(Arc::new(RwLock::new(crate::model::PieceTable::from_str(text))));
+        css.language_id = Some("css".to_string());
+        css.jump_to_position_and_unfold(Position::new(0, 9));
+        assert_eq!(
+            css.completion_word_before_cursor(),
+            (Position::new(0, 2), "font-fa".to_string())
+        );
+        let mut js = EditorView::new(Arc::new(RwLock::new(crate::model::PieceTable::from_str(text))));
+        js.language_id = Some("javascript".to_string());
+        js.jump_to_position_and_unfold(Position::new(0, 9));
+        assert_eq!(
+            js.completion_word_before_cursor(),
+            (Position::new(0, 7), "fa".to_string())
+        );
+    }
+
+    #[test]
+    fn inline_message_shows_at_cursor_until_the_next_key() {
+        let buffer = Arc::new(RwLock::new(crate::model::PieceTable::from_str("let total = add(1, 2);\n")));
+        let mut view = EditorView::new(buffer);
+        view.jump_to_position_and_unfold(Position::new(0, 13));
+        view.show_inline_message("No definition found for 'add'");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("No definition found for 'add'"));
+
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.visible_inline_message(), None);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.contains_text("No definition found"));
     }
 
     #[test]

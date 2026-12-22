@@ -2335,9 +2335,17 @@ impl View for SettingsUiView {
                         font.font_size * 0.85,
                     ).with_font_metrics(font));
 
+                    // Booleans put the check box in front of the description, like VS Code.
+                    let is_bool = matches!(item.value_type, SettingsValueType::Bool);
+                    let box_size = crate::checkbox::checkbox_size(font);
+                    let desc_x = if is_bool {
+                        content_x + box_size + 8.0
+                    } else {
+                        content_x
+                    };
                     scene.push_text(GlyphRun::new(
                         item.description.clone(),
-                        Point::new(content_x, cur_y + 24.0),
+                        Point::new(desc_x, cur_y + 24.0),
                         row_rect,
                         theme.sidebar_fg,
                         font.font_size * 0.85,
@@ -2348,39 +2356,24 @@ impl View for SettingsUiView {
                     match &item.value_type {
                         SettingsValueType::Bool => {
                             let checked = item.current_value.as_bool().unwrap_or(false);
-                            let label = if checked {
-                                "[x] Enabled"
-                            } else {
-                                "[ ] Disabled"
-                            };
-                            let pill_w = (font.text_width(label) + 16.0).max(96.0);
-                            let pill_rect = Rect::from_xywh(content_x, ctrl_y, pill_w, ctrl_h);
-                            let bg = if checked {
-                                theme.list_active_selection_bg
-                            } else {
-                                theme.chrome.checkbox_bg
-                            };
-                            scene.push_quad(
-                                Quad::new(pill_rect)
-                                    .with_background(bg)
-                                    .with_border(theme.chrome.checkbox_border, 1.0)
-                                    .with_corner_radius(3.0),
+                            let desc_line_h = font.line_height * 0.85;
+                            let box_y = cur_y + 24.0 + (desc_line_h - box_size) * 0.5;
+                            let box_rect = Rect::from_xywh(content_x, box_y, box_size, box_size);
+                            crate::checkbox::push_checkbox(scene, box_rect, checked, theme, font);
+                            // The description next to the box toggles it too.
+                            let desc_w = font
+                                .text_width_sized(&item.description, font.font_size * 0.85)
+                                .min((row_rect.max_x() - desc_x).max(0.0));
+                            let hit_rect = Rect::from_xywh(
+                                content_x,
+                                box_y.min(cur_y + 24.0),
+                                (desc_x - content_x) + desc_w,
+                                box_size.max(desc_line_h),
                             );
-                            scene.push_text(GlyphRun::new(
-                                label.to_string(),
-                                Point::new(pill_rect.min_x() + 8.0, ctrl_y + 4.0),
-                                pill_rect,
-                                if checked {
-                                    theme.tab_active_fg
-                                } else {
-                                    theme.editor_foreground
-                                },
-                                font.font_size * 0.85,
-                            ).with_font_metrics(font));
-                            if let Some(clipped_pill) = pill_rect.intersect(&list_rect) {
+                            if let Some(clipped) = hit_rect.intersect(&list_rect) {
                                 targets.push(SettingsHitTarget::ToggleBool {
                                     key: item.key.clone(),
-                                    rect: clipped_pill,
+                                    rect: clipped,
                                 });
                             }
                         }
@@ -3517,7 +3510,9 @@ mod tests {
         // Render filtered view -> click bool toggle for editor.minimap.enabled
         let mut scene2 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene2);
-        assert!(scene2.contains_text("[x] Enabled"));
+        assert!(!scene2.contains_text("[x]"));
+        let check = rustcode_platform::render::codicon("check").unwrap().to_string();
+        assert!(scene2.contains_text(&check));
 
         let toggle_rect = view
             .hit_targets
@@ -3551,7 +3546,8 @@ mod tests {
         let mut scene3 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene3);
         assert!(scene3.contains_text("Reset"));
-        assert!(scene3.contains_text("[ ] Disabled"));
+        assert!(!scene3.contains_text("[ ]"));
+        assert!(!scene3.contains_text(&check));
 
         let reset_rect = view
             .hit_targets

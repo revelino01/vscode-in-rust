@@ -494,6 +494,8 @@ pub struct CommandPalette {
     /// Synthesized result rows used for dynamic views (`?`/`help ` prefix list and `@:` grouped symbols).
     dynamic_items: Vec<PaletteItem>,
     using_dynamic_items: bool,
+    /// Command ids run from the palette, most recent first.
+    recent_commands: Vec<String>,
 }
 
 impl Default for CommandPalette {
@@ -516,6 +518,7 @@ impl CommandPalette {
             step_indicator: None,
             dynamic_items: Vec::new(),
             using_dynamic_items: false,
+            recent_commands: Vec::new(),
         }
     }
 
@@ -932,6 +935,17 @@ impl CommandPalette {
                     (None, None) => (None, Vec::new()),
                 };
 
+                // Commands use VS Code's word filter so scattered letters don't match; nucleo
+                // still orders the commands that pass it.
+                let (combined, chosen_hits) = if item.item_kind == PaletteItemKind::Command {
+                    match command_word_filter(target_query, &item.display_text()) {
+                        Some(hits) => (Some(combined.unwrap_or(0)), hits),
+                        None => (None, Vec::new()),
+                    }
+                } else {
+                    (combined, chosen_hits)
+                };
+
                 if let Some(score) = combined {
                     scored.push((score, idx, chosen_hits));
                 }
@@ -967,12 +981,138 @@ impl CommandPalette {
             return;
         }
 
+        if detected_mode == QuickInputMode::Command && !self.recent_commands.is_empty() {
+            let recent_rank = |item: &PaletteItem| {
+                (item.item_kind == PaletteItemKind::Command)
+                    .then(|| self.recent_commands.iter().position(|id| id == &item.command_id))
+                    .flatten()
+            };
+            let mut recent: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+            let mut other: Vec<(usize, Vec<usize>)> = Vec::new();
+            for (idx, hits) in ranked_pairs.drain(..) {
+                let item = &self.items[idx];
+                if item.is_separator() {
+                    continue;
+                }
+                match recent_rank(item) {
+                    Some(rank) => recent.push((rank, idx, hits)),
+                    None => other.push((idx, hits)),
+                }
+            }
+            if !recent.is_empty() {
+                recent.sort_by_key(|(rank, _, _)| *rank);
+                self.using_dynamic_items = true;
+                self.dynamic_items.push(PaletteItem::separator("recently used"));
+                self.match_indices.push(Vec::new());
+                for (_, idx, hits) in recent {
+                    self.dynamic_items.push(self.items[idx].clone());
+                    self.match_indices.push(hits);
+                }
+                if !other.is_empty() {
+                    self.dynamic_items.push(PaletteItem::separator("other commands"));
+                    self.match_indices.push(Vec::new());
+                }
+                for (idx, hits) in other {
+                    self.dynamic_items.push(self.items[idx].clone());
+                    self.match_indices.push(hits);
+                }
+                self.selected_index = self.first_selectable_index();
+                return;
+            }
+            ranked_pairs = other;
+        }
+
         for (idx, hits) in ranked_pairs {
             self.filtered.push(idx);
             self.match_indices.push(hits);
         }
         self.selected_index = self.first_selectable_index();
     }
+
+    /// Command ids run from the palette, most recent first, shown under "recently used".
+    pub fn set_recent_commands(&mut self, command_ids: Vec<String>) {
+        self.recent_commands = command_ids;
+        self.refilter();
+    }
+}
+
+/// Characters VS Code's `filters.ts` treats as word separators in command labels.
+fn is_command_word_separator(c: char) -> bool {
+    c.is_whitespace() || "()[]{}<>`'\"-/;:,.?!_".contains(c)
+}
+
+fn fold_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Start of the next word at or after `start`: a separator, or the character after one.
+fn next_command_word(target: &[char], start: usize) -> usize {
+    (start..target.len())
+        .find(|&i| {
+            is_command_word_separator(target[i])
+                || (i > 0 && is_command_word_separator(target[i - 1]))
+        })
+        .unwrap_or(target.len())
+}
+
+fn command_words_from(word: &[char], target: &[char], i: usize, j: usize) -> Option<Vec<usize>> {
+    if i == word.len() {
+        return Some(Vec::new());
+    }
+    if j >= target.len() {
+        return None;
+    }
+    let (a, b) = (word[i], target[j]);
+    let chars_match = a == b || (is_command_word_separator(a) && is_command_word_separator(b));
+    if !chars_match {
+        return None;
+    }
+    let mut next = j + 1;
+    let mut rest = command_words_from(word, target, i + 1, next);
+    while rest.is_none() {
+        next = next_command_word(target, next);
+        if next >= target.len() {
+            break;
+        }
+        rest = command_words_from(word, target, i + 1, next);
+        next += 1;
+    }
+    rest.map(|mut hits| {
+        hits.insert(0, j);
+        hits
+    })
+}
+
+/// VS Code's command palette filter: `or(matchesPrefix, matchesWords, matchesContiguousSubString)`.
+///
+/// Each query character must continue the current word or start a later word, so `server` does
+/// not match "Accessible Diff Viewer: Go to Previous Difference". Returns the matched character
+/// indices into `target` for highlighting.
+pub fn command_word_filter(query: &str, target: &str) -> Option<Vec<usize>> {
+    let word: Vec<char> = query.trim().chars().map(fold_char).collect();
+    if word.is_empty() {
+        return Some(Vec::new());
+    }
+    let target: Vec<char> = target.chars().map(fold_char).collect();
+    if word.len() > target.len() {
+        return None;
+    }
+    let contiguous_at = |start: usize| target[start..].starts_with(&word);
+    if contiguous_at(0) {
+        return Some((0..word.len()).collect());
+    }
+    if word.len() <= 64 {
+        let mut start = 0;
+        while start < target.len() {
+            if let Some(hits) = command_words_from(&word, &target, 0, start) {
+                return Some(hits);
+            }
+            start = next_command_word(&target, start + 1);
+        }
+    }
+    (1..=target.len() - word.len())
+        .find(|&start| contiguous_at(start))
+        .map(|start| (start..start + word.len()).collect())
 }
 
 fn infer_symbol_group_name(item: &PaletteItem) -> String {
@@ -1482,17 +1622,24 @@ impl View for CommandPaletteView {
         }
 
         let results = self.model.results();
-        if matches!(
-            self.model.mode,
-            QuickInputMode::DocumentSymbol | QuickInputMode::DocumentSymbolByKind
-        ) && results.is_empty()
-        {
+        let empty_message = match self.model.mode {
+            QuickInputMode::DocumentSymbol | QuickInputMode::DocumentSymbolByKind => {
+                Some("No symbols found")
+            }
+            QuickInputMode::Command => Some("No matching commands"),
+            QuickInputMode::File
+                if !detect_quick_input_prefix(&self.model.query).2.trim().is_empty() =>
+            {
+                Some("No matching results")
+            }
+            _ => None,
+        };
+        if let Some(msg) = empty_message.filter(|_| results.is_empty()) {
             let row_y = list_rect.min_y();
             let clamped_row_h = row_h.min((list_rect.max_y() - row_y).max(0.0));
             let label_x = (bounds.min_x() + 14.0).min(bounds.max_x());
             let item_y = row_y + ((clamped_row_h - font.line_height) / 2.0).max(0.0);
             let avail_w = (bounds.max_x() - label_x - 8.0).max(0.0);
-            let msg = "No symbols found";
             let label_w = font.text_width(msg).min(avail_w);
             let item_h = font.line_height.min((list_rect.max_y() - item_y).max(0.0));
             if label_w > 0.0 && item_h > 0.0 {
@@ -1968,6 +2115,113 @@ mod tests {
             palette.selected_item().unwrap().command_id,
             "workbench.action.reloadWindow"
         );
+    }
+
+    #[test]
+    fn command_palette_matches_word_starts_not_scattered_letters() {
+        let mut palette = CommandPalette::new();
+        palette.set_items(vec![
+            PaletteItem::command(
+                "editor.action.accessibleDiffViewer.prev",
+                "Go to Previous Difference",
+                Some("Accessible Diff Viewer".into()),
+                None,
+            ),
+            PaletteItem::command(
+                "rust.restartServer",
+                "Restart Server",
+                Some("Rust".into()),
+                None,
+            ),
+            PaletteItem::command("git.pull", "Pull", Some("Git".into()), None),
+            PaletteItem::command(
+                "markdown.showPreview",
+                "Open Preview",
+                Some("Markdown".into()),
+                None,
+            ),
+        ]);
+        let ids = |p: &CommandPalette| -> Vec<String> {
+            p.results().iter().map(|i| i.command_id.clone()).collect()
+        };
+
+        palette.set_query(">server");
+        assert_eq!(ids(&palette), vec!["rust.restartServer"]);
+
+        // Word starts across the category ("gpu" and "git pull" both find "Git: Pull").
+        palette.set_query(">gpu");
+        assert_eq!(ids(&palette), vec!["git.pull"]);
+        palette.set_query(">git pull");
+        assert_eq!(ids(&palette), vec!["git.pull"]);
+        assert_eq!(palette.match_indices_for(0), &[0, 1, 2, 3, 5, 6, 7, 8]);
+
+        palette.set_query(">markd");
+        assert_eq!(ids(&palette), vec!["markdown.showPreview"]);
+
+        // Contiguous substrings inside a word still match.
+        palette.set_query(">ifferen");
+        assert_eq!(
+            ids(&palette),
+            vec!["editor.action.accessibleDiffViewer.prev"]
+        );
+    }
+
+    #[test]
+    fn command_palette_lists_recently_used_commands_first() {
+        let mut palette = CommandPalette::new();
+        palette.set_items(vec![
+            PaletteItem::command("a.close", "Close Editor", Some("View".into()), None),
+            PaletteItem::command("b.format", "Format Document", None, None),
+            PaletteItem::command("c.toggle", "Toggle Minimap", Some("View".into()), None),
+        ]);
+        palette.set_recent_commands(vec!["c.toggle".into(), "b.format".into()]);
+        palette.open_mode(QuickInputMode::Command);
+        let rows = |p: &CommandPalette| -> Vec<String> {
+            p.results().iter().map(|i| i.label.clone()).collect()
+        };
+        assert_eq!(
+            rows(&palette),
+            vec![
+                "recently used",
+                "Toggle Minimap",
+                "Format Document",
+                "other commands",
+                "Close Editor"
+            ]
+        );
+        assert_eq!(palette.selected_item().unwrap().command_id, "c.toggle");
+
+        // Filtering keeps the grouping and drops an empty "other commands" group.
+        palette.set_query(">view");
+        assert_eq!(
+            rows(&palette),
+            vec![
+                "recently used",
+                "Toggle Minimap",
+                "other commands",
+                "Close Editor"
+            ]
+        );
+        palette.set_query(">format");
+        assert_eq!(rows(&palette), vec!["recently used", "Format Document"]);
+    }
+
+    #[test]
+    fn command_palette_says_no_matching_commands() {
+        let mut palette = CommandPalette::new();
+        palette.set_items(vec![PaletteItem::command("a", "Close Editor", None, None)]);
+        palette.open_mode(QuickInputMode::Command);
+        palette.set_query(">zzzz");
+        assert_eq!(palette.result_count(), 0);
+        let view = CommandPaletteView::new(palette);
+        let mut scene = Scene::new();
+        view.render(
+            Rect::from_xywh(0.0, 0.0, 500.0, 300.0),
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_monospace(),
+            &mut scene,
+        );
+        assert!(scene.contains_text("No matching commands"));
     }
 
     #[test]

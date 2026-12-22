@@ -1723,7 +1723,9 @@ impl WorkbenchWindow {
             items.push(PaletteItem::command(
                 cmd_id.clone(),
                 Self::format_command_palette_label(&cmd_id),
-                Some("Command".to_string()),
+                // No "Command: " prefix: VS Code shows only the title, and the prefix made
+                // `markd` match the "mand" of "Command" (hand-test note U1).
+                None,
                 keybinding,
             ));
         }

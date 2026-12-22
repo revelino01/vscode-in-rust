@@ -11380,10 +11380,7 @@ impl WorkbenchWindow {
             id if crate::remote::remote_command_title(id).is_some() => {
                 crate::remote::remote_command_title(id).unwrap_or(id).to_string()
             }
-            _ => cmd_id
-                .replace("workbench.action.files.", "")
-                .replace("workbench.action.", "")
-                .replace("editor.action.", ""),
+            _ => humanize_command_id(cmd_id),
         }
     }
 
@@ -13659,6 +13656,38 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
     }])
 }
 
+/// Readable title for a command with no registered title, instead of its raw id
+/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
+/// `workbench.view.debug` -> "View: Show Debug".
+pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
+    let words = |segment: &str| -> String {
+        let mut out = String::new();
+        let mut prev_lower = false;
+        for c in segment.chars() {
+            if c == '_' || c == '-' {
+                out.push(' ');
+                prev_lower = false;
+                continue;
+            }
+            if c.is_uppercase() && prev_lower {
+                out.push(' ');
+            }
+            prev_lower = c.is_lowercase() || c.is_ascii_digit();
+            if out.is_empty() || out.ends_with(' ') {
+                out.extend(c.to_uppercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    if let Some(view) = cmd_id.strip_prefix("workbench.view.") {
+        return format!("View: Show {}", words(view.rsplit('.').next().unwrap_or(view)));
+    }
+    let last = cmd_id.rsplit('.').next().unwrap_or(cmd_id);
+    words(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13791,6 +13820,17 @@ mod tests {
             .markdown_previews
             .keys()
             .any(|k| k.ends_with("file:///notes/readme.md")));
+    }
+
+    #[test]
+    fn test_humanize_command_ids_for_palette() {
+        assert_eq!(humanize_command_id("undoWorkspaceEdit"), "Undo Workspace Edit");
+        assert_eq!(humanize_command_id("actions.find"), "Find");
+        assert_eq!(humanize_command_id("workbench.view.debug"), "View: Show Debug");
+        assert_eq!(
+            WorkbenchWindow::format_command_palette_label("workbench.action.closeAllEditors"),
+            "View: Close All Editors"
+        );
     }
 
     #[test]

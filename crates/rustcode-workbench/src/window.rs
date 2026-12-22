@@ -15727,12 +15727,12 @@ mod tests {
             .find_open_tab_uri_for_path(&tmp.join("hello.rs"))
             .is_some());
 
-        // Rename hello.rs -> renamed.rs via F2 and verify tab updates
+        // Rename hello.rs -> renamed.rs via F2 (only the stem is selected) and verify tab updates
         window.dispatch_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::F2, Modifiers::none())),
             bounds,
         );
-        for ch in "renamed.rs".chars() {
+        for ch in "renamed".chars() {
             window.dispatch_event(
                 &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
                 bounds,

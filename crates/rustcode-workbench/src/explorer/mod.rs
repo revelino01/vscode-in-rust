@@ -2269,7 +2269,7 @@ impl FileExplorerView {
         }
         let existing_name = node_display_name(&target_path);
         self.inline_input_state.reset_to_end(&existing_name);
-        self.inline_input_state.select_all(&existing_name);
+        select_rename_stem(&mut self.inline_input_state, &existing_name, target_path.is_dir());
         self.input_mode = ExplorerInputMode::Rename {
             target_path,
             buffer: existing_name,
@@ -4880,7 +4880,11 @@ impl View for FileExplorerView {
                                     ..
                                 } => {
                                     if *select_all {
-                                        self.inline_input_state.select_all(buffer);
+                                        select_rename_stem(
+                                            &mut self.inline_input_state,
+                                            buffer,
+                                            false,
+                                        );
                                         *select_all = false;
                                     }
                                     if let Some(chunk) = nul_chunk {
@@ -5192,7 +5196,7 @@ impl View for FileExplorerView {
                         ..
                     } => {
                         if *select_all {
-                            self.inline_input_state.select_all(buffer);
+                            select_rename_stem(&mut self.inline_input_state, buffer, false);
                             *select_all = false;
                         }
                         if has_nul {
@@ -5257,6 +5261,20 @@ fn insert_inline_chunk_preserving_nul(state: &mut TextInputState, buffer: &mut S
             break;
         }
     }
+}
+
+/// Select the name without its extension, as VS Code does on rename: `zz.ts` selects `zz`,
+/// so typing `y` gives `y.ts`. Folders and dotfiles like `.gitignore` select everything.
+fn select_rename_stem(state: &mut crate::text_input::TextInputState, name: &str, is_dir: bool) {
+    let stem_end = if is_dir {
+        name.len()
+    } else {
+        match name.rfind('.') {
+            Some(dot) if dot > 0 => dot,
+            _ => name.len(),
+        }
+    };
+    state.select_range(name, 0, stem_end);
 }
 
 #[cfg(test)]
@@ -5607,7 +5625,8 @@ mod tests {
         );
         assert!(!view.is_input_active());
 
-        // 3. F2 Rename beta.rs -> gamma.rs (select_all replaces existing name on first char)
+        // 3. F2 Rename beta.rs -> gamma.rs. Like VS Code only the stem `beta` is selected, so
+        // typing `gamma` keeps the extension (hand-test note F4).
         view.model.selected_path = Some(temp_dir.join("beta.rs"));
         assert_eq!(
             view.handle_event(
@@ -5616,7 +5635,7 @@ mod tests {
             ),
             EventResult::Consumed
         );
-        for ch in "gamma.rs".chars() {
+        for ch in "gamma".chars() {
             view.handle_event(
                 &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
                 bounds,

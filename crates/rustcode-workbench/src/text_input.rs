@@ -137,6 +137,21 @@ impl TextInputState {
         self.is_dragging = false;
     }
 
+    /// Select the byte range `start..end` of `text` (clamped to char boundaries).
+    pub fn select_range(&mut self, text: &str, start: usize, end: usize) {
+        self.sync(text);
+        let clamp = |mut i: usize| {
+            i = i.min(text.len());
+            while !text.is_char_boundary(i) {
+                i -= 1;
+            }
+            i
+        };
+        self.anchor = clamp(start);
+        self.cursor = clamp(end);
+        self.is_dragging = false;
+    }
+
     /// Collapse any active selection to the current caret offset.
     pub fn collapse_selection(&mut self, text: &str) {
         self.sync(text);

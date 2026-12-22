@@ -476,9 +476,13 @@ impl ExtensionInstaller {
 
     /// Verify a downloaded `.vsix` against the registry signature under the configured policy.
     ///
-    /// Open VSX signs with a registry-wide key advertised in the extension metadata. Under
-    /// `Warn` that key is accepted when the keyring has none for the publisher, which proves
-    /// download integrity only. `Strict` trusts keyring entries exclusively.
+    /// Open VSX signs every package with one registry-wide key advertised in the extension
+    /// metadata, so no publisher needs a key of its own. That key is trusted when it is served
+    /// by the configured marketplace itself (same host). Keyring entries (per publisher or
+    /// `"*"`) are trusted too. A tampered or wrongly signed package is always rejected.
+    ///
+    /// Under `Warn`, a package whose signature can't be checked because no key is available
+    /// installs with a warning, exactly like an unsigned one. `Strict` rejects it.
     async fn verify_marketplace_signature(
         &self,
         meta: &ExtensionMetadata,
@@ -498,22 +502,36 @@ impl ExtensionInstaller {
         };
 
         let mut keyring = PublisherKeyring::clone(&self.keyring);
-        let has_trusted_key = keyring
-            .keys
-            .iter()
-            .any(|k| k.publisher == "*" || k.publisher.eq_ignore_ascii_case(namespace));
-        if self.signature_policy == SignatureVerificationPolicy::Warn
-            && sig_bytes.is_some()
-            && !has_trusted_key
-        {
+        let has_trusted_key = |keyring: &PublisherKeyring| {
+            keyring.keys.iter().any(|k| {
+                !k.revoked && (k.publisher == "*" || k.publisher.eq_ignore_ascii_case(namespace))
+            })
+        };
+        if sig_bytes.is_some() && !has_trusted_key(&keyring) {
             if let Some(url) = meta.public_key_url() {
-                let pem = self.client.download_signature(url).await?;
-                keyring.add_key(TrustedPublisherKey::from_raw_bytes(
-                    "*",
-                    url,
-                    &parse_ed25519_public_key_pem(&pem)?,
-                ));
+                let same_host = url_host(url).is_some()
+                    && url_host(url) == url_host(self.client.base_url());
+                if same_host || self.signature_policy == SignatureVerificationPolicy::Warn {
+                    let pem = self.client.download_signature(url).await?;
+                    keyring.add_key(TrustedPublisherKey::from_raw_bytes(
+                        "*",
+                        url,
+                        &parse_ed25519_public_key_pem(&pem)?,
+                    ));
+                }
             }
+        }
+
+        if sig_bytes.is_some()
+            && !has_trusted_key(&keyring)
+            && self.signature_policy == SignatureVerificationPolicy::Warn
+        {
+            eprintln!(
+                "[extensions] warning: the signature of {namespace} could not be checked \
+                 because the marketplace gave no public key; installing as unsigned \
+                 (extensions.verifySignature = warn)"
+            );
+            return Ok(());
         }
 
         verify_vsix_signature(
@@ -1460,4 +1478,15 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Marketp
         }
     }
     Ok(())
+}
+
+/// Lower-cased host of an `http(s)` URL, without port or credentials.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }

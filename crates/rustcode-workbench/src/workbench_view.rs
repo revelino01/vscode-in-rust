@@ -3007,9 +3007,14 @@ impl WorkbenchView {
             );
         }
 
-        // The same file can be open in several groups. Keep the active group's ids as they
-        // are and scope the others' by group, so no two nodes share an id.
-        if !legacy_ids && !is_active_group {
+        // The same file can be shown in several groups. Keep the active group's ids as they
+        // are and scope the other groups' copies by group, so no two nodes share an id.
+        let shown_elsewhere = group.active_tab().is_some_and(|tab| {
+            self.editor_area.model.groups.iter().any(|g| {
+                g.id != group_id && g.active_tab().is_some_and(|t| t.uri == tab.uri)
+            })
+        });
+        if !legacy_ids && !is_active_group && shown_elsewhere {
             let scope = format!("workbench.editorGroup.{group_id}/");
             for child in &mut parent.children[first_content_child..] {
                 scope_accessible_ids(child, &scope);

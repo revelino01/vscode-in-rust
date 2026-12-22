@@ -2671,6 +2671,11 @@ impl WorkbenchView {
             ctx.set_bool("explorerResourceIsFolder", false);
             ctx.set_bool("explorerResourceIsRoot", false);
         }
+        ctx.set_bool("filesExplorerCanPaste", self.explorer.can_paste());
+        ctx.set_bool(
+            "resourceSelectedForCompare",
+            self.explorer.compare_source.is_some(),
+        );
         let entries = self.context_menu_registry.resolve(location.as_id(), &ctx);
         self.context_menu.open(location.as_id(), pos, entries, context_path);
     }

@@ -286,6 +286,7 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.goToSelectionAnchor" => "Go to Selection Anchor",
         "editor.action.changeAll" => "Change All Occurrences",
         "editor.action.refactor" => "Refactor...",
+        "editor.action.sourceAction" => "Source Action...",
         "editor.action.organizeImports" => "Organize Imports",
         "editor.action.wordHighlight.next" => "Go to Next Symbol Highlight",
         "editor.action.wordHighlight.prev" => "Go to Previous Symbol Highlight",
@@ -475,6 +476,7 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.goToSelectionAnchor",
     "editor.action.changeAll",
     "editor.action.refactor",
+    "editor.action.sourceAction",
     "editor.action.organizeImports",
     "editor.action.wordHighlight.next",
     "editor.action.wordHighlight.prev",
@@ -1122,6 +1124,13 @@ impl WorkbenchWindow {
                     "refactor",
                     false,
                     "No refactorings available.",
+                );
+            }
+            "editor.action.sourceAction" => {
+                self.trigger_filtered_code_actions(
+                    "source",
+                    false,
+                    "No source actions available.",
                 );
             }
             "editor.action.organizeImports" => {

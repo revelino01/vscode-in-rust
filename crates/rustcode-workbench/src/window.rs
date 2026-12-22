@@ -5825,6 +5825,36 @@ impl WorkbenchWindow {
         self.open_decoded_file(&uri, &title, &cleaned, is_preview)
     }
 
+    /// Explorer "Compare with Selected": open a diff of `left` (the file selected for compare)
+    /// against `right`.
+    fn compare_files(&mut self, left: &Path, right: &Path) {
+        let read = |p: &Path| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
+        match (read(left), read(right)) {
+            (Ok(original), Ok(modified)) => {
+                let name = |p: &Path| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                let title = format!("{} \u{2194} {}", name(left), name(right));
+                let uri = format!(
+                    "diff://compare/{}|{}",
+                    left.to_string_lossy().replace('\\', "/"),
+                    right.to_string_lossy().replace('\\', "/")
+                );
+                self.view.editor_area.open_diff(&uri, &title, &original, &modified);
+                self.view.focused_region = FocusedRegion::Editor;
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                self.view.notifications.push_builtin_info(
+                    "builtin:compareFiles",
+                    &format!("Unable to compare the files: {err}"),
+                    &[],
+                );
+            }
+        }
+    }
+
     /// VS Code's dialog for opening a file from outside a trusted workspace
     /// (`security.workspace.trust.untrustedFiles: "prompt"`): Open, Open in Restricted Mode, or
     /// Cancel, with a box to remember the choice.
@@ -11250,6 +11280,41 @@ impl WorkbenchWindow {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.explorer.start_delete();
             }
+            "filesExplorer.cut" | "filesExplorer.copy" => {
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view
+                    .explorer
+                    .copy_selected(command_id == "filesExplorer.cut");
+            }
+            "filesExplorer.paste" => {
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view.explorer.paste_entry();
+            }
+            "openInTerminal" => {
+                let cwd = self.view.explorer.resolve_target_dir();
+                self.view.layout.mutate(|l| {
+                    l.panel_visible = true;
+                    l.set_panel_tab("terminal");
+                });
+                self.view.terminal_panel.create_terminal(None, None, cwd);
+                self.view.focused_region = FocusedRegion::Panel;
+            }
+            "selectForCompare" => {
+                self.view.explorer.compare_source = self
+                    .active_context_path
+                    .clone()
+                    .or_else(|| self.view.explorer.model.selected_path.clone())
+                    .filter(|p| p.is_file());
+            }
+            "compareFiles" => {
+                let target = self
+                    .active_context_path
+                    .clone()
+                    .or_else(|| self.view.explorer.model.selected_path.clone());
+                if let (Some(left), Some(right)) = (self.view.explorer.compare_source.clone(), target) {
+                    self.compare_files(&left, &right);
+                }
+            }
             cmd if cmd.starts_with("quickfix:") || cmd.starts_with("codeaction:") => {
                 if let Some(idx_str) = cmd.strip_prefix("quickfix:").or_else(|| cmd.strip_prefix("codeaction:")) {
                     if let Ok(idx) = idx_str.parse::<usize>() {
@@ -14184,6 +14249,45 @@ mod tests {
             .map(|(item, _)| item.label.as_str())
             .collect();
         assert_eq!(labels.first().copied(), Some("display"), "{labels:?}");
+    }
+
+    #[test]
+    fn explorer_select_for_compare_then_compare_with_selected_opens_a_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        std::fs::write(&left, "one\n").unwrap();
+        std::fs::write(&right, "two\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        window.open_workspace(dir.path());
+
+        window.active_context_path = Some(left.clone());
+        window.handle_builtin_command_effects("selectForCompare");
+        assert_eq!(window.view.explorer.compare_source, Some(left.clone()));
+        window.active_context_path = Some(right.clone());
+        window.handle_builtin_command_effects("compareFiles");
+        window.active_context_path = None;
+        let tab = window
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .cloned()
+            .unwrap();
+        assert_eq!(tab.title, "a.txt \u{2194} b.txt");
+        assert!(window.view.editor_area.diff_editors.contains_key(&tab.uri));
+
+        // Copy then Paste through the Explorer menu commands duplicates the file.
+        window.view.explorer.model.selected_path = Some(left.clone());
+        window.handle_builtin_command_effects("filesExplorer.copy");
+        assert!(window.view.explorer.can_paste());
+        window.handle_builtin_command_effects("filesExplorer.paste");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 
     #[test]

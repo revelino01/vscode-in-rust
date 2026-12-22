@@ -731,6 +731,61 @@ impl TitleBarView {
                         "Ctrl+K Ctrl+Q",
                     ),
                     sep(),
+                    sub(
+                        "Switch Editor",
+                        vec![
+                            cmd("Next Editor", "workbench.action.nextEditor", "Ctrl+PageDown"),
+                            cmd(
+                                "Previous Editor",
+                                "workbench.action.previousEditor",
+                                "Ctrl+PageUp",
+                            ),
+                            sep(),
+                            cmd(
+                                "Next Editor in Group",
+                                "workbench.action.nextEditorInGroup",
+                                "Ctrl+K Ctrl+PageDown",
+                            ),
+                            cmd(
+                                "Previous Editor in Group",
+                                "workbench.action.previousEditorInGroup",
+                                "Ctrl+K Ctrl+PageUp",
+                            ),
+                        ],
+                    ),
+                    sub(
+                        "Switch Group",
+                        vec![
+                            cmd("Group 1", "workbench.action.focusFirstEditorGroup", "Ctrl+1"),
+                            cmd("Group 2", "workbench.action.focusSecondEditorGroup", "Ctrl+2"),
+                            cmd("Group 3", "workbench.action.focusThirdEditorGroup", "Ctrl+3"),
+                            sep(),
+                            cmd("Next Group", "workbench.action.focusNextGroup", ""),
+                            cmd("Previous Group", "workbench.action.focusPreviousGroup", ""),
+                            sep(),
+                            cmd(
+                                "Group Left",
+                                "workbench.action.focusLeftGroup",
+                                "Ctrl+K Ctrl+Left",
+                            ),
+                            cmd(
+                                "Group Right",
+                                "workbench.action.focusRightGroup",
+                                "Ctrl+K Ctrl+Right",
+                            ),
+                            cmd(
+                                "Group Above",
+                                "workbench.action.focusAboveGroup",
+                                "Ctrl+K Ctrl+Up",
+                            ),
+                            cmd(
+                                "Group Below",
+                                "workbench.action.focusBelowGroup",
+                                "Ctrl+K Ctrl+Down",
+                            ),
+                        ],
+                    ),
+                    sep(),
                     cmd("Go to File...", "workbench.action.quickOpen", "Ctrl+P"),
                     cmd(
                         "Go to Symbol in Workspace...",
@@ -2375,6 +2430,28 @@ mod tests {
         );
         assert_eq!(tb.open_menu_index, None);
         assert_eq!(tb.hovered_menu_index, None);
+    }
+
+    #[test]
+    fn go_menu_has_switch_editor_and_switch_group() {
+        let tb = TitleBarView::new();
+        let go_menu = tb.menus.iter().find(|m| m.id == "Go").unwrap();
+        let submenu = |label: &str| {
+            go_menu
+                .items
+                .iter()
+                .find(|i| i.label == label && !i.submenu.is_empty())
+                .map(|i| i.submenu.clone())
+                .unwrap_or_else(|| panic!("Go > {label} submenu"))
+        };
+        let editors = submenu("Switch Editor");
+        assert!(editors
+            .iter()
+            .any(|i| i.command_id == "workbench.action.nextEditor" && i.shortcut == "Ctrl+PageDown"));
+        let groups = submenu("Switch Group");
+        assert!(groups
+            .iter()
+            .any(|i| i.command_id == "workbench.action.focusFirstEditorGroup" && i.label == "Group 1"));
     }
 
     #[test]

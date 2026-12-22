@@ -96,7 +96,7 @@ use rustcode_protocols::lsp::{
     CodeActionContext, CodeLens, CompletionItemKind as LspCompletionKind, DecodedSemanticToken,
     DocumentLink, FormattingOptions, Hover, InlayHint, InlayHintKind, LspCompletionItem,
     LspDiagnostic, LspLocation, LspPosition, LspRange, LspTextEdit, ParameterLabel,
-    PrepareRenameResult, SignatureHelp, TypeHierarchyItem, WorkspaceEdit,
+    SignatureHelp, TypeHierarchyItem, WorkspaceEdit,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -179,7 +179,7 @@ enum PendingLspResult {
     PrepareRename {
         uri: String,
         position: Position,
-        prepared: Option<PrepareRenameResult>,
+        prepared: rustcode_ext_host::provider::RenamePreparation,
     },
     RenameEdit {
         new_name: String,
@@ -7879,21 +7879,17 @@ impl WorkbenchWindow {
             return;
         };
         let Some(bridge) = self.language_bridge.clone() else {
-            if let Some(ed) = self.view.editor_area.active_editor_mut() {
-                ed.start_rename(pos, "");
-            }
+            self.notify_not_renameable();
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            if let Some(ed) = self.view.editor_area.active_editor_mut() {
-                ed.start_rename(pos, "");
-            }
+            self.notify_not_renameable();
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
         handle.spawn(async move {
             let prepared = bridge
-                .request_prepare_rename(
+                .prepare_rename(
                     &uri,
                     &lang_id,
                     LspPosition::new(pos.line as u32, pos.column as u32),
@@ -7904,6 +7900,58 @@ impl WorkbenchWindow {
                 position: pos,
                 prepared,
             });
+        });
+    }
+
+    /// VS Code's message when Rename Symbol finds nothing it can rename.
+    fn notify_not_renameable(&self) {
+        self.view.notifications.push_builtin_info(
+            "editor.rename.notRenameable",
+            "The element can't be renamed.",
+            &[],
+        );
+    }
+
+    /// Open the rename box once the providers have answered, or say why not.
+    fn apply_rename_preparation(
+        &mut self,
+        uri: &str,
+        position: Position,
+        prepared: rustcode_ext_host::provider::RenamePreparation,
+    ) {
+        use rustcode_ext_host::provider::RenamePreparation;
+        let Some(editor) = self.view.editor_area.any_editor_for_uri(uri) else {
+            return;
+        };
+        let seed = match prepared {
+            RenamePreparation::Ready(res) => res.placeholder.unwrap_or_else(|| {
+                let start = &res.range.start;
+                let end = &res.range.end;
+                if start.line == end.line {
+                    editor
+                        .text()
+                        .lines()
+                        .nth(start.line as usize)
+                        .map(|line| {
+                            line.chars()
+                                .skip(start.character as usize)
+                                .take(end.character.saturating_sub(start.character) as usize)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            }),
+            RenamePreparation::WordAtPosition => editor.word_at_position(position),
+            RenamePreparation::NotRenameable => String::new(),
+        };
+        if seed.is_empty() {
+            self.notify_not_renameable();
+            return;
+        }
+        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+            ed.start_rename(position, seed.clone());
         });
     }
 
@@ -8447,12 +8495,7 @@ impl WorkbenchWindow {
                     position,
                     prepared,
                 } => {
-                    let seed = prepared
-                        .and_then(|p| p.placeholder)
-                        .unwrap_or_default();
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.start_rename(position, seed.clone());
-                    });
+                    self.apply_rename_preparation(&uri, position, prepared);
                 }
                 PendingLspResult::RenameEdit {
                     new_name,
@@ -13954,6 +13997,59 @@ mod tests {
             .notifications()
             .iter()
             .any(|n| n.message.contains("no formatter")));
+    }
+
+    fn has_notification(window: &WorkbenchWindow, message: &str) -> bool {
+        window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.message == message)
+    }
+
+    #[tokio::test]
+    async fn test_rename_without_rename_provider_is_refused() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "print(\"total = {}\")\n").unwrap();
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            Arc::new(LspClientManager::new()),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        assert!(window.open_path(&path, false));
+        window
+            .view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 9));
+        window.handle_builtin_command_effects("editor.action.rename");
+        let message = "The element can't be renamed.";
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+            window.drain_pending_lsp_results();
+            if has_notification(&window, message) {
+                break;
+            }
+        }
+        assert!(has_notification(&window, message));
+        assert!(!window.view.editor_area.active_editor().unwrap().rename_input.is_visible);
+    }
+
+    #[test]
+    fn test_rename_without_language_features_is_refused() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///a.txt", "a.txt", "total = 1", false);
+        window.handle_builtin_command_effects("editor.action.rename");
+        assert!(has_notification(&window, "The element can't be renamed."));
+        assert!(!window.view.editor_area.active_editor().unwrap().rename_input.is_visible);
     }
 
     /// Hand-test note E2: undoing back to the saved text clears the unsaved dot.

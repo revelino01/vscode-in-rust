@@ -776,6 +776,26 @@ impl LspClientManager {
         }
     }
 
+    /// How the running server for `language_id` supports rename: `None` when there is
+    /// no server or it does not rename, `Some(true)` when it answers `prepareRename`, and
+    /// `Some(false)` when it renames without a prepare step. A server whose capabilities
+    /// are not known yet is taken to answer `prepareRename`.
+    pub fn rename_support(&self, language_id: &str) -> Option<bool> {
+        let client = self.get_client(language_id)?;
+        let Some(caps) = client.server_capabilities() else {
+            return Some(true);
+        };
+        match caps.rename_provider.as_ref()? {
+            Value::Bool(false) | Value::Null => None,
+            Value::Object(opts) => Some(
+                opts.get("prepareProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            _ => Some(false),
+        }
+    }
+
     pub async fn request_rename(
         &self,
         uri: &str,

@@ -657,16 +657,27 @@ impl WorkbenchWindow {
         let user = self.user_bound_commands();
         commands
             .into_iter()
-            .map(|command| KeybindingRow {
+            .map(|command| {
+                let bound = self.keybindings.effective_keybinding(&command);
+                // Keys the editor handles itself (Ctrl+End, Ctrl+Left, ...) still show here.
+                let builtin = bound
+                    .is_none()
+                    .then(|| builtin_editor_key(&command))
+                    .flatten()
+                    .and_then(KeyChord::parse)
+                    .map(|chord| chord.to_display_string());
+                (command, bound, builtin)
+            })
+            .map(|(command, bound, builtin)| KeybindingRow {
                 title: Self::format_command_palette_label(&command),
-                keys: self
-                    .keybindings
-                    .effective_keybinding(&command)
-                    .unwrap_or_default(),
-                when: self
-                    .keybindings
-                    .when_clause(&command)
-                    .unwrap_or_default(),
+                when: if builtin.is_some() {
+                    "editorTextFocus".to_string()
+                } else {
+                    self.keybindings
+                        .when_clause(&command)
+                        .unwrap_or_default()
+                },
+                keys: bound.or(builtin).unwrap_or_default(),
                 source: if user.contains(&command) {
                     "User"
                 } else {
@@ -1172,6 +1183,47 @@ fn remove_line_comment_from_editor(editor: &mut EditorView) -> bool {
     editor.apply_text_edits(&edits)
 }
 
+/// VS Code's default keys for cursor and scroll commands that the editor handles directly
+/// rather than through the keybinding table, so the Keyboard Shortcuts page can list them.
+fn builtin_editor_key(command: &str) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    Some(match command {
+        "cursorTop" => if mac { "cmd+up" } else { "ctrl+home" },
+        "cursorTopSelect" => if mac { "cmd+shift+up" } else { "ctrl+shift+home" },
+        "cursorBottom" => if mac { "cmd+down" } else { "ctrl+end" },
+        "cursorBottomSelect" => if mac { "cmd+shift+down" } else { "ctrl+shift+end" },
+        "cursorHome" => "home",
+        "cursorHomeSelect" => "shift+home",
+        "cursorEnd" => "end",
+        "cursorEndSelect" => "shift+end",
+        "cursorWordLeft" => if mac { "alt+left" } else { "ctrl+left" },
+        "cursorWordLeftSelect" => if mac { "alt+shift+left" } else { "ctrl+shift+left" },
+        "cursorWordRight" => if mac { "alt+right" } else { "ctrl+right" },
+        "cursorWordRightSelect" => if mac { "alt+shift+right" } else { "ctrl+shift+right" },
+        "deleteWordLeft" => if mac { "alt+backspace" } else { "ctrl+backspace" },
+        "deleteWordRight" => if mac { "alt+delete" } else { "ctrl+delete" },
+        "cursorPageUp" => "pageup",
+        "cursorPageUpSelect" => "shift+pageup",
+        "cursorPageDown" => "pagedown",
+        "cursorPageDownSelect" => "shift+pagedown",
+        "scrollLineUp" => if mac { "ctrl+pageup" } else { "ctrl+up" },
+        "scrollLineDown" => if mac { "ctrl+pagedown" } else { "ctrl+down" },
+        "cursorColumnSelectUp" => if mac { "alt+shift+cmd+up" } else { "ctrl+shift+alt+up" },
+        "cursorColumnSelectDown" => if mac { "alt+shift+cmd+down" } else { "ctrl+shift+alt+down" },
+        "cursorColumnSelectLeft" => if mac { "alt+shift+cmd+left" } else { "ctrl+shift+alt+left" },
+        "cursorColumnSelectRight" => {
+            if mac { "alt+shift+cmd+right" } else { "ctrl+shift+alt+right" }
+        }
+        "cursorColumnSelectPageUp" => {
+            if mac { "alt+shift+cmd+pageup" } else { "ctrl+shift+alt+pageup" }
+        }
+        "cursorColumnSelectPageDown" => {
+            if mac { "alt+shift+cmd+pagedown" } else { "ctrl+shift+alt+pagedown" }
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1206,6 +1258,21 @@ mod tests {
         let active = &items[filtered_indices[selected_index]];
         assert_eq!(active["label"], "Default Light Modern");
         assert_eq!(window.view.prompt_overlay.scroll_offset(), selected_index);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_list_keys_the_editor_handles_itself() {
+        let window = WorkbenchWindow::default();
+        let rows = window.keybinding_rows();
+        let row = |id: &str| rows.iter().find(|r| r.command == id).cloned();
+        let bottom = row("cursorBottom").expect("Go to End of File row");
+        assert_eq!(bottom.title, "Go to End of File");
+        let expected = KeyChord::parse(if cfg!(target_os = "macos") { "cmd+down" } else { "ctrl+end" })
+            .unwrap()
+            .to_display_string();
+        assert_eq!(bottom.keys, expected);
+        assert_eq!(bottom.when, "editorTextFocus");
+        assert!(!row("cursorWordLeft").unwrap().keys.is_empty());
     }
 
     #[test]

@@ -3286,6 +3286,8 @@ impl WorkbenchWindow {
             .map(|v| parse_font_ligatures_value(&v))
             .unwrap_or(FontLigatures::Disabled);
 
+        // The Output panel's log is drawn in the editor font, as VS Code's Output view.
+        self.view.output_panel.log_font_family = Some(editor_family.clone());
         self.font_metrics = FontMetrics::from_configured(
             &editor_family,
             editor_size,

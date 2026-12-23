@@ -2425,17 +2425,15 @@ impl ExtensionsSidebarView {
             scene.push_finite_image(ImageQuad::new(rect, icon.clone()));
             return;
         }
-        let (bg, monogram) = extension_badge_style(ext_id, display_name);
-        scene.push_finite_quad(Quad::new(rect).with_background(bg).with_corner_radius(6.0));
-        let mono_sz = (font.font_size * 0.96).max(10.0);
-        Self::push_centered_pill_text(
+        // No logo (yet): VS Code's neutral default extension icon, never a coloured monogram.
+        let _ = display_name;
+        crate::hover::push_centered_codicon(
             scene,
-            monogram,
+            "$(extensions)",
             rect,
-            Rgba::new(1.0, 1.0, 1.0, 1.0),
+            32.0,
+            DEFAULT_EXTENSION_ICON_FG,
             font,
-            mono_sz,
-            true,
         );
     }
 
@@ -4470,9 +4468,36 @@ impl View for ExtensionsSidebarView {
     }
 }
 
+/// Colour of VS Code's default extension icon, shown until (or instead of) a real logo.
+const DEFAULT_EXTENSION_ICON_FG: Rgba = Rgba {
+    r: 0.55,
+    g: 0.55,
+    b: 0.55,
+    a: 1.0,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hand-test note P10: rows show the real logo when loaded, else VS Code's default icon.
+    #[test]
+    fn extension_rows_show_logo_or_default_icon_not_a_monogram() {
+        let mut view = ExtensionsSidebarView::new();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render_row_badge(&mut scene, &font, "pub.alpha", "Alpha", 10.0, 10.0);
+        let icon = rustcode_platform::render::codicon("extensions").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == icon));
+        assert!(!scene.glyph_runs().iter().any(|r| r.text == "A" || r.text == "AL"));
+
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
+        view.set_extension_icon_bytes("pub.alpha", svg, Some("image/svg+xml")).unwrap();
+        let mut scene = Scene::new();
+        view.render_row_badge(&mut scene, &font, "pub.alpha", "Alpha", 10.0, 10.0);
+        assert_eq!(scene.images().len(), 1);
+        assert!(scene.glyph_runs().is_empty());
+    }
     use rustcode_ext_host::marketplace::MockHttpTransport;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyCode, KeyEvent, MouseEvent, MouseMoveEvent, ScrollEvent};

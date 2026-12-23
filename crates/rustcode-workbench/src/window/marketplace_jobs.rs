@@ -2301,6 +2301,20 @@ impl WorkbenchWindow {
 
         let mut candidates: Vec<(String, String, String, String)> = Vec::new();
         let mut seen = HashSet::new();
+        // Installed rows without a local icon fetch their marketplace logo too.
+        if !self.view.extensions_view.installed_collapsed {
+            for item in self.view.extensions_view.filtered_installed() {
+                let key = item.id.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    candidates.push((
+                        item.id.clone(),
+                        item.publisher.clone(),
+                        item.name.clone(),
+                        item.version.clone(),
+                    ));
+                }
+            }
+        }
         if !self.view.extensions_view.recommended_collapsed {
             for item in self.view.extensions_view.filtered_recommended() {
                 let key = item.id.trim().to_ascii_lowercase();

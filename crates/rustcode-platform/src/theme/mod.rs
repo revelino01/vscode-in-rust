@@ -13,7 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// VS Code's default color theme (`workbench.colorTheme`) for dark mode.
-pub const DEFAULT_DARK_COLOR_THEME: &str = "Default Dark Modern";
+pub const DEFAULT_DARK_COLOR_THEME: &str = "Dark 2026";
+/// VS Code's default color theme for light mode (`workbench.preferredLightColorTheme`).
+pub const DEFAULT_LIGHT_COLOR_THEME: &str = "Light 2026";
 
 const EMBEDDED_DARK_VS_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_vs.json");
@@ -27,6 +29,10 @@ const EMBEDDED_DARK_MODERN_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_modern.json");
 const EMBEDDED_LIGHT_MODERN_JSON: &str =
     include_str!("../../../../resources/default-themes/light_modern.json");
+const EMBEDDED_DARK_2026_JSON: &str =
+    include_str!("../../../../resources/default-themes/dark_2026.json");
+const EMBEDDED_LIGHT_2026_JSON: &str =
+    include_str!("../../../../resources/default-themes/light_2026.json");
 const EMBEDDED_MONOKAI_JSON: &str =
     include_str!("../../../../resources/default-themes/monokai.json");
 const EMBEDDED_MONOKAI_DIMMED_JSON: &str =
@@ -64,6 +70,8 @@ fn lookup_embedded_theme_by_include(include_path: &str) -> Option<&'static str> 
         "light_plus.json" => Some(EMBEDDED_LIGHT_PLUS_JSON),
         "dark_modern.json" => Some(EMBEDDED_DARK_MODERN_JSON),
         "light_modern.json" => Some(EMBEDDED_LIGHT_MODERN_JSON),
+        "dark_2026.json" => Some(EMBEDDED_DARK_2026_JSON),
+        "light_2026.json" => Some(EMBEDDED_LIGHT_2026_JSON),
         "monokai.json" => Some(EMBEDDED_MONOKAI_JSON),
         "monokai_dimmed.json" => Some(EMBEDDED_MONOKAI_DIMMED_JSON),
         "solarized_dark.json" => Some(EMBEDDED_SOLARIZED_DARK_JSON),
@@ -1748,9 +1756,9 @@ impl ThemeService {
                 })
                 .unwrap_or_else(|| {
                     if self.current_theme.kind == ThemeKind::HighContrastLight {
-                        "Default Light Modern".to_string()
+                        DEFAULT_LIGHT_COLOR_THEME.to_string()
                     } else {
-                        "Default Dark Modern".to_string()
+                        DEFAULT_DARK_COLOR_THEME.to_string()
                     }
                 })
         } else {
@@ -2185,6 +2193,8 @@ impl ThemeService {
             self.load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
         let light_modern =
             self.load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
+        let dark_2026 = self.load_or_embed(dir_opt, "dark_2026.json", EMBEDDED_DARK_2026_JSON)?;
+        let light_2026 = self.load_or_embed(dir_opt, "light_2026.json", EMBEDDED_LIGHT_2026_JSON)?;
         let monokai = self.load_or_embed(dir_opt, "monokai.json", EMBEDDED_MONOKAI_JSON)?;
         let monokai_dimmed = self.load_or_embed(
             dir_opt,
@@ -2232,6 +2242,13 @@ impl ThemeService {
         }
         for alias in ["Default Light Modern", "Light Modern", "light_modern"] {
             self.register_alias(alias, &light_modern.name);
+        }
+        // Early names of the 2026 themes, which VS Code still accepts in settings.
+        for alias in ["Dark 2026", "VS Code Dark", "Experimental Dark", "dark_2026"] {
+            self.register_alias(alias, &dark_2026.name);
+        }
+        for alias in ["Light 2026", "VS Code Light", "Experimental Light", "light_2026"] {
+            self.register_alias(alias, &light_2026.name);
         }
         for alias in ["Monokai", "monokai"] {
             self.register_alias(alias, &monokai.name);
@@ -2450,12 +2467,12 @@ mod tests {
         let names = themes.registered_theme_names();
         assert!(names.iter().any(|n| n.contains("Dark+")));
         assert!(names.iter().any(|n| n.contains("Light+")));
-        // Starts on VS Code's default theme, Dark Modern.
+        // Starts on VS Code's default theme, Dark 2026.
         assert_eq!(themes.current().kind, ThemeKind::Dark);
         assert_eq!(themes.current().name, DEFAULT_DARK_COLOR_THEME);
         assert_eq!(
             themes.current().colors.get("editor.background").map(String::as_str),
-            Some("#1F1F1F")
+            Some("#121314")
         );
 
         // Switch via configuration `workbench.colorTheme`
@@ -2679,7 +2696,7 @@ mod tests {
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Dark Modern");
+        assert_eq!(themes.current().name, "Dark 2026");
 
         // Enable autoDetectColorScheme: OS light -> preferredLightColorTheme.
         cfg.update(
@@ -2691,14 +2708,14 @@ mod tests {
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Light Modern");
+        assert_eq!(themes.current().name, "Light 2026");
         assert_eq!(themes.current().kind, ThemeKind::Light);
 
         // OS dark -> preferredDarkColorTheme.
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(true))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Dark Modern");
+        assert_eq!(themes.current().name, "Dark 2026");
         assert_eq!(themes.current().kind, ThemeKind::Dark);
     }
 
@@ -2885,6 +2902,8 @@ mod tests {
             ("Visual Studio Light", ThemeKind::Light, "#ffffff"),
             ("Default Dark+", ThemeKind::Dark, "#1e1e1e"),
             ("Default Light+", ThemeKind::Light, "#ffffff"),
+            ("Dark 2026", ThemeKind::Dark, "#121314"),
+            ("Light 2026", ThemeKind::Light, "#FFFFFF"),
             ("Default Dark Modern", ThemeKind::Dark, "#1F1F1F"),
             ("Default Light Modern", ThemeKind::Light, "#FFFFFF"),
             ("Monokai", ThemeKind::Dark, "#272822"),
@@ -2944,6 +2963,16 @@ mod tests {
                 .and_then(|r| r.foreground.as_deref()),
             Some("#AF00DB")
         );
+    }
+
+    #[test]
+    fn dark_2026_overrides_the_token_colors_it_inherits_from_dark_modern() {
+        let svc = ThemeService::new();
+        let theme = svc.get_theme("Dark 2026").unwrap();
+        let fg = |scopes: &[&str]| theme.match_token_scopes(scopes).foreground;
+        assert_eq!(fg(&["source.python", "string.quoted.double"]).as_deref(), Some("#A5D6FF"));
+        assert_eq!(fg(&["source.python", "entity.name.function"]).as_deref(), Some("#D2A8FF"));
+        assert_eq!(fg(&["source.python", "comment.line"]).as_deref(), Some("#8B949E"));
     }
 
     #[test]

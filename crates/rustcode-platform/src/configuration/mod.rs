@@ -204,16 +204,16 @@ impl ConfigurationService {
                     "enabled": true
                 },
                 "guides": {
-                    "bracketPairs": true
+                    "bracketPairs": false
                 },
                 "accessibilitySupport": "auto"
             },
             "workbench": {
-                "colorTheme": "Default Dark Modern",
+                "colorTheme": "Dark 2026",
                 "preferredHighContrastColorTheme": "Default High Contrast",
                 "preferredHighContrastLightColorTheme": "Default High Contrast Light",
-                "preferredDarkColorTheme": "Default Dark Modern",
-                "preferredLightColorTheme": "Default Light Modern",
+                "preferredDarkColorTheme": "Dark 2026",
+                "preferredLightColorTheme": "Light 2026",
                 "iconTheme": "vs-seti",
                 "startupEditor": "welcomePage",
                 "editor": {
@@ -221,6 +221,11 @@ impl ConfigurationService {
                     "labelFormat": "default"
                 },
                 "productIconTheme": "Default",
+                "experimental": {
+                    "modernUI": true,
+                    "modernUIUppercaseViewHeaders": false,
+                    "modernUIEditorTabStyle": "connected"
+                },
                 "sideBar": {
                     "location": "left"
                 },
@@ -239,7 +244,7 @@ impl ConfigurationService {
                     "**/.git": true,
                     "**/.svn": true,
                     "**/.hg": true,
-                    "**/CVS": true,
+                    "**/.jj": true,
                     "**/.DS_Store": true,
                     "**/Thumbs.db": true
                 },
@@ -292,6 +297,9 @@ impl ConfigurationService {
                 "autoCheckUpdates": true
             },
             "window": {
+                "density": {
+                    "layout": "default"
+                },
                 "titleBarStyle": "custom",
                 "title": "${activeEditorShort}${separator}${rootName}",
                 "titleSeparator": " - ",
@@ -306,7 +314,8 @@ impl ConfigurationService {
             "search": {
                 "exclude": {
                     "**/node_modules": true,
-                    "**/target": true
+                    "**/bower_components": true,
+                    "**/*.code-search": true
                 }
             }
         });
@@ -2198,7 +2207,7 @@ mod tests {
 
         assert_eq!(
             config.get::<String>("workbench.colorTheme"),
-            Some("Default Dark Modern".into())
+            Some("Dark 2026".into())
         );
         assert_eq!(
             config.get::<String>("workbench.iconTheme"),
@@ -2235,7 +2244,7 @@ mod tests {
 
         let search_excl = config.get_value("search.exclude").unwrap();
         assert_eq!(search_excl["**/node_modules"], json!(true));
-        assert_eq!(search_excl["**/target"], json!(true));
+        assert_eq!(search_excl["**/*.code-search"], json!(true));
     }
 
     #[test]
@@ -2361,7 +2370,7 @@ mod tests {
             "**/.git": true,
             "**/.svn": true,
             "**/.hg": true,
-            "**/CVS": true,
+            "**/.jj": true,
             "**/.DS_Store": true,
             "**/Thumbs.db": true,
             "**/*.log": true,
@@ -2371,7 +2380,8 @@ mod tests {
         });
         let expected_search = json!({
             "**/node_modules": true,
-            "**/target": true,
+            "**/bower_components": true,
+            "**/*.code-search": true,
             "**/*.log": true,
             ".DS_Store": true,
             "Thumbs.db": true,
@@ -2468,7 +2478,11 @@ mod tests {
         cfg_update.reset("search.exclude", ConfigurationTarget::User);
         assert_eq!(
             cfg_update.get_value("search.exclude"),
-            Some(json!({ "**/node_modules": true, "**/target": true }))
+            Some(json!({
+                "**/node_modules": true,
+                "**/bower_components": true,
+                "**/*.code-search": true
+            }))
         );
     }
 
@@ -2510,7 +2524,7 @@ mod tests {
         let cfg = ConfigurationService::new();
         let all = cfg.get_all();
         assert_eq!(all["editor"]["fontSize"], json!(14));
-        assert_eq!(all["workbench"]["colorTheme"], json!("Default Dark Modern"));
+        assert_eq!(all["workbench"]["colorTheme"], json!("Dark 2026"));
 
         cfg.load_user_settings(r#"{"editor.fontSize": 18}"#).unwrap();
         cfg.update("editor.tabSize", json!(2), ConfigurationTarget::Workspace)

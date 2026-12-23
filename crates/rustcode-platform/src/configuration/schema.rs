@@ -470,6 +470,22 @@ impl ConfigurationSchemaRegistry {
                 json!("bottom"),
                 json!("hidden"),
             ]),
+            SettingSchema::new("editor.showFoldingControls", SettingType::String)
+                .with_default(json!("mouseover"))
+                .with_enum(vec![json!("always"), json!("never"), json!("mouseover")]),
+            SettingSchema::new("workbench.experimental.modernUI", SettingType::Boolean)
+                .with_default(json!(true)),
+            SettingSchema::new(
+                "workbench.experimental.modernUIUppercaseViewHeaders",
+                SettingType::Boolean,
+            )
+            .with_default(json!(false)),
+            SettingSchema::new("workbench.experimental.modernUIEditorTabStyle", SettingType::String)
+                .with_default(json!("connected"))
+                .with_enum(vec![json!("connected"), json!("pill")]),
+            SettingSchema::new("window.density.layout", SettingType::String)
+                .with_default(json!("default"))
+                .with_enum(vec![json!("default"), json!("compact")]),
             SettingSchema::new("workbench.statusBar.visible", SettingType::Boolean)
                 .with_default(json!(true)),
             SettingSchema::new("workbench.editor.labelFormat", SettingType::String)

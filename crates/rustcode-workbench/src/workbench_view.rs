@@ -1846,7 +1846,8 @@ impl WorkbenchView {
             .view_placements
             .views_in(ViewLocation::SecondarySidebar)
             .into_iter()
-            .map(|e| (e.view_id.clone(), e.title.to_ascii_uppercase()))
+            // Title case, like the side bar and panel titles (`Outline`, not `OUTLINE`).
+            .map(|e| (e.view_id.clone(), e.title.clone()))
             .collect();
         let active_norm = ViewPlacementRegistry::normalize_view_id(
             &self.layout.active_secondary_sidebar_view,
@@ -1858,13 +1859,13 @@ impl WorkbenchView {
                 .entries()
                 .iter()
                 .find(|e| e.view_id == active_norm)
-                .map(|e| e.title.to_ascii_uppercase())
-                .unwrap_or_else(|| active_norm.to_ascii_uppercase());
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| active_norm.to_string());
             tabs.push((active_norm.to_string(), label));
         }
         if tabs.is_empty() {
-            tabs.push(("outline".to_string(), "OUTLINE".to_string()));
-            tabs.push(("hierarchy".to_string(), "HIERARCHY".to_string()));
+            tabs.push(("outline".to_string(), "Outline".to_string()));
+            tabs.push(("hierarchy".to_string(), "Hierarchy".to_string()));
         }
         tabs
     }

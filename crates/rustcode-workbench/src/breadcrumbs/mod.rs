@@ -1024,15 +1024,20 @@ impl View for BreadcrumbsBar {
                 );
 
                 if pos_idx + 1 < total && rect.max_x() + sep_w < bounds.max_x() {
-                    scene.push_text(
-                        GlyphRun::new(
-                            " > ".to_string(),
-                            Point::new(rect.max_x(), text_y),
-                            Rect::from_xywh(rect.max_x(), text_y, sep_w, font.line_height),
-                            theme.breadcrumb_fg,
-                            item_font_size,
-                        )
-                        .with_font_metrics(font),
+                    // VS Code separates crumbs with the `chevron-right` codicon.
+                    let sep_rect = Rect::from_xywh(rect.max_x(), text_y, sep_w, font.line_height);
+                    let chevron_w = measure_label_width("$(chevron-right)", font, font.font_size);
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        "$(chevron-right)",
+                        Point::new(rect.max_x() + ((sep_w - chevron_w) * 0.5).max(0.0), text_y),
+                        sep_rect,
+                        font,
+                        font.font_size,
+                        theme.breadcrumb_fg,
+                        false,
+                        false,
+                        false,
                     );
                 }
             }

@@ -4268,6 +4268,8 @@ impl View for FileExplorerView {
                 );
             }
 
+            // Text, chevrons and badges share one line box centred on the row.
+            let text_y = row_rect.min_y() + (row_rect.height() - font.line_height) * 0.5;
             let max_indent = (row_rect.width() - 48.0).max(0.0);
             let indent_offset = row_indent(row.depth).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
@@ -4310,7 +4312,7 @@ impl View for FileExplorerView {
                 let _ = push_label_glyph_runs(
                     scene,
                     chevron,
-                    Point::new(indent_x, row_rect.min_y()),
+                    Point::new(indent_x, text_y),
                     row_rect,
                     font,
                     font.font_size,
@@ -4330,7 +4332,7 @@ impl View for FileExplorerView {
                     let _ = push_label_glyph_runs(
                         scene,
                         chevron,
-                        Point::new(indent_x, row_rect.min_y()),
+                        Point::new(indent_x, text_y),
                         row_rect,
                         font,
                         font.font_size,
@@ -4381,7 +4383,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         badge.to_string(),
-                        Point::new(badge_x, row_rect.min_y()),
+                        Point::new(badge_x, text_y),
                         Rect::from_xywh(badge_x, row_rect.min_y(), 14.0, row_rect.height()),
                         git_color(status, theme),
                         font.font_size * 0.9,
@@ -4410,7 +4412,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         count_str,
-                        Point::new(dx, row_rect.min_y()),
+                        Point::new(dx, text_y),
                         Rect::from_xywh(dx, row_rect.min_y(), 18.0, row_rect.height()),
                         diag_color,
                         font.font_size * 0.85,
@@ -4425,7 +4427,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         sym_marker.to_string(),
-                        Point::new(sx, row_rect.min_y()),
+                        Point::new(sx, text_y),
                         Rect::from_xywh(sx, row_rect.min_y(), 18.0, row_rect.height()),
                         if row.is_broken_symlink {
                             theme.editor_error_foreground
@@ -4454,7 +4456,7 @@ impl View for FileExplorerView {
                 .min((row_rect.max_x() - label_x).max(0.0));
             let text_rect = Rect::from_xywh(
                 label_x,
-                row_rect.min_y(),
+                text_y,
                 label_w,
                 font.line_height.min(row_rect.height()),
             )
@@ -4462,7 +4464,7 @@ impl View for FileExplorerView {
             scene.push_finite_text(
                 GlyphRun::new(
                     display_name,
-                    Point::new(label_x, row_rect.min_y()),
+                    Point::new(label_x, text_y),
                     text_rect,
                     label_color,
                     font.font_size,
@@ -7062,6 +7064,25 @@ mod tests {
         view.render(bounds, &theme, &font, &mut scene);
         assert!(scene.quads().iter().any(|q| q.bounds.min_y() == row_rect.min_y()
             && q.background == Some(theme.list_hover_bg)));
+
+        // Icon and name share the row's centre: the icon's line box is the row, the name's
+        // line box is centred in it.
+        let label = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text == "app.py")
+            .cloned()
+            .expect("label");
+        let icon = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.font_family == "seti" && r.origin.y >= row_rect.min_y() - 0.5)
+            .cloned()
+            .expect("icon");
+        let centre = |r: &GlyphRun| r.origin.y + r.line_height.unwrap_or(0.0) * 0.5;
+        let row_centre = row_rect.min_y() + ROW_HEIGHT * 0.5;
+        assert!((centre(&label) - row_centre).abs() < 0.01);
+        assert!((centre(&icon) - row_centre).abs() < 0.01);
 
         let tool = layout.refresh_rect;
         let on_tool = Point::new(tool.min_x() + 5.0, tool.min_y() + 5.0);

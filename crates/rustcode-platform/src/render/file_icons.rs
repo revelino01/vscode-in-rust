@@ -14,8 +14,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Horizontal space taken by a file or folder icon, including the gap before the label.
-pub const FILE_ICON_ADVANCE: f32 = 20.0;
+/// Horizontal space taken by a file or folder icon, including the gap before the label
+/// (VS Code: a 16 px icon box plus 6 px padding).
+pub const FILE_ICON_ADVANCE: f32 = 22.0;
+
+/// Side of the square box a file or folder icon is drawn in (VS Code's `16px`).
+pub const FILE_ICON_BOX: f32 = 16.0;
 
 /// Maximum cached decoded PNG icons or raw SVG file buffers.
 const MAX_ASSET_CACHE_ENTRIES: usize = 256;
@@ -473,8 +477,9 @@ impl IconThemeRenderer {
                 .unwrap_or(SETI_FONT_FAMILY)
                 .to_string();
             let color = def.font_color.as_deref().and_then(Rgba::from_hex);
+            // `vs-seti` declares its font at 150% of the label size.
             let default_scale = if font_family.eq_ignore_ascii_case(SETI_FONT_FAMILY) {
-                1.3
+                1.5
             } else {
                 parse_font_size_scale(font_def.and_then(|f| f.size.as_deref()), 1.2)
             };
@@ -543,8 +548,9 @@ impl IconThemeRenderer {
             return 0.0;
         }
         let safe_row_h = row_height.max(1.0);
-        let icon_dim = (font_size * 1.25).clamp(12.0, safe_row_h.clamp(12.0, 24.0));
-        let iy = origin.y + ((safe_row_h - icon_dim) * 0.5).max(0.0);
+        // Image icons fill a 16 px box; the box is centred on the row's real pixel centre.
+        let icon_dim = FILE_ICON_BOX.min(safe_row_h.max(12.0));
+        let iy = origin.y + (safe_row_h - icon_dim) * 0.5;
 
         match icon {
             ResolvedIcon::FontGlyph {
@@ -557,16 +563,21 @@ impl IconThemeRenderer {
                 if !size.is_finite() || size <= 0.0 {
                     return 0.0;
                 }
-                let rect = Rect::from_xywh(origin.x, origin.y, FILE_ICON_ADVANCE, safe_row_h);
+                // The glyph's line box is the whole row, so its em box sits on the row's
+                // centre (not on the label's baseline), and its em box is centred on the
+                // 16 px icon box.
+                let gx = origin.x + (FILE_ICON_BOX - size) * 0.5;
+                let rect = Rect::from_xywh(gx, origin.y, size.max(FILE_ICON_ADVANCE), safe_row_h);
                 scene.push_finite_text(
                     GlyphRun::new(
                         glyph.to_string(),
-                        origin,
+                        Point::new(gx, origin.y),
                         rect,
                         color.unwrap_or(fallback),
                         size,
                     )
-                    .with_font_family(&font_family),
+                    .with_font_family(&font_family)
+                    .with_line_height(safe_row_h),
                 );
                 FILE_ICON_ADVANCE
             }
@@ -689,6 +700,35 @@ mod tests {
             writer.write_image_data(rgba).expect("png data");
         }
         buf
+    }
+
+    #[test]
+    fn test_file_icons_sit_in_a_16px_box_on_the_row_centre() {
+        let icons = FileIcons::default();
+        let mut scene = Scene::new();
+        let advance = icons.push(
+            &mut scene,
+            "app.py",
+            Point::new(40.0, 100.0),
+            22.0,
+            13.0,
+            Rgba::white(),
+        );
+        assert_eq!(advance, FILE_ICON_ADVANCE);
+        let run = scene.glyph_runs()[0].clone();
+        // vs-seti glyphs are 150% of the label size, with the row as their line box.
+        assert!((run.font_size - 19.5).abs() < 0.01);
+        assert_eq!(run.origin.y, 100.0);
+        assert_eq!(run.line_height, Some(22.0));
+        let em_centre_x = run.origin.x + run.font_size * 0.5;
+        assert!((em_centre_x - (40.0 + FILE_ICON_BOX * 0.5)).abs() < 0.01);
+
+        let minimal = FileIcons::for_theme(Some("vs-minimal"), false);
+        let mut img_scene = Scene::new();
+        minimal.push(&mut img_scene, "app.py", Point::new(0.0, 100.0), 22.0, 13.0, Rgba::white());
+        let img = img_scene.images()[0];
+        assert_eq!((img.bounds.width(), img.bounds.height()), (16.0, 16.0));
+        assert_eq!(img.bounds.min_y(), 103.0);
     }
 
     #[test]

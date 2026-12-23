@@ -40,7 +40,7 @@ pub use font::{
 };
 pub use file_icons::{
     decode_png_bytes, load_png_cached, FileIcons, IconThemeRenderer, ResolvedIcon,
-    FILE_ICON_ADVANCE,
+    FILE_ICON_ADVANCE, FILE_ICON_BOX,
 };
 pub use geometry::{Corners, Edges, Point, Rect, Size, Transform2D};
 pub use markdown::{

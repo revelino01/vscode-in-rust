@@ -929,6 +929,18 @@ fn resolve_safe_relative_image_path(base_dir: &Path, src: &str) -> Option<PathBu
     Some(base_dir.join(rel))
 }
 
+/// Where a click on an image that can't be drawn goes: a web address as it is, or the image
+/// file under `base_dir`. `None` when it leads nowhere (a data URI, a missing file).
+fn image_link_target(src: &str, base_dir: Option<&Path>) -> Option<String> {
+    let trimmed = src.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    let path = resolve_safe_relative_image_path(base_dir?, trimmed)?;
+    path.is_file().then(|| crate::path_to_file_uri(&path))
+}
+
 fn resolve_markdown_image(
     src: &str,
     max_w: f32,
@@ -1658,19 +1670,23 @@ fn wrap_inlines(
                     cur_w += draw_w + 3.0;
                     cur_h = cur_h.max(draw_h);
                 } else {
-                    let fallback = if alt.is_empty() {
-                        "[image]".to_string()
-                    } else {
-                        format!("[{alt}]")
+                    // An image that can't be drawn (a web address, or a format not decoded
+                    // here) shows its alt text as a link that opens it.
+                    let link = image_link_target(src, base_dir);
+                    let fallback = match (&link, alt.is_empty()) {
+                        (Some(_), true) => "image".to_string(),
+                        (Some(_), false) => alt.clone(),
+                        (None, true) => "[image]".to_string(),
+                        (None, false) => format!("[{alt}]"),
                     };
                     push_text_token(
                         &fallback,
                         InlineStyle {
-                            italic: true,
+                            italic: link.is_none(),
                             ..Default::default()
                         },
                         false,
-                        None,
+                        link.as_deref(),
                         None,
                         &mut lines,
                         &mut cur_atoms,
@@ -2388,6 +2404,38 @@ impl<'a> RenderCtx<'a> {
                             ));
                         }
                         y += draw_h + 8.0;
+                    } else if let Some(url) = image_link_target(src, self.base_dir) {
+                        // An image that can't be drawn here: its alt text links to it.
+                        let label = if alt.is_empty() {
+                            src.trim().to_string()
+                        } else {
+                            alt.clone()
+                        };
+                        if self.visible(y, base_lh) {
+                            let w = self.font.text_width_sized(&label, base_fs).min(width);
+                            let rect = Rect::from_xywh(x, y, w, base_lh);
+                            let hovered = self.hovered_point.is_some_and(|p| rect.contains(p));
+                            let fg = if hovered {
+                                self.hovered_link = Some(url.clone());
+                                self.theme.interactive.text_link_active_fg
+                            } else {
+                                self.theme.chrome.link_fg
+                            };
+                            let clipped = rect.clamp_to_bounds(self.bounds);
+                            if clipped.is_finite_positive() {
+                                self.link_hits.push(MarkdownLinkHit {
+                                    rect: clipped,
+                                    url,
+                                    label: label.clone(),
+                                });
+                            }
+                            scene.push_finite_text(
+                                GlyphRun::new(label, Point::new(x, y), rect, fg, base_fs)
+                                    .with_font_metrics(self.font)
+                                    .with_style(false, false, true),
+                            );
+                        }
+                        y += base_lh + 6.0;
                     } else {
                         let label = if alt.is_empty() {
                             format!("[image: {src}]")
@@ -2741,5 +2789,29 @@ pub fn answer() -> i32 {
             &mut scene,
         );
         assert_eq!(scene.images().len(), 1);
+    }
+
+    #[test]
+    fn images_that_cannot_be_drawn_link_to_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("demo.gif"), b"GIF89a").unwrap();
+        let md = "![Screenshot](https://example.com/shot.png)\n\nSee ![Demo](demo.gif) here.\n\n![Missing](nothere.gif)\n";
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        let opts = MarkdownRenderOptions {
+            base_dir: Some(tmp.path()),
+            ..Default::default()
+        };
+        let mut scene = Scene::new();
+        let res = render_markdown(md, bounds, &theme, &font, &opts, &mut scene);
+        let urls: Vec<&str> = res.link_hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls[0], "https://example.com/shot.png");
+        assert_eq!(urls[1], crate::path_to_file_uri(&tmp.path().join("demo.gif")));
+        assert_eq!(urls.len(), 2, "a missing file links nowhere: {urls:?}");
+        let runs = scene.glyph_runs();
+        assert!(runs.iter().any(|r| r.text == "Screenshot" && r.underline));
+        assert!(!runs.iter().any(|r| r.text.contains("[Screenshot]")));
+        assert!(runs.iter().any(|r| r.text.contains("[Missing]")));
     }
 }

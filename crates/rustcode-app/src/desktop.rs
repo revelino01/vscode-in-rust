@@ -4799,6 +4799,15 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     None => due,
                 });
             }
+            // Scrollbar sliders fading out: repaint at about 60 fps until they are gone.
+            if win.window.view.is_animating(now) {
+                win.damage.mark_damaged();
+                let due = now + Duration::from_millis(16);
+                earliest_caret_blink = Some(match earliest_caret_blink {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
+            }
         }
 
         // 5. Issue at most one OS redraw request per damaged, presentable window (main + auxiliary).

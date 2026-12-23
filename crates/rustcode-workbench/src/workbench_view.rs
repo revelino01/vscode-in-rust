@@ -1778,7 +1778,7 @@ impl WorkbenchView {
         self.effective_font_metrics(self.terminal_font_metrics.as_ref().unwrap_or(fallback))
     }
 
-    fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
+    pub(crate) fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
         self.layout
             .compute_sashes_with_banner(bounds, self.active_banner_height())
             .into_iter()
@@ -1878,9 +1878,10 @@ impl WorkbenchView {
             .into_iter()
             .map(|e| {
                 let label = if e.view_id == "problems" {
-                    format!("PROBLEMS {}", self.problems_panel.total_count())
+                    format!("Problems {}", self.problems_panel.total_count())
                 } else {
-                    e.title.to_ascii_uppercase()
+                    // Title case, like current VS Code (`Terminal`, not `TERMINAL`).
+                    e.title.clone()
                 };
                 (e.view_id.clone(), label)
             })
@@ -1899,22 +1900,22 @@ impl WorkbenchView {
             }
         };
         if !placed.iter().any(|(id, _)| id == "test_results") {
-            placed.push(("test_results".to_string(), "TEST RESULTS".to_string()));
+            placed.push(("test_results".to_string(), "Test Results".to_string()));
         }
         placed.sort_by_key(|(id, _)| priority(id));
 
         let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
         if !active_norm.is_empty() && !placed.iter().any(|(id, _)| id == active_norm) {
             let label = if active_norm == "problems" {
-                format!("PROBLEMS {}", self.problems_panel.total_count())
+                format!("Problems {}", self.problems_panel.total_count())
             } else {
                 self.layout
                     .view_placements
                     .entries()
                     .iter()
                     .find(|e| e.view_id == active_norm)
-                    .map(|e| e.title.to_ascii_uppercase())
-                    .unwrap_or_else(|| active_norm.to_ascii_uppercase())
+                    .map(|e| e.title.clone())
+                    .unwrap_or_else(|| active_norm.to_string())
             };
             placed.push((active_norm.to_string(), label));
         }
@@ -2597,7 +2598,7 @@ impl WorkbenchView {
         &self,
         group_id: usize,
         group_rect: Rect,
-        ui_font: &FontMetrics,
+        _ui_font: &FontMetrics,
         pos: Point,
     ) -> bool {
         const TITLE_ACTIONS_W: f32 = 58.0;
@@ -2615,17 +2616,6 @@ impl WorkbenchView {
             .is_some_and(|r| r.contains(pos))
         {
             return true;
-        }
-        if let Some((left_btn, right_btn)) = self
-            .editor_area
-            .tab_scroll_button_rects(group_id, group_rect, ui_font)
-        {
-            if left_btn.contains(pos) || right_btn.contains(pos) {
-                return true;
-            }
-            if !self.editor_area.wrap_tabs && pos.x >= left_btn.min_x() {
-                return true;
-            }
         }
         let reserved_w = if group.is_locked {
             TITLE_ACTIONS_W + LOCK_BADGE_W
@@ -3607,11 +3597,11 @@ impl WorkbenchView {
                 Rect::from_xywh(regions.panel.min_x(), regions.panel.min_y(), regions.panel.width(), tab_h),
             );
             for (idx, (id, label)) in [
-                ("problems", "PROBLEMS"),
-                ("output", "OUTPUT"),
-                ("debug_console", "DEBUG CONSOLE"),
-                ("terminal", "TERMINAL"),
-                ("ports", "PORTS"),
+                ("problems", "Problems"),
+                ("output", "Output"),
+                ("debug_console", "Debug Console"),
+                ("terminal", "Terminal"),
+                ("ports", "Ports"),
             ]
             .iter()
             .enumerate()
@@ -4455,14 +4445,12 @@ impl View for WorkbenchView {
             );
         }
 
-        // 6c. Draggable Workbench Sashes highlight
+        // 6c. Workbench sashes: invisible 4 px drag areas over the parts' 1 px borders, shown
+        // in `sash.hoverBorder` only while hovered or dragged.
         for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
-            let color = if self.active_sash == Some(sash_kind) {
-                theme.sash_hover
-            } else {
-                theme.panel_border
-            };
-            scene.push_finite_quad(Quad::new(sash_rect).with_background(color));
+            if self.active_sash == Some(sash_kind) || self.pointer_hover.sash == Some(sash_kind) {
+                scene.push_finite_quad(Quad::new(sash_rect).with_background(theme.sash_hover));
+            }
         }
 
         // 6d. High Contrast focus outline on active workbench region when configured
@@ -4493,8 +4481,7 @@ impl View for WorkbenchView {
         // 7. Command Palette modal overlay
         if self.is_command_palette_open {
             if let Some(palette) = &self.command_palette {
-                // Dim backdrop
-                scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
+                // No backdrop: VS Code's quick input floats over the undimmed window.
                 palette.render(regions.command_palette, theme, ui_font, scene);
             }
         }
@@ -5718,7 +5705,7 @@ mod tests {
         wb.render(bounds, &theme, &font, &mut scene);
 
         assert!(!scene.quads().is_empty());
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
     }
 
     #[test]
@@ -5814,7 +5801,7 @@ mod tests {
 
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("PROBLEMS 1"));
+        assert!(scene.contains_text("Problems 1"));
         assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
@@ -5925,15 +5912,15 @@ mod tests {
         // 2. Render -> EXTENSIONS rendered, NOT EXPLORER
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("EXTENSIONS"));
-        assert!(!scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Extensions"));
+        assert!(!scene.contains_text("Explorer"));
 
         // 3. Also test "workbench.view.extensions" alias
         wb.layout.active_sidebar_view = "workbench.view.extensions".to_string();
         let mut scene_alias = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene_alias);
-        assert!(scene_alias.contains_text("EXTENSIONS"));
-        assert!(!scene_alias.contains_text("EXPLORER"));
+        assert!(scene_alias.contains_text("Extensions"));
+        assert!(!scene_alias.contains_text("Explorer"));
 
         // 4. Click search box in sidebar -> focuses extensions_view search
         let search_rect = wb
@@ -6741,7 +6728,7 @@ mod tests {
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("TESTING"));
+        assert!(scene.contains_text("Testing"));
         assert!(scene.contains_text("demo_test"));
 
         // Clicking test item opens file in editor_area and emits OpenFile
@@ -7255,13 +7242,13 @@ mod tests {
         let expected_size = ui_font.font_size * 0.85;
 
         for (view_id, expected_title) in [
-            ("explorer", "EXPLORER"),
-            ("search", "SEARCH"),
-            ("scm", "SOURCE CONTROL"),
-            ("debug", "RUN AND DEBUG"),
-            ("extensions", "EXTENSIONS"),
-            ("testing", "TESTING"),
-            ("remote", "REMOTE EXPLORER"),
+            ("explorer", "Explorer"),
+            ("search", "Search"),
+            ("scm", "Source Control"),
+            ("debug", "Run and Debug"),
+            ("extensions", "Extensions"),
+            ("testing", "Testing"),
+            ("remote", "Remote Explorer"),
         ] {
             wb.layout.set_sidebar_view(view_id);
             let mut scene = Scene::new();
@@ -7595,19 +7582,12 @@ mod tests {
         let lock_pt = Point::new(lock_rect.min_x() + 4.0, lock_rect.min_y() + 8.0);
         assert!(wb.hit_test_tab_at(eff_editor_rect, lock_pt).is_none());
 
-        let (left_btn, right_btn) = wb
+        // Overflowing tabs get a thin scrollbar under the strip instead of arrow buttons.
+        let (track, _) = wb
             .editor_area
-            .tab_scroll_button_rects(gid, eff_editor_rect, &ui_font)
-            .expect("overflow tab scroll buttons");
-        let left_pt = Point::new(left_btn.min_x() + 4.0, left_btn.min_y() + 8.0);
-        let right_pt = Point::new(right_btn.min_x() + 4.0, right_btn.min_y() + 8.0);
-        assert!(wb.hit_test_tab_at(eff_editor_rect, left_pt).is_none());
-        assert!(wb.hit_test_tab_at(eff_editor_rect, right_pt).is_none());
-        wb.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(left_pt, MouseButton::Right)),
-            bounds,
-        );
-        assert!(!wb.context_menu.is_open);
+            .tab_scrollbar_rects(gid, eff_editor_rect, &ui_font)
+            .expect("overflow tab scrollbar");
+        assert!(track.max_x() <= lock_rect.min_x());
     }
 
     #[test]

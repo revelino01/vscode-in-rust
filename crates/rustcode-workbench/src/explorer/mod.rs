@@ -3408,11 +3408,9 @@ impl FileExplorerView {
             ));
         }
 
-        if self.show_timeline
-            && (self.timeline.file_path.is_some()
-                || !self.timeline.commits.is_empty()
-                || !self.timeline.local_history.is_empty())
-        {
+        // Like Outline, the Timeline pane stays in place when the active editor has no file
+        // (e.g. Settings), so the side bar layout does not jump.
+        if self.show_timeline {
             let flat_items = if self.timeline.collapsed {
                 Vec::new()
             } else {
@@ -3462,11 +3460,16 @@ impl FileExplorerView {
                     }
                 }
                 if entries.is_empty() {
+                    let label = if self.timeline.file_path.is_some() {
+                        "No commits yet"
+                    } else {
+                        "The active editor cannot provide timeline information."
+                    };
                     entries.push((
                         ContributedTreeNode {
                             node_id: "__empty__".to_string(),
                             rpc_element_id: "__empty__".to_string(),
-                            label: "No commits yet".to_string(),
+                            label: label.to_string(),
                             description: None,
                             tooltip: None,
                             collapsible_state: TreeItemCollapsibleState::None,
@@ -4103,7 +4106,7 @@ impl View for FileExplorerView {
 
         let layout = self.compute_layout(bounds, font);
 
-        // Header ("EXPLORER" + "+F" + "+D")
+        // Header ("Explorer" + "+F" + "+D")
         if layout.header_rect.width() > 0.0 && layout.header_rect.height() > 0.0 {
             let title_x = (layout.header_rect.min_x() + 12.0).min(layout.header_rect.max_x());
             let title_y = layout.header_rect.min_y()
@@ -4119,7 +4122,7 @@ impl View for FileExplorerView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        self.localizer.t("explorer.title", "EXPLORER").to_uppercase(),
+                        self.localizer.t("explorer.title", "Explorer"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
@@ -5879,7 +5882,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("main.rs"));
 
         // Click row 2 (main.rs) -> OpenFile action
@@ -6382,6 +6385,19 @@ mod tests {
         assert!(sub_a.exists());
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    /// Hand-test note P10: the Timeline pane stays while the active editor has no file
+    /// (Settings), so the side bar does not jump.
+    #[test]
+    fn timeline_section_stays_without_a_file() {
+        let mut view = FileExplorerView::default();
+        view.set_timeline(None, Vec::new());
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(Rect::from_xywh(0.0, 0.0, 300.0, 700.0), &theme, &font, &mut scene);
+        assert!(scene.contains_text("TIMELINE"));
     }
 
     #[test]
@@ -7897,7 +7913,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("OPEN EDITORS"));
         assert!(!scene.contains_text("Open Editors"));
         assert!(scene.contains_text("VSCODE-IN-RUST"));

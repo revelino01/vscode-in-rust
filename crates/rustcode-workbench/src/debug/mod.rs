@@ -33,7 +33,7 @@ use rustcode_ext_host::debug::{ExtDebugBreakpoint, ExtDebugSessionState};
 use rustcode_ext_host::manifest::DebuggerContribution;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
     InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View,
     WorkbenchThemeStyles,
 };
@@ -414,7 +414,7 @@ impl View for DebugToolbarView {
 
         let buttons = [
             (
-                if self.is_paused { "▶" } else { "⏸" },
+                if self.is_paused { "$(debug-continue)" } else { "$(debug-pause)" },
                 if self.is_paused {
                     DebugToolbarAction::Continue
                 } else {
@@ -422,11 +422,11 @@ impl View for DebugToolbarView {
                 },
                 theme.editor_info_foreground,
             ),
-            ("⤵", DebugToolbarAction::StepOver, theme.editor_foreground),
-            ("⤓", DebugToolbarAction::StepInto, theme.editor_foreground),
-            ("⤒", DebugToolbarAction::StepOut, theme.editor_foreground),
-            ("↻", DebugToolbarAction::Restart, theme.editor_warning_foreground),
-            ("⏹", DebugToolbarAction::Stop, theme.editor_error_foreground),
+            ("$(debug-step-over)", DebugToolbarAction::StepOver, theme.editor_info_foreground),
+            ("$(debug-step-into)", DebugToolbarAction::StepInto, theme.editor_info_foreground),
+            ("$(debug-step-out)", DebugToolbarAction::StepOut, theme.editor_info_foreground),
+            ("$(debug-restart)", DebugToolbarAction::Restart, theme.git.added),
+            ("$(debug-stop)", DebugToolbarAction::Stop, theme.editor_error_foreground),
         ];
 
         let slot_w = bounds.width() / buttons.len() as f32;
@@ -437,20 +437,7 @@ impl View for DebugToolbarView {
             let slot_rect = Rect::from_xywh(slot_x, bounds.min_y(), slot_w, bounds.height());
             targets.push((slot_rect, action.clone()));
 
-            let text_w = font.text_width(label);
-            let text_x = slot_x + (slot_w - text_w) / 2.0;
-            let text_y = bounds.min_y() + (bounds.height() - font.line_height) / 2.0;
-
-            scene.push_text(
-                GlyphRun::new(
-                    label.to_string(),
-                    Point::new(text_x, text_y),
-                    Rect::from_xywh(text_x, text_y, text_w, font.line_height),
-                    *color,
-                    font.font_size * 0.9,
-                )
-                .with_font_metrics(font),
-            );
+            crate::hover::push_centered_codicon(scene, label, slot_rect, 16.0, *color, font);
         }
 
         *self.button_bounds.write() = targets;
@@ -1592,6 +1579,11 @@ fn push_debug_centered_glyph(
     if !rect.is_finite_positive() {
         return;
     }
+    // Run and Debug draws VS Code's codicons, not text stand-ins.
+    if let Some(icon) = debug_glyph_codicon(glyph) {
+        crate::hover::push_centered_codicon(scene, icon, rect, 16.0, color, font);
+        return;
+    }
     let w = font.text_width_sized(glyph, font_size);
     let x = rect.min_x() + ((rect.width() - w) * 0.5).max(0.0);
     scene.push_finite_text(
@@ -1599,6 +1591,21 @@ fn push_debug_centered_glyph(
             .with_font_metrics(font)
             .with_line_height(rect.height()),
     );
+}
+
+/// Codicon for a Run and Debug action glyph (`$(name)` labels pass through).
+fn debug_glyph_codicon(glyph: &str) -> Option<&str> {
+    Some(match glyph {
+        g if g.starts_with("$(") => g,
+        "×" => "$(close)",
+        "✎" => "$(edit)",
+        "+" => "$(add)",
+        "↻" => "$(debug-restart-frame)",
+        "▶" => "$(debug-continue)",
+        "⏸" => "$(debug-pause)",
+        "◉" | "○" => "$(activate-breakpoints)",
+        _ => return None,
+    })
 }
 
 fn render_debug_section_header(
@@ -1754,7 +1761,7 @@ impl View for DebugSidebarView {
         let header_h = 28.0;
 
         let header_title = if let Some(ref cname) = self.active_compound_name {
-            format!("RUN AND DEBUG: [Compound] {cname} ▾")
+            format!("Run and Debug: [Compound] {cname} ▾")
         } else {
             match self.active_launch_configuration() {
                 // The ▾ shows the title is the launch configuration dropdown.
@@ -1762,11 +1769,11 @@ impl View for DebugSidebarView {
                     "{} ▾",
                     self.localizer.localize(
                         "debug.titleConfig",
-                        "RUN AND DEBUG: {0}",
+                        "Run and Debug: {0}",
                         &[cfg.name.as_str()],
                     )
                 ),
-                None => self.localizer.t("debug.title", "RUN AND DEBUG"),
+                None => self.localizer.t("debug.title", "Run and Debug"),
             }
         };
         let dropdown_btn = Rect::from_xywh(
@@ -1805,22 +1812,14 @@ impl View for DebugSidebarView {
                 config_index: self.active_launch_config_index,
             },
         ));
-        let start_icon_sz = (font.font_size * 0.95).max(11.0);
-        let start_icon_w = measure_label_width("$(play)", font, start_icon_sz);
-        let _ = push_label_glyph_runs(
+        // VS Code's green debug-start icon (debugIcon.startForeground).
+        crate::hover::push_centered_codicon(
             scene,
-            "$(play)",
-            Point::new(
-                start_btn_rect.min_x() + ((start_btn_rect.width() - start_icon_w) * 0.5).max(0.0),
-                start_btn_rect.min_y() + ((start_btn_rect.height() - font.line_height) * 0.5).max(0.0),
-            ),
+            "$(debug-start)",
             start_btn_rect,
+            16.0,
+            theme.git.added,
             font,
-            start_icon_sz,
-            theme.editor_info_foreground,
-            false,
-            false,
-            false,
         );
 
         let body_top = bounds.min_y() + header_h;
@@ -2363,7 +2362,7 @@ impl View for DebugSidebarView {
         );
         let clear_bp_btn = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 3.0, 18.0, 18.0);
         ui_targets.push((clear_bp_btn, SidebarUiTarget::RemoveAllBreakpoints));
-        push_debug_centered_glyph(scene, "×", clear_bp_btn, theme.editor_error_foreground, font, font.font_size * 0.88);
+        push_debug_centered_glyph(scene, "$(close-all)", clear_bp_btn, theme.sidebar_header_fg, font, font.font_size * 0.88);
         cur_y += section_h;
 
         if !self.breakpoints_collapsed {
@@ -3314,7 +3313,7 @@ mod tests {
         sidebar.render(bounds, &theme, &font, &mut scene);
         assert!(!scene.contains_text("create a launch.json file."));
         // The title doubles as the launch configuration dropdown.
-        assert!(scene.contains_text("RUN AND DEBUG: Launch ▾"));
+        assert!(scene.contains_text("Run and Debug: Launch ▾"));
     }
 
     #[test]
@@ -4491,8 +4490,16 @@ mod tests {
         // At scroll_top = 0, source breakpoint edit/delete glyphs are rendered
         let mut scene0 = Scene::new();
         sidebar.render(bounds, &theme, &font, &mut scene0);
-        assert!(scene0.contains_text("✎"));
-        assert!(scene0.contains_text("×"));
+        let has_icon = |scene: &Scene, name: &str| {
+            let glyph = rustcode_platform::render::codicon(name).unwrap().to_string();
+            scene.glyph_runs().iter().any(|r| r.text == glyph)
+        };
+        assert!(has_icon(&scene0, "edit"));
+        assert!(has_icon(&scene0, "close"));
+        // Breakpoints title actions use codicons, not a red text "x".
+        assert!(has_icon(&scene0, "close-all"));
+        assert!(has_icon(&scene0, "activate-breakpoints"));
+        assert!(!scene0.contains_text("×"));
 
         // Compute where WATCH header originally sits and scroll it directly behind the header bar
         let watch_y = sidebar

@@ -9934,6 +9934,12 @@ impl WorkbenchWindow {
         if let Some(prob_act) = self.view.problems_panel.last_action.take() {
             self.handle_problems_action(prob_act);
         }
+        // Settings gear menu: Copy Setting ID / Copy Setting as JSON.
+        for settings_view in self.view.editor_area.settings_views.values_mut() {
+            if let Some(text) = settings_view.pending_clipboard_text.take() {
+                let _ = self.clipboard_backend.write_text(&text);
+            }
+        }
         if let Some(ext_act) = self.view.explorer.last_extended_action.take() {
             self.handle_explorer_extended_action(ext_act);
         }
@@ -15869,8 +15875,8 @@ mod tests {
 
         let mut surface = MockRenderSurface::new(1024.0, 768.0);
         let scene = window.render(&mut surface);
-        assert!(scene.contains_text("EXTENSIONS"));
-        assert!(!scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Extensions"));
+        assert!(!scene.contains_text("Explorer"));
 
         // showInstalledExtensions opens installed section and clears search query + live results
         window.view.extensions_view.search_query = "stale".to_string();
@@ -16959,7 +16965,7 @@ mod tests {
         window.sync_test_manager();
         assert_eq!(window.view.activity_bar.model.items[5].badge, Some(1));
         let test_scene = window.render(&mut surface);
-        assert!(test_scene.contains_text("TESTING"));
+        assert!(test_scene.contains_text("Testing"));
         assert!(test_scene.contains_text("18ms"));
         assert!(test_scene.contains_text("boom"));
 

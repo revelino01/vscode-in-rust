@@ -299,7 +299,7 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     assert_eq!(window.view.layout.active_panel_tab, "problems");
 
     let panel_scene = window.render(&mut surface);
-    assert!(panel_scene.contains_text("PROBLEMS 2"));
+    assert!(panel_scene.contains_text("Problems 2"));
     assert!(panel_scene.contains_text("calc.rs"));
     assert!(!panel_scene.contains_text("src/calc.rs"));
     assert!(panel_scene.contains_text("[Error]"));
@@ -1102,14 +1102,14 @@ async fn test_end_to_end_extensions_marketplace_sidebar_ui() {
 
     // 3. Render -> verifies EXTENSIONS rendered, NOT EXPLORER
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("EXTENSIONS"));
-    assert!(!scene.contains_text("EXPLORER"));
+    assert!(scene.contains_text("Extensions"));
+    assert!(!scene.contains_text("Explorer"));
 
     // Verify "workbench.view.extensions" alias also renders EXTENSIONS, NOT EXPLORER
     window.view.layout.active_sidebar_view = "workbench.view.extensions".to_string();
     let scene_alias = window.render(&mut surface);
-    assert!(scene_alias.contains_text("EXTENSIONS"));
-    assert!(!scene_alias.contains_text("EXPLORER"));
+    assert!(scene_alias.contains_text("Extensions"));
+    assert!(!scene_alias.contains_text("Explorer"));
 
     // 4. Focus search input, type "e2e", press Enter
     let search_rect = window
@@ -1351,7 +1351,7 @@ fn test_end_to_end_extensions_sidebar_in_accessibility_tree() {
         EventResult::Consumed
     );
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("EXTENSIONS"));
+    assert!(scene.contains_text("Extensions"));
 
     let tree = window.accessibility_tree(bounds);
     let sidebar = tree
@@ -1486,7 +1486,8 @@ fn test_end_to_end_interactive_terminal_panel_and_commands() {
         2
     );
 
-    // Switch back to first tab by clicking its tab rect
+    // Switch back to first tab by clicking its row in the terminal tabs list (terminals are
+    // listed once, on the right, like VS Code)
     let _ = window.render(&mut surface);
     let first_tab_rect = window
         .view
@@ -1494,7 +1495,12 @@ fn test_end_to_end_interactive_terminal_panel_and_commands() {
         .click_targets
         .read()
         .iter()
-        .find(|(_, t)| *t == rustcode_workbench::TerminalClickTarget::SelectTab(0))
+        .find(|(_, t)| {
+            matches!(
+                t,
+                rustcode_workbench::TerminalClickTarget::SidebarSelectTerminal { tab_index: 0, .. }
+            )
+        })
         .unwrap()
         .0;
     let tab0_pt = Point::new(

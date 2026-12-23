@@ -61,6 +61,16 @@ pub fn resolve_terminal_badge_color(color: &str, theme: &WorkbenchThemeStyles) -
     }
 }
 
+/// Codicon label (`$(name)`) for a terminal icon id, as VS Code draws it in the tabs list and
+/// toolbar. Unknown ids fall back to `$(terminal)`.
+pub fn icon_codicon_label(icon: Option<&str>) -> String {
+    let name = icon
+        .map(|id| id.trim().trim_start_matches("$(").trim_end_matches(')'))
+        .filter(|id| rustcode_platform::render::codicon(id).is_some())
+        .unwrap_or("terminal");
+    format!("$({name})")
+}
+
 /// Convert the short glyph label for a terminal icon id.
 pub fn icon_short_glyph(icon: Option<&str>) -> &'static str {
     let Some(id) = icon else {

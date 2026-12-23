@@ -167,6 +167,15 @@ pub enum ScmTreeRow {
     },
 }
 
+/// Which resource group a Source Control file row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScmRowSection {
+    Merge,
+    Staged,
+    Changes,
+    Untracked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScmClickTarget {
     InitializeRepositoryButton,
@@ -277,6 +286,10 @@ pub struct ScmView {
     upstream_remote_name: Option<String>,
     input_state: RwLock<CommitInputState>,
     click_targets: RwLock<Vec<(Rect, ScmClickTarget)>>,
+    /// The file row last clicked (section and path): it stays selected and keeps its actions.
+    pub selected_row: Option<(ScmRowSection, PathBuf)>,
+    /// Rect of the selected row in the last frame, so its inline actions stay visible.
+    selected_row_rect: RwLock<Option<Rect>>,
     /// The file row, group header, or folder last right-clicked for SCM context-menu commands.
     context_target: Option<ScmContextHit>,
     last_tree_rect: RwLock<Rect>,
@@ -355,6 +368,8 @@ impl ScmView {
             upstream_remote_name: None,
             input_state: RwLock::new(CommitInputState::default()),
             click_targets: RwLock::new(Vec::new()),
+            selected_row: None,
+            selected_row_rect: RwLock::new(None),
             context_target: None,
             last_tree_rect: RwLock::new(Rect::zero()),
             last_tree_content_height: RwLock::new(0.0),
@@ -2221,6 +2236,7 @@ impl View for ScmView {
             return;
         }
         let mut targets = Vec::new();
+        *self.selected_row_rect.write() = None;
 
         // 1. Sidebar Background & Border
         scene.push_quad(
@@ -2237,11 +2253,11 @@ impl View for ScmView {
             match self.branch_name() {
                 Some(branch) => self
                     .localizer
-                    .localize("scm.titleBranch", "SOURCE CONTROL: {0}", &[branch]),
-                None => self.localizer.t("scm.title", "SOURCE CONTROL"),
+                    .localize("scm.titleBranch", "Source Control: {0}", &[branch]),
+                None => self.localizer.t("scm.title", "Source Control"),
             }
         } else {
-            self.localizer.t("scm.title", "SOURCE CONTROL")
+            self.localizer.t("scm.title", "Source Control")
         };
 
         let title_right_reserve = if is_active { 120.0 } else { 16.0 };
@@ -2832,7 +2848,7 @@ impl View for ScmView {
                             && row_rect.min_y() <= tree_rect.max_y()
                         {
                             push_tree_target(&mut targets, row_rect, ScmClickTarget::RowMerge(idx));
-                            self.push_row_hover(scene, row_rect, theme);
+                            self.push_row_hover(scene, row_rect, &ScmClickTarget::RowMerge(idx), theme);
                             let btn_stage =
                                 Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(&mut targets, btn_stage, ScmClickTarget::StageItem(idx));
@@ -2867,7 +2883,7 @@ impl View for ScmView {
                                 && row_rect.min_y() <= tree_rect.max_y()
                             {
                                 push_tree_target(&mut targets, row_rect, ScmClickTarget::RowStaged(idx));
-                                self.push_row_hover(scene, row_rect, theme);
+                                self.push_row_hover(scene, row_rect, &ScmClickTarget::RowStaged(idx), theme);
                                 let btn_unstage =
                                     Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                                 push_tree_target(
@@ -2921,7 +2937,7 @@ impl View for ScmView {
                                             row_rect,
                                             ScmClickTarget::RowStaged(entry_index),
                                         );
-                                        self.push_row_hover(scene, row_rect, theme);
+                                        self.push_row_hover(scene, row_rect, &ScmClickTarget::RowStaged(entry_index), theme);
                                         let btn_unstage = Rect::from_xywh(
                                             bounds.max_x() - 24.0,
                                             y + 2.0,
@@ -2981,7 +2997,7 @@ impl View for ScmView {
                                     row_rect,
                                     ScmClickTarget::RowChanges(idx),
                                 );
-                                self.push_row_hover(scene, row_rect, theme);
+                                self.push_row_hover(scene, row_rect, &ScmClickTarget::RowChanges(idx), theme);
                                 let btn_stage =
                                     Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
                                 push_tree_target(
@@ -3053,7 +3069,7 @@ impl View for ScmView {
                                             row_rect,
                                             ScmClickTarget::RowChanges(entry_index),
                                         );
-                                        self.push_row_hover(scene, row_rect, theme);
+                                        self.push_row_hover(scene, row_rect, &ScmClickTarget::RowChanges(entry_index), theme);
                                         let btn_stage = Rect::from_xywh(
                                             bounds.max_x() - 44.0,
                                             y + 2.0,
@@ -3125,7 +3141,7 @@ impl View for ScmView {
                         if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y()
                         {
                             push_tree_target(&mut targets, row_rect, ScmClickTarget::RowUntracked(idx));
-                            self.push_row_hover(scene, row_rect, theme);
+                            self.push_row_hover(scene, row_rect, &ScmClickTarget::RowUntracked(idx), theme);
                             let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(
                                 &mut targets,
@@ -3546,6 +3562,8 @@ impl View for ScmView {
                             ScmClickTarget::RowMerge(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Merge, entry.path.clone()));
                                     self.last_action =
                                         Some(ScmAction::OpenMergeEditor(entry.path));
                                 }
@@ -3554,6 +3572,8 @@ impl View for ScmView {
                             ScmClickTarget::RowStaged(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.staged.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Staged, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -3561,6 +3581,8 @@ impl View for ScmView {
                             ScmClickTarget::RowChanges(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Changes, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -3568,6 +3590,8 @@ impl View for ScmView {
                             ScmClickTarget::RowUntracked(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.untracked.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Untracked, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -4099,6 +4123,7 @@ impl ScmView {
         h + 12.0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_file_row(
         &self,
         row_rect: Rect,
@@ -4131,9 +4156,13 @@ impl ScmView {
             1 => 28.0,
             _ => 48.0,
         };
-        let hovered = is_hovered(self.hover_pos, row_rect);
-        // Actions show only on the hovered row, so the letter sits at the edge otherwise.
-        let actions_w = if hovered { right_actions_w } else { 8.0 };
+        // Actions show only on the hovered or selected row, so the letter sits at the edge
+        // otherwise.
+        let actions_w = if self.row_actions_visible(row_rect) {
+            right_actions_w
+        } else {
+            8.0
+        };
         let badge_x = row_rect.max_x() - actions_w - 16.0;
         let icon_x = row_rect.min_x() + 20.0 + depth as f32 * 14.0;
         let icon_advance = self.file_icons.push(
@@ -4226,9 +4255,43 @@ impl ScmView {
         );
     }
 
-    /// Light the row under the pointer (`list.hoverBackground`).
-    fn push_row_hover(&self, scene: &mut Scene, row_rect: Rect, theme: &WorkbenchThemeStyles) {
-        if is_hovered(self.hover_pos, row_rect) {
+    /// Whether `row` is the selected file row.
+    fn row_is_selected(&self, row: &ScmClickTarget) -> bool {
+        let Some((section, path)) = &self.selected_row else {
+            return false;
+        };
+        let (row_section, entry) = match row {
+            ScmClickTarget::RowMerge(i) => (ScmRowSection::Merge, self.repo.changes.get(*i)),
+            ScmClickTarget::RowStaged(i) => (ScmRowSection::Staged, self.repo.staged.get(*i)),
+            ScmClickTarget::RowChanges(i) => (ScmRowSection::Changes, self.repo.changes.get(*i)),
+            ScmClickTarget::RowUntracked(i) => {
+                (ScmRowSection::Untracked, self.repo.untracked.get(*i))
+            }
+            _ => return false,
+        };
+        row_section == *section && entry.is_some_and(|e| &e.path == path)
+    }
+
+    /// Whether a row's inline actions show: on the hovered row and on the selected row.
+    fn row_actions_visible(&self, row_rect: Rect) -> bool {
+        is_hovered(self.hover_pos, row_rect) || *self.selected_row_rect.read() == Some(row_rect)
+    }
+
+    /// Light the selected row (`list.inactiveSelectionBackground`) or the row under the
+    /// pointer (`list.hoverBackground`).
+    fn push_row_hover(
+        &self,
+        scene: &mut Scene,
+        row_rect: Rect,
+        row: &ScmClickTarget,
+        theme: &WorkbenchThemeStyles,
+    ) {
+        if self.row_is_selected(row) {
+            *self.selected_row_rect.write() = Some(row_rect);
+            scene.push_finite_quad(
+                Quad::new(row_rect).with_background(theme.interactive.list_inactive_selection_bg),
+            );
+        } else if is_hovered(self.hover_pos, row_rect) {
             push_list_hover(scene, row_rect, theme);
         }
     }
@@ -4243,7 +4306,7 @@ impl ScmView {
         theme: &WorkbenchThemeStyles,
         font: &FontMetrics,
     ) {
-        if !is_hovered(self.hover_pos, row_rect) {
+        if !self.row_actions_visible(row_rect) {
             return;
         }
         if is_hovered(self.hover_pos, button) {
@@ -5095,7 +5158,7 @@ mod tests {
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("SOURCE CONTROL"));
+        assert!(scene.contains_text("Source Control"));
         assert!(scene.contains_text("Open Folder"));
         assert!(!scene.contains_text("Message (Ctrl+Enter to commit)"));
         assert!(!scene.contains_text("STAGED CHANGES"));
@@ -5118,7 +5181,7 @@ mod tests {
 
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("SOURCE CONTROL: main"));
+        assert!(scene.contains_text("Source Control: main"));
         assert!(scene.contains_text("STAGED CHANGES (1)"));
 
         // Focus and type multiline message using Enter for newline and Ctrl+Enter to commit
@@ -5701,8 +5764,7 @@ mod tests {
         let plus = hovered
             .glyph_runs()
             .into_iter()
-            .filter(|r| r.text == add)
-            .last()
+            .rfind(|r| r.text == add)
             .cloned()
             .expect("row +");
         let letter = hovered
@@ -5720,6 +5782,15 @@ mod tests {
             .and_then(|t| t.tooltip)
             .expect("row tooltip");
         assert!(tip.contains("app.py") && tip.ends_with("Modified"));
+
+        // The selected row keeps its actions after the pointer leaves.
+        scm.selected_row = Some((ScmRowSection::Changes, PathBuf::from("src/app.py")));
+        scm.hover_pos = None;
+        let mut selected = Scene::new();
+        scm.render(bounds, &theme, &font, &mut selected);
+        assert_eq!(count(&selected, &add), 2);
+        assert!(selected.quads().iter().any(|q| q.bounds == row
+            && q.background == Some(theme.interactive.list_inactive_selection_bg)));
     }
 
     #[test]

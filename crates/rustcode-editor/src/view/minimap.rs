@@ -527,12 +527,15 @@ pub fn render_minimap_extended(
         (layout.rect.width() - 1.0).max(0.0),
         layout.slider_h,
     );
-    let slider_color = if state.dragging || state.hovered {
-        theme.minimap_slider_hover_bg
-    } else {
-        theme.minimap_slider_bg
-    };
-    push_finite_minimap_quad(scene, Quad::new(slider_rect).with_background(slider_color));
+    // `editor.minimap.showSlider: "mouseover"`: the slider shows only while hovered or dragged.
+    if state.dragging || state.hovered {
+        let slider_color = if state.dragging {
+            theme.minimap_slider_hover_bg
+        } else {
+            theme.minimap_slider_bg
+        };
+        push_finite_minimap_quad(scene, Quad::new(slider_rect).with_background(slider_color));
+    }
 
     // 2b. Selection highlight bands behind code
     for &(sel_start, sel_end) in &markers.selections {

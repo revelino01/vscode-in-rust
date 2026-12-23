@@ -1356,7 +1356,7 @@ impl TitleBarView {
             }
             out.push((
                 idx,
-                Rect::from_xywh(container.min_x() + 2.0, y, container.width() - 4.0, h),
+                Rect::from_xywh(container.min_x() + 4.0, y, container.width() - 8.0, h),
             ));
             y += h;
         }
@@ -1443,10 +1443,12 @@ impl TitleBarView {
             spread: 0.0,
             color: Rgba::new(0.0, 0.0, 0.0, 0.4),
         });
+        // VS Code menus: 5 px corners, rounded item highlights, codicon check and chevron.
         scene.push_finite_quad(
             Quad::new(panel_rect)
                 .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.command_palette_border, Edges::all(1.0)),
+                .with_border(theme.command_palette_border, 1.0)
+                .with_corner_radius(crate::context_menu::MENU_CORNER_RADIUS),
         );
 
         let rows = Self::entries_row_rects(items, panel_rect);
@@ -1469,7 +1471,9 @@ impl TitleBarView {
             }
             if hovered_index == Some(idx) && item.enabled {
                 scene.push_finite_quad(
-                    Quad::new(row_rect).with_background(theme.command_palette_selected_bg),
+                    Quad::new(row_rect)
+                        .with_background(theme.command_palette_selected_bg)
+                        .with_corner_radius(3.0),
                 );
             }
             let text_y = row_rect.min_y() + ((Self::DROPDOWN_ROW_H - font.line_height) * 0.5).max(0.0);
@@ -1479,21 +1483,19 @@ impl TitleBarView {
                 disabled_menu_fg(theme)
             };
             if item.checked == Some(true) {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "✓".to_string(),
-                        Point::new(row_rect.min_x() + 6.0, text_y),
-                        row_rect,
-                        fg,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
+                crate::hover::push_centered_codicon(
+                    scene,
+                    "$(check)",
+                    Rect::from_xywh(row_rect.min_x() + 3.0, row_rect.min_y(), 18.0, row_rect.height()),
+                    16.0,
+                    fg,
+                    font,
                 );
             }
             scene.push_finite_text(
                 GlyphRun::new(
                     item.label.clone(),
-                    Point::new(row_rect.min_x() + 22.0, text_y),
+                    Point::new(row_rect.min_x() + crate::context_menu::MENU_LABEL_PAD_LEFT, text_y),
                     row_rect,
                     fg,
                     font.font_size,
@@ -1501,15 +1503,18 @@ impl TitleBarView {
                 .with_font_metrics(font),
             );
             if item.has_submenu() {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "▸".to_string(),
-                        Point::new((row_rect.max_x() - 16.0).max(row_rect.min_x()), text_y),
-                        row_rect,
-                        fg,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
+                crate::hover::push_centered_codicon(
+                    scene,
+                    "$(chevron-right)",
+                    Rect::from_xywh(
+                        (row_rect.max_x() - 26.0).max(row_rect.min_x()),
+                        row_rect.min_y(),
+                        20.0,
+                        row_rect.height(),
+                    ),
+                    16.0,
+                    fg,
+                    font,
                 );
             } else if !item.shortcut.is_empty() {
                 let sw = font.text_width_sized(&item.shortcut, font.font_size * 0.9);

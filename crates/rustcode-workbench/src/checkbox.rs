@@ -1,10 +1,7 @@
 //! Check box drawing shared by views that show VS Code's `Checkbox` widget (Settings,
 //! Breakpoints).
 
-use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, FontMetrics, Point, Quad, Rect, Scene,
-    WorkbenchThemeStyles,
-};
+use rustcode_platform::render::{FontMetrics, Quad, Rect, Scene, WorkbenchThemeStyles};
 
 /// Side of a check box in logical pixels at a given font size (18px at the default 13px).
 pub(crate) fn checkbox_size(font: &FontMetrics) -> f32 {
@@ -32,22 +29,16 @@ pub(crate) fn push_checkbox(
     if !checked {
         return;
     }
+    // The check sits in a line box exactly as tall as the box, so it is centred on the box's
+    // real pixel centre instead of hanging from the text baseline.
     let check_size = (rect.height() - 2.0).max(8.0);
-    let check_w = measure_label_width("$(check)", font, check_size);
-    let check_x = rect.min_x() + ((rect.width() - check_w) * 0.5).max(0.0);
-    let line_h = font.line_height * check_size / font.font_size.max(1.0);
-    let check_y = rect.min_y() + ((rect.height() - line_h) * 0.5);
-    let _ = push_label_glyph_runs(
+    crate::hover::push_centered_codicon(
         scene,
         "$(check)",
-        Point::new(check_x, check_y),
         rect,
-        font,
         check_size,
         theme.sidebar_fg,
-        false,
-        false,
-        false,
+        font,
     );
 }
 
@@ -70,5 +61,25 @@ mod tests {
         push_checkbox(&mut scene, Rect::from_xywh(0.0, 0.0, 18.0, 18.0), false, &theme, &font);
         assert!(!scene.glyph_runs().iter().any(|r| r.text.contains(&check)));
         assert!(!scene.glyph_runs().iter().any(|r| r.text.contains('[')));
+    }
+
+    /// Hand-test note P8: the tick is centred in its box and does not poke out of the top.
+    #[test]
+    fn check_is_centred_inside_the_box() {
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let check = codicon("check").unwrap().to_string();
+        let rect = Rect::from_xywh(10.0, 40.0, 18.0, 18.0);
+        let mut scene = Scene::new();
+        push_checkbox(&mut scene, rect, true, &theme, &font);
+        let run = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text.contains(&check))
+            .cloned()
+            .expect("check");
+        assert!(run.origin.y >= rect.min_y() - 0.01);
+        let line_h = run.line_height.expect("line box");
+        assert!((run.origin.y + line_h * 0.5 - (rect.min_y() + rect.height() * 0.5)).abs() < 0.51);
     }
 }

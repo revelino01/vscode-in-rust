@@ -4,7 +4,7 @@ pub mod features;
 mod render_overlays;
 
 pub use features::{
-    compute_stale_env_badge, icon_short_glyph, parse_user_profiles_json,
+    compute_stale_env_badge, icon_codicon_label, icon_short_glyph, parse_user_profiles_json,
     resolve_terminal_badge_color, terminal_color_palette_from_theme, CommandDecorationHit,
     EditorTerminalTabDescriptor, StaleEnvBadge, TerminalDividerDragState, TerminalFindState,
     TerminalHoveredLink, TerminalPanelEvent, TerminalProfileDropdownState,
@@ -2482,6 +2482,38 @@ impl TerminalPanelView {
         }
     }
 
+    /// Close terminal tab `idx` with all its panes and forget their per-terminal state.
+    pub fn close_tab_and_cleanup(&mut self, idx: usize) -> bool {
+        let (pane_ids, closed_id) = self
+            .manager
+            .tabs()
+            .get(idx)
+            .map(|t| (t.pane_ids.clone(), t.active_pane_id().map(|s| s.to_string())))
+            .unwrap_or_default();
+        if !self.manager.close_tab(idx) {
+            return false;
+        }
+        for pid in &pane_ids {
+            self.cleanup_closed_terminal_state(pid);
+        }
+        if let Some(id) = closed_id {
+            self.last_action = Some(TerminalAction::CloseTerminal { id });
+        }
+        true
+    }
+
+    /// Icon and name of a terminal tab as the panel toolbar shows it, e.g. `$(terminal) bash`.
+    fn toolbar_terminal_label(&self, tab: &rustcode_terminal::TerminalTab) -> String {
+        let term = tab.active_pane_id().and_then(|pid| self.manager.terminal(pid));
+        let icon = icon_codicon_label(term.and_then(|t| t.icon.as_deref()));
+        let title = term.map(|t| t.display_title()).unwrap_or("sh");
+        if tab.pane_ids.len() > 1 {
+            format!("{icon} {title} [{}]", tab.pane_ids.len())
+        } else {
+            format!("{icon} {title}")
+        }
+    }
+
     fn tab_label(&self, tab_idx: usize, tab: &rustcode_terminal::TerminalTab) -> String {
         let base_title = tab
             .active_pane_id()
@@ -2533,29 +2565,26 @@ impl TerminalPanelView {
         let kill_btn_rect = Rect::from_xywh(kill_x, btn_y, kill_w, btn_h);
         let sidebar_toggle_rect = Rect::from_xywh(sidebar_toggle_x, btn_y, sidebar_toggle_w, btn_h);
 
+        // Terminals are listed once, like VS Code: in the tabs list on the right when it shows,
+        // otherwise as the active terminal's icon and name in the toolbar (no close button;
+        // the trash action kills it).
         let tabs_max_x = (new_x - 4.0).max(header_rect.min_x());
         let mut tab_rects = Vec::new();
-        let mut cur_x = header_rect.min_x() + 6.0;
-        for (idx, tab) in self.manager.tabs().iter().enumerate() {
-            let label = self.tab_label(idx, tab);
-            let close_w = 14.0;
-            let tab_w = (measure_label_width(&label, font, font.font_size * 0.85) + 26.0).max(58.0);
-            if cur_x + tab_w > tabs_max_x && !tab_rects.is_empty() {
-                break;
+        if !self.tabs_sidebar_rendered(body_rect) {
+            if let Some((idx, tab)) = self
+                .manager
+                .active_tab_index()
+                .and_then(|idx| self.manager.tabs().get(idx).map(|t| (idx, t)))
+            {
+                let label = self.toolbar_terminal_label(tab);
+                let x = header_rect.min_x() + 6.0;
+                let tab_w = (measure_label_width(&label, font, font.font_size * 0.85) + 12.0)
+                    .min((tabs_max_x - x).max(0.0));
+                if tab_w > 0.0 {
+                    let tab_rect = Rect::from_xywh(x, header_rect.min_y(), tab_w, header_h);
+                    tab_rects.push((idx, tab_rect, Rect::zero()));
+                }
             }
-            let clamped_w = tab_w.min((tabs_max_x - cur_x).max(0.0));
-            if clamped_w <= 0.0 {
-                break;
-            }
-            let tab_rect = Rect::from_xywh(cur_x, header_rect.min_y(), clamped_w, header_h);
-            let close_rect = Rect::from_xywh(
-                (tab_rect.max_x() - close_w - 2.0).max(tab_rect.min_x()),
-                header_rect.min_y() + 4.0,
-                close_w.min(clamped_w),
-                (header_h - 8.0).max(0.0),
-            );
-            tab_rects.push((idx, tab_rect, close_rect));
-            cur_x += clamped_w + 4.0;
         }
 
         // Right-side Terminal Tabs sidebar (VS Code `hideCondition` default: hidden when single terminal).
@@ -3394,22 +3423,12 @@ impl TerminalPanelView {
             let tint = active_pane
                 .and_then(|t| t.color.as_deref())
                 .and_then(|c| resolve_terminal_badge_color(c, theme));
-            if is_active {
-                scene.push_finite_quad(
-                    Quad::new(*tab_rect)
-                        .with_background(theme.tab_active_bg)
-                        .with_border_edges(
-                            tint.unwrap_or(theme.chrome.terminal_tab_active_border),
-                            Edges::new(0.0, 0.0, 2.0, 0.0),
-                        ),
-                );
-            }
             if let Some(tab) = self.manager.tabs().get(*idx) {
                 let is_stale = tab
                     .pane_ids
                     .iter()
                     .any(|pid| stale_badges.iter().any(|b| b.terminal_id == *pid));
-                let raw_label = self.tab_label(*idx, tab);
+                let raw_label = self.toolbar_terminal_label(tab);
                 let label = if is_stale {
                     format!("! {raw_label}")
                 } else {
@@ -3423,12 +3442,15 @@ impl TerminalPanelView {
                 let _ = push_label_glyph_runs(
                     scene,
                     &label,
-                    Point::new(tab_rect.min_x() + 6.0, tab_rect.min_y() + 5.0),
+                    Point::new(
+                        tab_rect.min_x() + 6.0,
+                        tab_rect.min_y() + (tab_rect.height() - ui_font.line_height) * 0.5,
+                    ),
                     Rect::from_xywh(
                         tab_rect.min_x() + 6.0,
-                        tab_rect.min_y() + 5.0,
-                        (tab_rect.width() - 22.0).max(0.0),
-                        ui_font.line_height,
+                        tab_rect.min_y(),
+                        (tab_rect.width() - 6.0).max(0.0),
+                        tab_rect.height(),
                     ),
                     ui_font,
                     ui_font.font_size * 0.85,
@@ -3438,18 +3460,7 @@ impl TerminalPanelView {
                     false,
                 );
             }
-            let _ = push_label_glyph_runs(
-                scene,
-                "$(close)",
-                Point::new(close_rect.min_x() + 1.0, close_rect.min_y()),
-                *close_rect,
-                ui_font,
-                ui_font.font_size * 0.85,
-                theme.sidebar_header_fg,
-                false,
-                false,
-                false,
-            );
+            let _ = close_rect;
         }
 
         let sidebar_on = layout.sidebar_rect.is_some();
@@ -3855,25 +3866,7 @@ impl View for TerminalPanelView {
                                 }
                             }
                             TerminalClickTarget::CloseTab(idx) => {
-                                let (pane_ids, closed_id) = self
-                                    .manager
-                                    .tabs()
-                                    .get(idx)
-                                    .map(|t| {
-                                        (
-                                            t.pane_ids.clone(),
-                                            t.active_pane_id().map(|s| s.to_string()),
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                if self.manager.close_tab(idx) {
-                                    for pid in &pane_ids {
-                                        self.cleanup_closed_terminal_state(pid);
-                                    }
-                                    if let Some(id) = closed_id {
-                                        self.last_action = Some(TerminalAction::CloseTerminal { id });
-                                    }
-                                }
+                                self.close_tab_and_cleanup(idx);
                             }
                             TerminalClickTarget::SelectTab(idx) => {
                                 if self.manager.set_active_tab(idx) {
@@ -5008,23 +5001,15 @@ mod tests {
         );
         assert_eq!(panel.manager.active_tab_terminals().len(), 1);
 
+        // Terminals are listed once: the tabs list shows, so the toolbar has no tab buttons.
         scene = Scene::new();
         panel.render(bounds, &theme, &font, &mut scene);
-        let close_tab_rect = panel
+        assert!(!panel
             .click_targets
             .read()
             .iter()
-            .find(|(_, t)| *t == TerminalClickTarget::CloseTab(0))
-            .unwrap()
-            .0;
-        let close_center = Point::new(
-            close_tab_rect.min_x() + close_tab_rect.width() / 2.0,
-            close_tab_rect.min_y() + close_tab_rect.height() / 2.0,
-        );
-        panel.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(close_center, MouseButton::Left)),
-            bounds,
-        );
+            .any(|(_, t)| matches!(t, TerminalClickTarget::SelectTab(_))));
+        assert!(panel.close_tab_and_cleanup(0));
         assert_eq!(panel.manager.tabs().len(), 1);
     }
 
@@ -5152,26 +5137,7 @@ mod tests {
             panel.auto_scroll.insert(pid.clone(), false);
         }
 
-        let mut scene2 = Scene::new();
-        panel.render(narrow_bounds, &theme, &font, &mut scene2);
-        let close_tab1_rect = panel
-            .click_targets
-            .read()
-            .iter()
-            .find(|(_, t)| *t == TerminalClickTarget::CloseTab(1))
-            .unwrap()
-            .0;
-        let close_center = Point::new(
-            close_tab1_rect.min_x() + close_tab1_rect.width() / 2.0,
-            close_tab1_rect.min_y() + close_tab1_rect.height() / 2.0,
-        );
-        assert_eq!(
-            panel.handle_event(
-                &InputEvent::MouseDown(MouseEvent::new(close_center, MouseButton::Left)),
-                narrow_bounds,
-            ),
-            EventResult::Consumed
-        );
+        assert!(panel.close_tab_and_cleanup(1));
         assert_eq!(panel.manager.tabs().len(), 1);
         for pid in &tab1_pane_ids {
             assert!(!panel.scroll_offsets.contains_key(pid));
@@ -5825,6 +5791,42 @@ mod tests {
         );
     }
 
+    /// Hand-test note P7: with one terminal there is no list; the toolbar shows its icon and name.
+    #[test]
+    fn single_terminal_shows_its_icon_and_name_in_the_toolbar() {
+        let mut panel = TerminalPanelView::new();
+        assert!(!panel.tabs_sidebar_visible());
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 260.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        let title = panel.manager.active_terminal().unwrap().display_title().to_string();
+        let terminal_icon = rustcode_platform::render::codicon("terminal").unwrap().to_string();
+        let header_runs: Vec<_> = scene
+            .glyph_runs()
+            .into_iter()
+            .filter(|r| r.origin.y < 26.0)
+            .collect();
+        assert!(header_runs.iter().any(|r| r.text == terminal_icon));
+        assert!(header_runs.iter().any(|r| r.text.trim() == title));
+        assert!(!header_runs.iter().any(|r| r.text.starts_with("1:")));
+        let targets = panel.click_targets.read();
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|(_, t)| matches!(t, TerminalClickTarget::SelectTab(_)))
+                .count(),
+            1
+        );
+        assert!(!targets
+            .iter()
+            .any(|(r, t)| matches!(t, TerminalClickTarget::CloseTab(_)) && r.width() > 0.0));
+        drop(targets);
+        panel.create_terminal(Some("sh"), None, None);
+        assert!(panel.tabs_sidebar_visible());
+    }
+
     #[test]
     fn tabs_list_cuts_long_titles_and_shows_actions_on_the_selected_row() {
         let mut panel = TerminalPanelView::new();
@@ -5842,8 +5844,18 @@ mod tests {
         panel.render(bounds, &theme, &font, &mut scene);
 
         // The list row's long title ends in "..." instead of running under the buttons.
-        assert!(!scene.contains_text(&format!(">_ {long_title}")));
-        assert!(scene.contains_text(">_ a terminal"));
+        assert!(!scene.contains_text(long_title));
+        assert!(scene.contains_text("a terminal"));
+        // Rows show the terminal codicon, not a text stand-in such as `>_`.
+        let terminal_icon = rustcode_platform::render::codicon("terminal").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == terminal_icon));
+        assert!(!scene.contains_text(">_"));
+        // With the list showing, the toolbar lists no terminals.
+        assert!(!panel
+            .click_targets
+            .read()
+            .iter()
+            .any(|(_, t)| matches!(t, TerminalClickTarget::SelectTab(_))));
         assert!(scene.contains_text("..."));
         // Only the selected row carries the inline actions.
         let targets = panel.click_targets.read();

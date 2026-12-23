@@ -437,7 +437,13 @@ impl EditorGroup {
     }
 }
 
+/// URI of the Settings editor tab.
+pub const SETTINGS_EDITOR_URI: &str = "rustcode://settings";
+
+/// Width of the invisible drag area over the line between split editor groups.
 pub const SASH_THICKNESS: f32 = 4.0;
+/// Width of the `editorGroup.border` line that separates split editor groups.
+pub const GROUP_BORDER_WIDTH: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDirection {
@@ -796,7 +802,10 @@ impl Default for EditorGridNode {
 pub struct EditorSash {
     pub split_path: Vec<bool>,
     pub direction: SplitDirection,
+    /// Invisible 4 px drag area, coloured with `sash.hoverBorder` only while hovered or dragged.
     pub rect: Rect,
+    /// The 1 px `editorGroup.border` line between the two groups.
+    pub border: Rect,
     pub parent_bounds: Rect,
 }
 
@@ -2044,7 +2053,7 @@ impl EditorArea {
         };
         match direction {
             SplitDirection::Horizontal => {
-                let sash = SASH_THICKNESS.min(bounds.width());
+                let sash = GROUP_BORDER_WIDTH.min(bounds.width());
                 let avail_w = (bounds.width() - sash).max(0.0);
                 let first_w = avail_w * r;
                 let second_w = (avail_w - first_w).max(0.0);
@@ -2065,7 +2074,7 @@ impl EditorArea {
                 (first_rect, sash_rect, second_rect)
             }
             SplitDirection::Vertical => {
-                let sash = SASH_THICKNESS.min(bounds.height());
+                let sash = GROUP_BORDER_WIDTH.min(bounds.height());
                 let avail_h = (bounds.height() - sash).max(0.0);
                 let first_h = avail_h * r;
                 let second_h = (avail_h - first_h).max(0.0);
@@ -2122,12 +2131,29 @@ impl EditorArea {
             second,
         } = node
         {
-            let (first_rect, sash_rect, second_rect) =
+            let (first_rect, border_rect, second_rect) =
                 Self::split_child_rects(*direction, *ratio, bounds);
+            // The drag area is a 4 px band centred on the 1 px group border.
+            let grow = (SASH_THICKNESS - border_rect.width().min(border_rect.height())) * 0.5;
+            let rect = match direction {
+                SplitDirection::Horizontal => Rect::from_xywh(
+                    border_rect.min_x() - grow,
+                    border_rect.min_y(),
+                    SASH_THICKNESS,
+                    border_rect.height(),
+                ),
+                SplitDirection::Vertical => Rect::from_xywh(
+                    border_rect.min_x(),
+                    border_rect.min_y() - grow,
+                    border_rect.width(),
+                    SASH_THICKNESS,
+                ),
+            };
             out.push(EditorSash {
                 split_path: path.clone(),
                 direction: *direction,
-                rect: sash_rect,
+                rect,
+                border: border_rect,
                 parent_bounds: bounds,
             });
             path.push(false);
@@ -2158,7 +2184,7 @@ impl EditorArea {
         if split_path.is_empty() {
             let raw = match direction {
                 SplitDirection::Horizontal => {
-                    let sash = SASH_THICKNESS.min(parent_bounds.width());
+                    let sash = GROUP_BORDER_WIDTH.min(parent_bounds.width());
                     let avail_w = parent_bounds.width() - sash;
                     if avail_w > 0.0 {
                         (pointer.x - parent_bounds.min_x() - sash * 0.5) / avail_w
@@ -2167,7 +2193,7 @@ impl EditorArea {
                     }
                 }
                 SplitDirection::Vertical => {
-                    let sash = SASH_THICKNESS.min(parent_bounds.height());
+                    let sash = GROUP_BORDER_WIDTH.min(parent_bounds.height());
                     let avail_h = parent_bounds.height() - sash;
                     if avail_h > 0.0 {
                         (pointer.y - parent_bounds.min_y() - sash * 0.5) / avail_h
@@ -2311,6 +2337,13 @@ pub struct EditorAreaView {
     pub workspace_root: Option<PathBuf>,
     /// Manual horizontal tab-bar scroll offsets per group ID.
     pub group_tab_scroll: HashMap<usize, f32>,
+    /// Active tab index when a group's tab strip was last scrolled by hand: once another tab
+    /// becomes active, the strip scrolls just enough to show it whole.
+    group_tab_scroll_anchor: HashMap<usize, Option<usize>>,
+    /// Group whose tab strip is under the pointer: its thin scrollbar shows.
+    pub hovered_tab_bar: Option<usize>,
+    /// Tab strip scrollbar drag: group, pointer x and scroll offset when it started.
+    tab_scrollbar_drag: Option<(usize, f32, f32)>,
     /// Stack of closed editors for `Reopen Closed Editor` (`Ctrl+Shift+T`).
     pub closed_editors_stack: Vec<ClosedEditorState>,
     /// Active side-by-side Split-in-Group panes keyed by group ID.
@@ -2329,6 +2362,8 @@ pub struct EditorAreaView {
     pub custom_editor_panels: HashMap<String, String>,
     pub custom_editor_contributions: Vec<CustomEditorContribution>,
     pub active_sash_drag: Option<(Vec<bool>, Rect)>,
+    /// Split path of the group sash under the pointer (set by the workbench hover tracking).
+    pub hovered_sash: Option<Vec<bool>>,
     pub active_tab_drag: Option<TabDragState>,
     /// Tab placement of the session being restored, applied again once backups are open.
     pub pending_session_tab_plan: Option<session_plan::SessionTabPlan>,
@@ -2384,6 +2419,9 @@ impl EditorAreaView {
             editor_label_format: EditorLabelFormat::Default,
             workspace_root: None,
             group_tab_scroll: HashMap::new(),
+            group_tab_scroll_anchor: HashMap::new(),
+            hovered_tab_bar: None,
+            tab_scrollbar_drag: None,
             closed_editors_stack: Vec::new(),
             split_in_group: HashMap::new(),
             notebooks: HashMap::new(),
@@ -2400,6 +2438,7 @@ impl EditorAreaView {
             custom_editor_panels: HashMap::new(),
             custom_editor_contributions: Vec::new(),
             active_sash_drag: None,
+            hovered_sash: None,
             active_tab_drag: None,
             pending_session_tab_plan: None,
             known_workspace: None,
@@ -2431,6 +2470,49 @@ impl EditorAreaView {
                 .get(&(group_id, uri.to_string()))
                 .or_else(|| self.editors.get(uri))
         }
+    }
+
+    /// Tell every editor whether the pointer is over it, so only the hovered editor shows its
+    /// scrollbar sliders (the others fade them out). Returns `true` when any editor changed.
+    pub fn update_editor_pointer(&mut self, pos: Option<Point>, bounds: Rect) -> bool {
+        let hovered: Option<*const EditorView> = pos.and_then(|p| {
+            let (gid, rect) = self
+                .model
+                .compute_group_rects(bounds)
+                .into_iter()
+                .find(|(_, r)| r.contains(p))?;
+            if !self.content_rect_for_group(gid, rect).contains(p) {
+                return None;
+            }
+            let uri = self.model.group_by_id(gid)?.active_tab()?.uri.clone();
+            self.editor_for_group(gid, &uri).map(|e| e as *const EditorView)
+        });
+        let font = self.last_ui_font.read().clone();
+        let tab_bar = pos.and_then(|p| {
+            self.model
+                .compute_group_rects(bounds)
+                .into_iter()
+                .find(|(gid, r)| {
+                    r.contains(p)
+                        && p.y < r.min_y() + self.tab_bar_height_for_group(*gid, r.width(), &font)
+                })
+                .map(|(gid, _)| gid)
+        });
+        let mut changed = self.hovered_tab_bar != tab_bar;
+        self.hovered_tab_bar = tab_bar;
+        for editor in self.editors.values_mut().chain(self.split_editors.values_mut()) {
+            let inside = hovered.is_some_and(|h| std::ptr::eq(h, &*editor));
+            changed |= editor.set_pointer_inside(inside);
+        }
+        changed
+    }
+
+    /// `true` while an editor's scrollbar sliders are fading out after the pointer left it.
+    pub fn is_scrollbar_fading(&self, now: std::time::Instant) -> bool {
+        self.editors
+            .values()
+            .chain(self.split_editors.values())
+            .any(|e| e.is_scrollbar_fading(now))
     }
 
     pub fn editor_for_group_mut(&mut self, group_id: usize, uri: &str) -> Option<&mut EditorView> {
@@ -2785,7 +2867,6 @@ impl EditorAreaView {
     }
 
     const TAB_ROW_HEIGHT: f32 = 35.0;
-    const TAB_SCROLL_BTN_W: f32 = 20.0;
     const COMPACT_PINNED_TAB_W: f32 = 38.0;
     const TAB_DESCRIPTION_GAP: f32 = 6.0;
     const TAB_DESCRIPTION_FONT_SCALE: f32 = 0.9;
@@ -3092,8 +3173,13 @@ impl EditorAreaView {
         )
     }
 
-    /// Returns `Some((left_btn, right_btn))` when `!wrap_tabs` and tabs overflow horizontally.
-    pub fn tab_scroll_button_rects(
+    /// Height of the thin scrollbar under an overflowing tab strip
+    /// (`workbench.editor.titleScrollbarSizing: default`).
+    const TAB_SCROLLBAR_H: f32 = 3.0;
+
+    /// Returns `Some((track, thumb))` for the thin scrollbar along the bottom of a tab strip
+    /// when `!wrap_tabs` and the tabs overflow horizontally.
+    pub fn tab_scrollbar_rects(
         &self,
         group_id: usize,
         group_rect: Rect,
@@ -3106,23 +3192,48 @@ impl EditorAreaView {
         let reserved_w = self.title_actions_width_for_group(group);
         let avail_w = (group_rect.width() - reserved_w).max(0.0);
         let total_w = self.total_tabs_width_for_group(group, avail_w, font);
-        if total_w <= avail_w + 1.0 || avail_w < Self::TAB_SCROLL_BTN_W * 3.0 {
+        if total_w <= avail_w + 1.0 || avail_w < 40.0 {
             return None;
         }
-        let right_edge = group_rect.max_x() - reserved_w;
-        let right_btn = Rect::from_xywh(
-            right_edge - Self::TAB_SCROLL_BTN_W,
-            group_rect.min_y(),
-            Self::TAB_SCROLL_BTN_W,
-            Self::TAB_ROW_HEIGHT,
+        let track = Rect::from_xywh(
+            group_rect.min_x(),
+            group_rect.min_y() + Self::TAB_ROW_HEIGHT - Self::TAB_SCROLLBAR_H,
+            avail_w,
+            Self::TAB_SCROLLBAR_H,
         );
-        let left_btn = Rect::from_xywh(
-            right_btn.min_x() - Self::TAB_SCROLL_BTN_W,
-            group_rect.min_y(),
-            Self::TAB_SCROLL_BTN_W,
-            Self::TAB_ROW_HEIGHT,
-        );
-        Some((left_btn, right_btn))
+        let thumb_w = (avail_w * avail_w / total_w).clamp(20.0_f32.min(avail_w), avail_w);
+        let max_scroll = (total_w - avail_w).max(1.0);
+        let offset = self.tab_scroll_offset(group_id, avail_w, font);
+        let thumb_x = track.min_x() + (offset / max_scroll).clamp(0.0, 1.0) * (avail_w - thumb_w);
+        let thumb = Rect::from_xywh(thumb_x, track.min_y(), thumb_w, track.height());
+        Some((track, thumb))
+    }
+
+    /// Drag the tab strip scrollbar of `group_id` so the thumb follows the pointer.
+    fn drag_tab_scrollbar(&mut self, group_id: usize, start_x: f32, start_offset: f32, x: f32, bounds: Rect) {
+        let font = self.last_ui_font.read().clone();
+        let Some((_, group_rect)) = self
+            .model
+            .compute_group_rects(bounds)
+            .into_iter()
+            .find(|(gid, _)| *gid == group_id)
+        else {
+            return;
+        };
+        let Some(group) = self.model.group_by_id(group_id) else {
+            return;
+        };
+        let avail_w = (group_rect.width() - self.title_actions_width_for_group(group)).max(0.0);
+        let total_w = self.total_tabs_width_for_group(group, avail_w, &font);
+        let max_scroll = (total_w - avail_w).max(0.0);
+        let Some((track, thumb)) = self.tab_scrollbar_rects(group_id, group_rect, &font) else {
+            return;
+        };
+        let travel = (track.width() - thumb.width()).max(1.0);
+        let next = (start_offset + (x - start_x) * max_scroll / travel).clamp(0.0, max_scroll);
+        let active = group.active_tab_index;
+        self.group_tab_scroll.insert(group_id, next);
+        self.group_tab_scroll_anchor.insert(group_id, active);
     }
 
     /// Horizontal scroll of a group's tab strip, honoring manual scroll offset when set
@@ -3141,19 +3252,38 @@ impl EditorAreaView {
             })
             .sum();
         let max_scroll = (total_w - group_width).max(0.0);
-        if let Some(&manual) = self.group_tab_scroll.get(&group_id) {
-            return manual.clamp(0.0, max_scroll);
+        let manual = self.group_tab_scroll.get(&group_id).copied();
+        if let Some(manual) = manual {
+            // A hand scroll holds until another tab becomes active.
+            if self.group_tab_scroll_anchor.get(&group_id).copied().flatten()
+                == group.active_tab_index
+            {
+                return manual.clamp(0.0, max_scroll);
+            }
         }
         let Some(active) = group.active_tab_index else {
-            return 0.0;
+            return manual.unwrap_or(0.0).clamp(0.0, max_scroll);
         };
-        let active_end: f32 = (0..group.tabs.len())
-            .take(active + 1)
+        let active_start: f32 = (0..active.min(group.tabs.len()))
             .map(|idx| {
                 self.compute_tab_width_for_group(group, idx, &descriptions, group_width, font)
             })
             .sum();
-        (active_end - group_width).clamp(0.0, max_scroll)
+        let active_end = active_start
+            + if active < group.tabs.len() {
+                self.compute_tab_width_for_group(group, active, &descriptions, group_width, font)
+            } else {
+                0.0
+            };
+        // Scroll just enough to show the whole active tab.
+        let mut offset = manual.unwrap_or(0.0);
+        if active_end > offset + group_width {
+            offset = active_end - group_width;
+        }
+        if active_start < offset {
+            offset = active_start;
+        }
+        offset.clamp(0.0, max_scroll)
     }
 
     /// Manually scroll a group's tab bar horizontally by `delta_px` (positive scrolls right).
@@ -3179,7 +3309,9 @@ impl EditorAreaView {
         }
         let current = self.tab_scroll_offset(group_id, avail_w, font);
         let next = (current + delta_px).clamp(0.0, max_scroll);
+        let active = group.active_tab_index;
         self.group_tab_scroll.insert(group_id, next);
+        self.group_tab_scroll_anchor.insert(group_id, active);
         (next - current).abs() > 0.01
     }
 
@@ -3313,13 +3445,6 @@ impl EditorAreaView {
             .is_some_and(|r| r.contains(pos))
         {
             return None;
-        }
-        if let Some((left_btn, right_btn)) =
-            self.tab_scroll_button_rects(group_id, group_rect, &font)
-        {
-            if left_btn.contains(pos) || right_btn.contains(pos) {
-                return None;
-            }
         }
         if !self.wrap_tabs {
             let reserved_w = self.title_actions_width_for_group(group);
@@ -3502,13 +3627,6 @@ impl EditorAreaView {
             }
             let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
             if pos.y < group_rect.min_y() + tab_bar_h {
-                if let Some((left_btn, right_btn)) =
-                    self.tab_scroll_button_rects(group_id, group_rect, &font)
-                {
-                    if left_btn.contains(pos) || right_btn.contains(pos) {
-                        return CursorShape::Pointer;
-                    }
-                }
                 let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
                 if tab_rects.iter().any(|(_, r, _)| r.contains(pos)) {
                     return CursorShape::Pointer;
@@ -3807,12 +3925,14 @@ impl EditorAreaView {
     pub fn breadcrumbs_rect_for_group(&self, group_id: usize, bounds: Rect) -> Option<Rect> {
         let font = self.last_ui_font.read().clone();
         let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
-        // VS Code shows no breadcrumbs above the extension page.
+        // VS Code shows no breadcrumbs above the extension page or the Settings editor.
         let has_active_tab = self
             .model
             .group_by_id(group_id)
             .and_then(|g| g.active_tab())
-            .is_some_and(|t| !t.uri.starts_with("extension-detail:"));
+            .is_some_and(|t| {
+                !t.uri.starts_with("extension-detail:") && t.uri != SETTINGS_EDITOR_URI
+            });
         if !bounds.is_finite_positive()
             || !(bounds.min_y() + tab_bar_h).is_finite()
             || !self.breadcrumbs_enabled
@@ -6543,14 +6663,32 @@ impl EditorAreaView {
                     tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact;
                 let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
                 let icon_x = tab_rect.min_x() + if compact_pinned { 6.0 } else { 10.0 };
-                let icon_w = self.file_icons.push(
-                    scene,
-                    &tab.title,
-                    Point::new(icon_x, title_y),
-                    font.line_height,
-                    font.font_size,
-                    fg_color,
-                );
+                let icon_w = if tab.uri == SETTINGS_EDITOR_URI {
+                    // VS Code's `settings-editor-label-icon` in the file icon's 16 px box.
+                    crate::hover::push_centered_codicon(
+                        scene,
+                        "$(settings)",
+                        Rect::from_xywh(
+                            icon_x,
+                            tab_rect.min_y(),
+                            rustcode_platform::render::FILE_ICON_BOX,
+                            tab_rect.height(),
+                        ),
+                        16.0,
+                        fg_color,
+                        font,
+                    );
+                    rustcode_platform::render::FILE_ICON_ADVANCE
+                } else {
+                    self.file_icons.push(
+                        scene,
+                        &tab.title,
+                        Point::new(icon_x, title_y),
+                        font.line_height,
+                        font.font_size,
+                        fg_color,
+                    )
+                };
                 if !compact_pinned {
                     let title_x = icon_x + icon_w;
                     let content_right = (close_x - 4.0).max(title_x);
@@ -6719,36 +6857,18 @@ impl EditorAreaView {
                 );
             }
 
-            if multi_group {
-                let border_color = if is_active_group {
-                    theme.activity_bar_active_border
-                } else {
-                    theme.tab_border
-                };
-                scene.push_finite_quad(
-                    Quad::new(group_rect).with_border_edges(border_color, Edges::all(1.0)),
-                );
-            }
+            // No outline around the active group (VS Code draws none; the active tab shows it).
 
-            if let Some((left_btn, right_btn)) =
-                self.tab_scroll_button_rects(group_id, group_rect, font)
-            {
-                for (btn, icon) in [(left_btn, "chevron-left"), (right_btn, "chevron-right")] {
-                    scene.push_finite_quad(
-                        Quad::new(btn).with_background(theme.chrome.tabs_header_bg),
-                    );
-                    let _ = push_label_glyph_runs(
-                        scene,
-                        &format!("$({icon})"),
-                        Point::new(btn.min_x() + 2.0, btn.min_y() + 8.0),
-                        btn,
-                        font,
-                        font.font_size,
-                        theme.tab_active_fg,
-                        false,
-                        false,
-                        false,
-                    );
+            // Thin scrollbar under an overflowing tab strip, shown while the strip is hovered.
+            let dragging_strip = self.tab_scrollbar_drag.is_some_and(|(g, _, _)| g == group_id);
+            if self.hovered_tab_bar == Some(group_id) || dragging_strip {
+                if let Some((_, thumb)) = self.tab_scrollbar_rects(group_id, group_rect, font) {
+                    let color = if dragging_strip {
+                        theme.interactive.scrollbar_slider_active_bg
+                    } else {
+                        theme.widgets.scrollbar_slider
+                    };
+                    scene.push_finite_quad(Quad::new(thumb).with_background(color));
                 }
             }
 
@@ -6806,13 +6926,15 @@ impl EditorAreaView {
             let is_active = self
                 .active_sash_drag
                 .as_ref()
-                .is_some_and(|(path, _)| path == &sash.split_path);
-            let color = if is_active {
-                theme.sash_hover
+                .is_some_and(|(path, _)| path == &sash.split_path)
+                || self.hovered_sash.as_ref() == Some(&sash.split_path);
+            if is_active {
+                scene.push_finite_quad(Quad::new(sash.rect).with_background(theme.sash_hover));
             } else {
-                theme.panel_border
-            };
-            scene.push_finite_quad(Quad::new(sash.rect).with_background(color));
+                scene.push_finite_quad(
+                    Quad::new(sash.border).with_background(theme.chrome.editor_group_border),
+                );
+            }
         }
 
         // Render any open Breadcrumbs sibling picker dropdown above editor panes.
@@ -6986,15 +7108,9 @@ impl View for EditorAreaView {
                     return EventResult::Ignored;
                 }
 
-                // 1. Check split sashes first (with 2px hit tolerance)
+                // 1. Check split sashes first (their 4 px drag area)
                 for sash in self.model.compute_sashes(bounds) {
-                    let hit_rect = Rect::from_xywh(
-                        sash.rect.min_x() - 2.0,
-                        sash.rect.min_y() - 2.0,
-                        sash.rect.width() + 4.0,
-                        sash.rect.height() + 4.0,
-                    );
-                    if hit_rect.contains(mouse.position) {
+                    if sash.rect.contains(mouse.position) {
                         self.context_menu_tab = None;
                         self.active_sash_drag = Some((sash.split_path, sash.parent_bounds));
                         return EventResult::Consumed;
@@ -7058,15 +7174,26 @@ impl View for EditorAreaView {
                             self.last_action = Some(EditorAreaAction::TitleMenu);
                             return EventResult::Consumed;
                         }
-                        if let Some((left_btn, right_btn)) =
-                            self.tab_scroll_button_rects(group_id, group_rect, &font)
+                        if let Some((track, thumb)) =
+                            self.tab_scrollbar_rects(group_id, group_rect, &font)
                         {
-                            if left_btn.contains(mouse.position) {
-                                self.scroll_tab_bar(group_id, -120.0, group_rect.width(), &font);
-                                return EventResult::Consumed;
-                            }
-                            if right_btn.contains(mouse.position) {
-                                self.scroll_tab_bar(group_id, 120.0, group_rect.width(), &font);
+                            if mouse.button == MouseButton::Left && track.contains(mouse.position) {
+                                let avail_w = track.width();
+                                let mut offset = self.tab_scroll_offset(group_id, avail_w, &font);
+                                if !thumb.contains(mouse.position) {
+                                    // Clicking the track centres the thumb under the pointer.
+                                    let half = thumb.width() * 0.5;
+                                    self.drag_tab_scrollbar(
+                                        group_id,
+                                        thumb.min_x() + half,
+                                        offset,
+                                        mouse.position.x,
+                                        bounds,
+                                    );
+                                    offset = self.tab_scroll_offset(group_id, avail_w, &font);
+                                }
+                                self.tab_scrollbar_drag =
+                                    Some((group_id, mouse.position.x, offset));
                                 return EventResult::Consumed;
                             }
                         }
@@ -7225,6 +7352,10 @@ impl View for EditorAreaView {
                         .update_sash_ratio(&path, mouse.position, parent_bounds);
                     return EventResult::Consumed;
                 }
+                if let Some((gid, start_x, start_offset)) = self.tab_scrollbar_drag {
+                    self.drag_tab_scrollbar(gid, start_x, start_offset, mouse.position.x, bounds);
+                    return EventResult::Consumed;
+                }
 
                 let hover_changed = self.update_tab_hover(bounds, mouse.position);
 
@@ -7266,6 +7397,9 @@ impl View for EditorAreaView {
                 }
             }
             InputEvent::MouseUp(mouse) => {
+                if self.tab_scrollbar_drag.take().is_some() {
+                    return EventResult::Consumed;
+                }
                 if let Some(drag) = self.active_tab_drag.take() {
                     if drag.active {
                         self.active_tab_drag = Some(drag.clone());
@@ -8235,7 +8369,7 @@ mod tests {
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].0, 0);
         assert_eq!(rects[1].0, gid1);
-        assert!(rects[1].1.min_x() >= rects[0].1.max_x() + SASH_THICKNESS - 0.1);
+        assert!(rects[1].1.min_x() >= rects[0].1.max_x() + GROUP_BORDER_WIDTH - 0.1);
 
         // Shared TextDocument across group 0 and group 1 with isolated cursor & scroll
         area_view
@@ -8607,6 +8741,106 @@ mod tests {
             .to_vec();
         assert_eq!(ranges1.len(), 2);
         assert_eq!(ranges0, ranges1);
+    }
+
+    /// Hand-test note P6: the active tab scrolls fully into view, also after a hand scroll,
+    /// and the strip shows a thin scrollbar on hover instead of arrow buttons.
+    #[test]
+    fn active_tab_scrolls_fully_into_view_and_strip_has_thin_scrollbar() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let font = FontMetrics::default_ui();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        for i in 0..12 {
+            view.open_file(
+                &format!("file:///demo/module_{i}.py"),
+                &format!("module_{i}.py"),
+                "x = 1\n",
+                false,
+            );
+        }
+        let strip_right = |view: &EditorAreaView| {
+            view.tab_scrollbar_rects(0, bounds, &font).expect("overflow").0.max_x()
+        };
+        let active_rect = |view: &EditorAreaView| {
+            let active = view.model.groups[0].active_tab_index.unwrap();
+            view.tab_rects_for_group(0, bounds, &font)[active].1
+        };
+        // The last tab is active and ends exactly at the strip's right edge.
+        assert!(active_rect(&view).max_x() <= strip_right(&view) + 0.01);
+        assert!(active_rect(&view).min_x() >= bounds.min_x());
+
+        // Scroll by hand to the start, then activate a tab that is out of view.
+        view.scroll_tab_bar(0, -10_000.0, bounds.width(), &font);
+        assert!(active_rect(&view).max_x() > strip_right(&view));
+        view.model.groups[0].active_tab_index = Some(10);
+        let r = active_rect(&view);
+        assert!(r.max_x() <= strip_right(&view) + 0.01 && r.min_x() >= bounds.min_x() - 0.01);
+
+        // The scrollbar thumb shows only while the strip is hovered.
+        let thumb_drawn = |view: &EditorAreaView| {
+            let (_, thumb) = view.tab_scrollbar_rects(0, bounds, &font).unwrap();
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            scene.quads().iter().any(|q| q.bounds == thumb)
+        };
+        assert!(!thumb_drawn(&view));
+        assert!(view.update_editor_pointer(Some(Point::new(50.0, 10.0)), bounds));
+        assert_eq!(view.hovered_tab_bar, Some(0));
+        assert!(thumb_drawn(&view));
+    }
+
+    /// Hand-test note P8: the Settings tab shows the settings codicon and has no breadcrumbs.
+    #[test]
+    fn settings_tab_has_settings_icon_and_no_breadcrumbs() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        view.model.groups[0].open_tab(SETTINGS_EDITOR_URI, "Settings", false);
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        assert!(view.breadcrumbs_rect_for_group(0, bounds).is_none());
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let icon = rustcode_platform::render::codicon("settings").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == icon && r.origin.y < 35.0));
+    }
+
+    /// Hand-test note P4: split groups get no outline; the active tab marks the active group.
+    #[test]
+    fn active_split_group_has_no_outline() {
+        let mut area_view = EditorAreaView::new(EditorArea::new());
+        area_view.open_file("file:///demo/a.rs", "a.rs", "fn a() {}\n", false);
+        area_view.split_active_group(SplitDirection::Horizontal);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        area_view.render(bounds, &theme, &font, &mut scene);
+        for (_, rect) in area_view.model.compute_group_rects(bounds) {
+            assert!(
+                !scene
+                    .quads()
+                    .iter()
+                    .any(|q| q.bounds == rect && q.border_color.is_some()),
+                "group {rect:?} is outlined"
+            );
+        }
+    }
+
+    #[test]
+    fn split_groups_are_separated_by_a_1px_border_under_a_4px_sash() {
+        let mut area_view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1001.0, 600.0);
+        area_view.split_active_group(SplitDirection::Horizontal);
+        let rects = area_view.model.compute_group_rects(bounds);
+        let gap = rects[1].1.min_x() - rects[0].1.max_x();
+        assert!((gap - GROUP_BORDER_WIDTH).abs() < 0.01, "gap {gap}");
+        let sash = area_view.model.compute_sashes(bounds).pop().unwrap();
+        assert!((sash.border.width() - GROUP_BORDER_WIDTH).abs() < 0.01);
+        assert!((sash.rect.width() - SASH_THICKNESS).abs() < 0.01);
+        let border_center = sash.border.min_x() + sash.border.width() * 0.5;
+        let sash_center = sash.rect.min_x() + sash.rect.width() * 0.5;
+        assert!((border_center - sash_center).abs() < 0.01);
     }
 
     #[test]
@@ -9034,7 +9268,7 @@ mod tests {
         assert_eq!(fixed_rects[0].1.width(), 150.0);
 
         // Manual horizontal scroll via ScrollWheel over overflowing tab bar
-        assert!(view.tab_scroll_button_rects(0, bounds, &font).is_some());
+        assert!(view.tab_scrollbar_rects(0, bounds, &font).is_some());
         view.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(100.0, 15.0), 0.0, 2.0)),
             bounds,
@@ -9275,26 +9509,26 @@ mod tests {
         view.lock_group(0);
         view.render(bounds, &theme, &font, &mut Scene::new());
 
-        let (left_btn, right_btn) = view
-            .tab_scroll_button_rects(0, bounds, &font)
-            .expect("overflowing locked group should have scroll buttons");
+        let (track, thumb) = view
+            .tab_scrollbar_rects(0, bounds, &font)
+            .expect("overflowing locked group should have a tab scrollbar");
         let lock_rect = view
             .lock_badge_rect_for_group(0, bounds)
             .expect("locked group badge rect");
         assert!(
-            right_btn.max_x() <= lock_rect.min_x(),
-            "right scroll button ({:?}) must not overlap lock badge ({:?})",
-            right_btn,
+            track.max_x() <= lock_rect.min_x(),
+            "tab scrollbar ({:?}) must not overlap lock badge ({:?})",
+            track,
             lock_rect
         );
-        assert!(left_btn.max_x() <= right_btn.min_x());
+        assert!(thumb.max_x() <= track.max_x() + 0.01);
 
-        // Clicking left_btn scrolls back left (active tab is at far right initially)
+        // Clicking the left end of the track scrolls back left (active tab is at far right)
         let before = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
         assert_eq!(
             view.handle_event(
                 &InputEvent::MouseDown(MouseEvent::new(
-                    Point::new(left_btn.min_x() + 5.0, left_btn.min_y() + 10.0),
+                    Point::new(track.min_x() + 2.0, track.min_y() + 1.0),
                     MouseButton::Left,
                 )),
                 bounds,

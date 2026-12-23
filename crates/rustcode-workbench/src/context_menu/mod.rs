@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use rustcode_base::context_key::{ContextKeyExpr, ContextKeyService};
 use rustcode_ext_host::manifest::{MenuContribution, SubmenuContribution};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
+    EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
     Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use std::collections::{HashMap, HashSet};
@@ -1824,10 +1824,13 @@ impl WorkbenchContextMenu {
             spread: 0.0,
             color: Rgba::new(0.0, 0.0, 0.0, 0.45),
         });
+        // VS Code menus: 5 px corners, items inset 4 px with 3 px corners, labels after a
+        // 2em check column, and a chevron-right codicon for submenus.
         scene.push_finite_quad(
             Quad::new(rect)
                 .with_background(theme.widgets.menu_bg)
-                .with_border_edges(theme.widgets.menu_border, Edges::all(1.0)),
+                .with_border(theme.widgets.menu_border, 1.0)
+                .with_corner_radius(MENU_CORNER_RADIUS),
         );
 
         let mut cur_y = rect.min_y() + Self::PAD_V;
@@ -1855,22 +1858,24 @@ impl WorkbenchContextMenu {
                         break;
                     }
                     let row_rect = Rect::from_xywh(
-                        rect.min_x() + 2.0,
+                        rect.min_x() + MENU_ITEM_INSET,
                         cur_y,
-                        (rect.width() - 4.0).max(0.0),
+                        (rect.width() - MENU_ITEM_INSET * 2.0).max(0.0),
                         Self::ITEM_HEIGHT,
                     );
                     let highlighted = selected_item == Some(idx);
                     if highlighted {
                         scene.push_finite_quad(
-                            Quad::new(row_rect).with_background(theme.widgets.menu_selection_bg),
+                            Quad::new(row_rect)
+                                .with_background(theme.widgets.menu_selection_bg)
+                                .with_corner_radius(3.0),
                         );
                     }
                     let text_y = cur_y + ((Self::ITEM_HEIGHT - font.line_height) * 0.5).max(0.0);
                     scene.push_finite_text(
                         GlyphRun::new(
                             label.clone(),
-                            Point::new(row_rect.min_x() + 10.0, text_y),
+                            Point::new(row_rect.min_x() + MENU_LABEL_PAD_LEFT, text_y),
                             row_rect,
                             if highlighted {
                                 theme.chrome.menu_selection_fg
@@ -1904,16 +1909,18 @@ impl WorkbenchContextMenu {
                         break;
                     }
                     let row_rect = Rect::from_xywh(
-                        rect.min_x() + 2.0,
+                        rect.min_x() + MENU_ITEM_INSET,
                         cur_y,
-                        (rect.width() - 4.0).max(0.0),
+                        (rect.width() - MENU_ITEM_INSET * 2.0).max(0.0),
                         Self::ITEM_HEIGHT,
                     );
                     let highlighted =
                         selected_item == Some(idx) || opened_child_index == Some(idx);
                     if highlighted {
                         scene.push_finite_quad(
-                            Quad::new(row_rect).with_background(theme.widgets.menu_selection_bg),
+                            Quad::new(row_rect)
+                                .with_background(theme.widgets.menu_selection_bg)
+                                .with_corner_radius(3.0),
                         );
                     }
                     let text_y = cur_y + ((Self::ITEM_HEIGHT - font.line_height) * 0.5).max(0.0);
@@ -1925,27 +1932,25 @@ impl WorkbenchContextMenu {
                     scene.push_finite_text(
                         GlyphRun::new(
                             label.clone(),
-                            Point::new(row_rect.min_x() + 10.0, text_y),
+                            Point::new(row_rect.min_x() + MENU_LABEL_PAD_LEFT, text_y),
                             row_rect,
                             fg,
                             font.font_size,
                         )
                         .with_font_metrics(font),
                     );
-                    let chevron = "▸";
-                    let cw = font.text_width_sized(chevron, font.font_size * 0.95);
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            chevron.to_string(),
-                            Point::new(
-                                (row_rect.max_x() - cw - 10.0).max(row_rect.min_x()),
-                                text_y,
-                            ),
-                            row_rect,
-                            fg,
-                            font.font_size * 0.95,
-                        )
-                        .with_font_metrics(font),
+                    crate::hover::push_centered_codicon(
+                        scene,
+                        "$(chevron-right)",
+                        Rect::from_xywh(
+                            (row_rect.max_x() - 26.0).max(row_rect.min_x()),
+                            row_rect.min_y(),
+                            20.0,
+                            row_rect.height(),
+                        ),
+                        16.0,
+                        fg,
+                        font,
                     );
                     cur_y += Self::ITEM_HEIGHT;
                 }
@@ -1953,6 +1958,13 @@ impl WorkbenchContextMenu {
         }
     }
 }
+
+/// Corner radius of VS Code's menus.
+pub(crate) const MENU_CORNER_RADIUS: f32 = 5.0;
+/// Horizontal inset of a menu item (and its highlight) inside the menu.
+pub(crate) const MENU_ITEM_INSET: f32 = 4.0;
+/// Space before a menu label: VS Code's 2em check-mark column.
+pub(crate) const MENU_LABEL_PAD_LEFT: f32 = 22.0;
 
 impl View for WorkbenchContextMenu {
     fn render(
@@ -2111,6 +2123,56 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyEvent, MouseEvent, MouseMoveEvent};
+
+    /// Hand-test note P9: rounded menu, chevron-right codicon for submenus, 2em label padding.
+    #[test]
+    fn menu_has_rounded_corners_chevron_codicon_and_left_padding() {
+        let mut menu = WorkbenchContextMenu::default();
+        menu.open(
+            "explorer/context",
+            Point::new(20.0, 20.0),
+            vec![
+                MenuDisplayEntry::Item {
+                    command: "a".into(),
+                    label: "Cut".into(),
+                    shortcut: None,
+                },
+                MenuDisplayEntry::Submenu {
+                    id: "s".into(),
+                    label: "Share".into(),
+                    entries: vec![MenuDisplayEntry::Item {
+                        command: "b".into(),
+                        label: "Copy Link".into(),
+                        shortcut: None,
+                    }],
+                },
+            ],
+            None,
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        menu.render(bounds, &theme, &font, &mut scene);
+        let rect = menu.compute_level_rects(bounds, &font)[0];
+        let radius = scene
+            .quads()
+            .iter()
+            .find(|q| q.bounds == rect)
+            .map(|q| q.corner_radii.top_left)
+            .expect("menu panel");
+        assert_eq!(radius, MENU_CORNER_RADIUS);
+        let chevron = rustcode_platform::render::codicon("chevron-right").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == chevron));
+        assert!(!scene.contains_text("▸"));
+        let cut = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text == "Cut")
+            .cloned()
+            .unwrap();
+        assert!(cut.origin.x - rect.min_x() >= MENU_ITEM_INSET + MENU_LABEL_PAD_LEFT - 0.01);
+    }
 
     #[test]
     fn test_context_menu_registry_when_clause_group_sort_and_contributions() {

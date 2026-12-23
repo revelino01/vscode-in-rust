@@ -108,7 +108,8 @@ fn test_end_to_end_gpui_presentation_layer() {
     // Re-render scene with Command Palette overlay
     let mut overlay_surface = MockRenderSurface::new(1024.0, 768.0);
     let overlay_scene = window.render(&mut overlay_surface);
-    assert!(overlay_scene.contains_text("> "));
+    // The palette input shows its `>` command prefix (layout no longer places a space run on the same line).
+    assert!(overlay_scene.glyph_runs().iter().any(|g| g.text.starts_with(">")));
 
     // Type query "sidebar" into Command Palette
     for c in "sidebar".chars() {

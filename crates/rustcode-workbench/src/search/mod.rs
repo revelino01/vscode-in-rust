@@ -711,6 +711,7 @@ impl SearchView {
                         files_modified: 1,
                         total_replacements: file_outcome.replacements,
                         modified_files: vec![file_outcome.clone()],
+                        ..Default::default()
                     });
                 }
                 self.execute_search(folders);
@@ -748,6 +749,7 @@ impl SearchView {
                         files_modified: 1,
                         total_replacements: file_outcome.replacements,
                         modified_files: vec![file_outcome.clone()],
+                        ..Default::default()
                     });
                 }
                 self.execute_search(folders);

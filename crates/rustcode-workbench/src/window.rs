@@ -6281,9 +6281,19 @@ impl WorkbenchWindow {
         self.view.search_view.next_debounce_deadline()
     }
 
+    /// Search and Replace in Files read files that aren't UTF-8 as the editor does
+    /// (`files.autoGuessEncoding`).
+    fn sync_search_encoding_setting(&mut self) {
+        self.view.search_view.query.auto_guess_encoding = self
+            .config
+            .get::<bool>("files.autoGuessEncoding")
+            .unwrap_or(false);
+    }
+
     /// Launch a workspace search (asynchronously on a cancellable worker thread when
     /// background execution is enabled, or synchronously in headless mode).
     pub fn start_workspace_search(&mut self) {
+        self.sync_search_encoding_setting();
         if let Some(prev) = self.search_job.take() {
             prev.cancel();
         }
@@ -6440,6 +6450,7 @@ impl WorkbenchWindow {
         if self.view.search_view.query.query.trim().is_empty() {
             return;
         }
+        self.sync_search_encoding_setting();
         if self.view.search_view.results.file_results.is_empty() {
             // No results shown yet (search still pending): count what Replace All would change.
             let open_buffers = self.collect_open_editor_buffers();
@@ -6467,6 +6478,7 @@ impl WorkbenchWindow {
     }
 
     pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
+        self.sync_search_encoding_setting();
         if self.view.search_view.query.query.trim().is_empty() {
             return Ok(WorkspaceReplaceResult::default());
         }
@@ -6557,6 +6569,18 @@ impl WorkbenchWindow {
         }
 
         self.view.search_view.last_error = None;
+        if !outcome.skipped_files.is_empty() {
+            let reasons: Vec<&str> = outcome
+                .skipped_files
+                .iter()
+                .map(|(_, r)| r.as_str())
+                .collect();
+            self.view.notifications.push_builtin_info(
+                "builtin:searchReplaceSkipped",
+                &reasons.join("\n"),
+                &[],
+            );
+        }
         self.view.search_view.last_replace_result = Some(outcome.clone());
         self.start_workspace_search();
         self.request_scm_refresh();
@@ -6567,6 +6591,7 @@ impl WorkbenchWindow {
         &mut self,
         path: &Path,
     ) -> Result<Option<ReplaceFileOutcome>, String> {
+        self.sync_search_encoding_setting();
         let outcome = if let Some(dirty_out) = self.try_replace_in_dirty_open_editor(path, None)? {
             (dirty_out.replacements > 0).then_some(dirty_out)
         } else {
@@ -6588,6 +6613,7 @@ impl WorkbenchWindow {
                 files_modified: 1,
                 total_replacements: modified.replacements,
                 modified_files: vec![modified.clone()],
+                ..Default::default()
             });
             self.request_scm_refresh();
         }
@@ -6602,6 +6628,7 @@ impl WorkbenchWindow {
         start_col: usize,
         end_col: usize,
     ) -> Result<Option<ReplaceFileOutcome>, String> {
+        self.sync_search_encoding_setting();
         let outcome = if let Some(dirty_out) =
             self.try_replace_in_dirty_open_editor(path, Some((line, start_col, end_col)))?
         {
@@ -6628,6 +6655,7 @@ impl WorkbenchWindow {
                 files_modified: 1,
                 total_replacements: modified.replacements,
                 modified_files: vec![modified.clone()],
+                ..Default::default()
             });
             self.request_scm_refresh();
         }

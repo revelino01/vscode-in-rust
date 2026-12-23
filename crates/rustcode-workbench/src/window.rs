@@ -236,6 +236,7 @@ mod debug_setup;
 mod git_jobs;
 mod marketplace_jobs;
 mod notebooks;
+mod palette_history;
 mod parity_commands;
 mod phase4_editor;
 mod phase5_workbench;
@@ -1656,6 +1657,7 @@ impl WorkbenchWindow {
     pub fn restore_workspace_backups(&mut self) -> usize {
         let entries = self.backup_service.load_workspace_backups();
         if entries.is_empty() {
+            self.view.editor_area.pending_session_tab_plan = None;
             return 0;
         }
         let count = entries.len();
@@ -1747,6 +1749,8 @@ impl WorkbenchWindow {
             self.backup_service.stage_dirty(entry);
         }
 
+        // Backups opened in the active group; put them back where the session had them.
+        self.view.editor_area.apply_pending_session_tab_plan();
         self.view.editor_area.sync_dirty_states();
         self.view
             .editor_area
@@ -2195,6 +2199,7 @@ impl WorkbenchWindow {
     pub fn set_storage_backend(&mut self, backend: Arc<dyn StorageBackend>) {
         self.storage_backend = backend;
         self.recompute_trust_banner_state();
+        self.load_command_palette_history();
     }
 
     pub fn with_dap_client(mut self, client: Arc<DapClient>) -> Self {
@@ -10023,6 +10028,9 @@ impl WorkbenchWindow {
     ) {
         match action {
             WorkbenchAction::ExecuteCommand(cmd) => {
+                if self.view.command_palette_history.first() == Some(&cmd) {
+                    self.persist_command_palette_history();
+                }
                 if !self.handle_quick_open_dynamic_command(&cmd) {
                     self.execute_command_from_dispatch(&cmd);
                     self.handle_builtin_command_effects(&cmd);

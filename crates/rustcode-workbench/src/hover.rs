@@ -460,6 +460,26 @@ impl WorkbenchView {
                         HoverTarget::new(format!("panel:{id}"), toolbar_hover_rect(*rect))
                             .with_tooltip(tip, TooltipPlacement::Below),
                     )
+                })
+                .or_else(|| {
+                    // Terminal actions in the panel title bar.
+                    let terminal_active = ViewPlacementRegistry::normalize_view_id(
+                        &self.layout.active_panel_tab,
+                    ) == "terminal";
+                    let title_row = Rect::from_xywh(
+                        regions.panel.min_x(),
+                        regions.panel.min_y(),
+                        regions.panel.width(),
+                        26.0,
+                    );
+                    if !terminal_active || !title_row.contains(pos) {
+                        return None;
+                    }
+                    let (key, rect, tip) = self.terminal_panel.toolbar_hover_target(pos)?;
+                    Some(
+                        HoverTarget::new(format!("terminal:{key}"), toolbar_hover_rect(rect))
+                            .with_tooltip(tip, TooltipPlacement::Below),
+                    )
                 });
         } else if self.layout.sidebar_visible && regions.sidebar.contains(pos) {
             match ViewPlacementRegistry::normalize_view_id(&self.layout.active_sidebar_view) {

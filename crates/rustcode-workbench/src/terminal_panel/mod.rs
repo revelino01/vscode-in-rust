@@ -311,6 +311,8 @@ pub enum TerminalClickTarget {
     ProfileDropdownButton,
     SelectProfile(String),
     ToggleTabsSidebar,
+    /// The `...` (Views and More Actions) toolbar button.
+    MoreActionsButton,
     SplitDivider {
         tab_index: usize,
         divider_index: usize,
@@ -361,11 +363,25 @@ struct TerminalPanelLayout {
     new_btn_rect: Rect,
     profile_btn_rect: Rect,
     split_btn_rect: Rect,
-    clear_btn_rect: Rect,
     kill_btn_rect: Rect,
-    sidebar_toggle_rect: Rect,
+    more_btn_rect: Rect,
     pane_rects: Vec<(String, Rect)>,
     divider_rects: Vec<(usize, usize, Rect, SplitOrientation)>,
+}
+
+/// Where the terminal's toolbar goes when the terminal sits in the panel: the panel's own title
+/// bar row, which ends at the terminal's top edge. VS Code shows the terminal actions (and, with
+/// one terminal, its icon and name) there instead of in a row of their own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalTitleBarSlot {
+    /// Height of the host title bar row directly above the terminal's bounds.
+    pub height: f32,
+    /// Leftmost x the toolbar may use (where the panel's view tabs end).
+    pub min_x: f32,
+    /// Rightmost x the toolbar may use (where the panel's own actions begin).
+    pub max_x: f32,
+    /// Pointer position, for the toolbar hover highlight.
+    pub hover: Option<Point>,
 }
 
 pub struct TerminalPanelView {
@@ -417,6 +433,10 @@ pub struct TerminalPanelView {
     last_ui_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
     last_layout_bounds: RwLock<Option<Rect>>,
+    /// `Some` while the toolbar lives in the host's title bar (see [`TerminalTitleBarSlot`]).
+    title_bar_slot: RwLock<Option<TerminalTitleBarSlot>>,
+    /// The `...` menu under the toolbar (Clear Terminal, Show/Hide Tabs).
+    pub more_menu_open: bool,
 }
 
 impl Default for TerminalPanelView {
@@ -479,6 +499,8 @@ impl TerminalPanelView {
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
+            title_bar_slot: RwLock::new(None),
+            more_menu_open: false,
         }
     }
 
@@ -681,6 +703,9 @@ impl TerminalPanelView {
     /// VS Code's dropdown menus do; ArrowUp/ArrowDown/Enter pick from it. Call before the
     /// event is routed anywhere else. Returns `true` when the event was used up.
     pub fn dismiss_profile_dropdown_for(&mut self, event: &InputEvent) -> bool {
+        if self.more_menu_open {
+            return self.dismiss_more_menu_for(event);
+        }
         if !self.profile_dropdown.open {
             return false;
         }
@@ -738,6 +763,30 @@ impl TerminalPanelView {
         }
     }
 
+    /// Close the toolbar's `...` menu on Escape (used up) or on a click outside it (passed on).
+    fn dismiss_more_menu_for(&mut self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::KeyDown(key) => {
+                self.more_menu_open = false;
+                key.key == KeyCode::Escape
+            }
+            InputEvent::MouseDown(mouse) => {
+                let tabs_shown = self.tabs_sidebar_visible();
+                let rows = render_overlays::more_actions_menu_rows(tabs_shown);
+                let inside = self.click_targets.read().iter().any(|(rect, target)| {
+                    (*target == TerminalClickTarget::MoreActionsButton
+                        || rows.iter().any(|(_, row, _)| row == target))
+                        && rect.contains(mouse.position)
+                });
+                if !inside {
+                    self.more_menu_open = false;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Spawn a new terminal from a named/ID profile in `profile_registry`.
     pub fn create_terminal_from_profile(
         &mut self,
@@ -775,6 +824,41 @@ impl TerminalPanelView {
             terminal_id: id.clone(),
         });
         Ok(id)
+    }
+
+    /// Put the toolbar into the host's title bar row above the terminal (`Some`), or give the
+    /// terminal a toolbar row of its own (`None`). The host calls this each time it draws.
+    pub fn set_title_bar_slot(&self, slot: Option<TerminalTitleBarSlot>) {
+        *self.title_bar_slot.write() = slot;
+    }
+
+    pub fn title_bar_slot(&self) -> Option<TerminalTitleBarSlot> {
+        *self.title_bar_slot.read()
+    }
+
+    /// The toolbar button under `pos` as of the last draw, with its tooltip, for the host's
+    /// shared hover highlight and tooltip.
+    pub fn toolbar_hover_target(&self, pos: Point) -> Option<(&'static str, Rect, &'static str)> {
+        self.click_targets
+            .read()
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pos))
+            .and_then(|(r, t)| {
+                let (key, tip) = match t {
+                    TerminalClickTarget::NewButton => ("new", "New Terminal (Ctrl+Shift+`)"),
+                    TerminalClickTarget::ProfileDropdownButton => {
+                        ("profile", "Launch Profile...")
+                    }
+                    TerminalClickTarget::SplitButton => ("split", "Split Terminal (Ctrl+Shift+5)"),
+                    TerminalClickTarget::KillButton => ("kill", "Kill Terminal"),
+                    TerminalClickTarget::MoreActionsButton => {
+                        ("more", "Views and More Actions...")
+                    }
+                    _ => return None,
+                };
+                Some((key, *r, tip))
+            })
     }
 
     /// Toggle right-side Terminal Tabs sidebar visibility.
@@ -2528,47 +2612,68 @@ impl TerminalPanelView {
     }
 
     fn compute_layout(&self, bounds: Rect, font: &FontMetrics) -> TerminalPanelLayout {
-        let header_h = 26.0f32.min(bounds.height().max(0.0));
-        let header_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), header_h);
-        let body_rect = Rect::from_xywh(
-            bounds.min_x(),
-            bounds.min_y() + header_h,
-            bounds.width(),
-            (bounds.height() - header_h).max(0.0),
-        );
+        // In the panel the toolbar sits in the panel's title bar above `bounds` and the
+        // terminal keeps all of its height; elsewhere it takes a row of its own.
+        let (header_rect, body_rect) = match self.title_bar_slot() {
+            Some(slot) => {
+                let h = slot.height.max(0.0);
+                let min_x = slot.min_x.clamp(bounds.min_x(), bounds.max_x());
+                let max_x = slot.max_x.clamp(min_x, bounds.max_x());
+                (
+                    Rect::from_xywh(min_x, bounds.min_y() - h, max_x - min_x, h),
+                    bounds,
+                )
+            }
+            None => {
+                let header_h = 26.0f32.min(bounds.height().max(0.0));
+                (
+                    Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), header_h),
+                    Rect::from_xywh(
+                        bounds.min_x(),
+                        bounds.min_y() + header_h,
+                        bounds.width(),
+                        (bounds.height() - header_h).max(0.0),
+                    ),
+                )
+            }
+        };
+        let header_h = header_rect.height();
 
-        // Icon buttons sized like VS Code's view title actions.
-        let sidebar_toggle_w = 22.0;
-        let kill_w = 22.0;
-        let clear_w = 22.0;
-        let split_w = 22.0;
+        // VS Code's terminal title actions, right to left: `...`, Kill (trash), Split, the
+        // launch-profile chevron and New (+), sized like its view title actions.
+        let btn_w = 22.0;
         let profile_w = 16.0;
-        let new_w = 22.0;
         let gap = 4.0;
-        let pad_r = 5.0;
+        let pad_r = 4.0;
+        let min_x = header_rect.min_x();
 
-        let sidebar_toggle_x =
-            (header_rect.max_x() - pad_r - sidebar_toggle_w).max(header_rect.min_x());
-        let kill_x = (sidebar_toggle_x - gap - kill_w).max(header_rect.min_x());
-        let clear_x = (kill_x - gap - clear_w).max(header_rect.min_x());
-        let split_x = (clear_x - gap - split_w).max(header_rect.min_x());
-        let profile_x = (split_x - gap - profile_w).max(header_rect.min_x());
-        let new_x = (profile_x - 1.0 - new_w).max(header_rect.min_x());
+        let more_x = header_rect.max_x() - pad_r - btn_w;
+        let kill_x = more_x - gap - btn_w;
+        let split_x = kill_x - gap - btn_w;
+        let profile_x = split_x - gap - profile_w;
+        let new_x = profile_x - 1.0 - btn_w;
 
         let btn_h = (header_h - 4.0).max(0.0);
         let btn_y = header_rect.min_y() + 2.0;
+        // A button that does not fit is left out rather than drawn over its neighbours.
+        let button = |x: f32, w: f32| {
+            if x >= min_x {
+                Rect::from_xywh(x, btn_y, w, btn_h)
+            } else {
+                Rect::zero()
+            }
+        };
 
-        let new_btn_rect = Rect::from_xywh(new_x, btn_y, new_w, btn_h);
-        let profile_btn_rect = Rect::from_xywh(profile_x, btn_y, profile_w, btn_h);
-        let split_btn_rect = Rect::from_xywh(split_x, btn_y, split_w, btn_h);
-        let clear_btn_rect = Rect::from_xywh(clear_x, btn_y, clear_w, btn_h);
-        let kill_btn_rect = Rect::from_xywh(kill_x, btn_y, kill_w, btn_h);
-        let sidebar_toggle_rect = Rect::from_xywh(sidebar_toggle_x, btn_y, sidebar_toggle_w, btn_h);
+        let new_btn_rect = button(new_x, btn_w);
+        let profile_btn_rect = button(profile_x, profile_w);
+        let split_btn_rect = button(split_x, btn_w);
+        let kill_btn_rect = button(kill_x, btn_w);
+        let more_btn_rect = button(more_x, btn_w);
 
         // Terminals are listed once, like VS Code: in the tabs list on the right when it shows,
-        // otherwise as the active terminal's icon and name in the toolbar (no close button;
+        // otherwise as the active terminal's icon and name just left of `+` (no close button;
         // the trash action kills it).
-        let tabs_max_x = (new_x - 4.0).max(header_rect.min_x());
+        let tabs_max_x = (new_x - 4.0).max(min_x);
         let mut tab_rects = Vec::new();
         if !self.tabs_sidebar_rendered(body_rect) {
             if let Some((idx, tab)) = self
@@ -2577,11 +2682,12 @@ impl TerminalPanelView {
                 .and_then(|idx| self.manager.tabs().get(idx).map(|t| (idx, t)))
             {
                 let label = self.toolbar_terminal_label(tab);
-                let x = header_rect.min_x() + 6.0;
+                let room = (tabs_max_x - min_x - 2.0).max(0.0);
                 let tab_w = (measure_label_width(&label, font, font.font_size * 0.85) + 12.0)
-                    .min((tabs_max_x - x).max(0.0));
+                    .min(room);
                 if tab_w > 0.0 {
-                    let tab_rect = Rect::from_xywh(x, header_rect.min_y(), tab_w, header_h);
+                    let tab_rect =
+                        Rect::from_xywh(tabs_max_x - tab_w, header_rect.min_y(), tab_w, header_h);
                     tab_rects.push((idx, tab_rect, Rect::zero()));
                 }
             }
@@ -2691,9 +2797,8 @@ impl TerminalPanelView {
             new_btn_rect,
             profile_btn_rect,
             split_btn_rect,
-            clear_btn_rect,
             kill_btn_rect,
-            sidebar_toggle_rect,
+            more_btn_rect,
             pane_rects,
             divider_rects,
         }
@@ -2708,9 +2813,8 @@ impl TerminalPanelView {
         targets.push((layout.new_btn_rect, TerminalClickTarget::NewButton));
         targets.push((layout.profile_btn_rect, TerminalClickTarget::ProfileDropdownButton));
         targets.push((layout.split_btn_rect, TerminalClickTarget::SplitButton));
-        targets.push((layout.clear_btn_rect, TerminalClickTarget::ClearButton));
         targets.push((layout.kill_btn_rect, TerminalClickTarget::KillButton));
-        targets.push((layout.sidebar_toggle_rect, TerminalClickTarget::ToggleTabsSidebar));
+        targets.push((layout.more_btn_rect, TerminalClickTarget::MoreActionsButton));
         for (id, pane_rect) in &layout.pane_rects {
             targets.push((*pane_rect, TerminalClickTarget::FocusPane(id.clone())));
         }
@@ -2796,19 +2900,19 @@ impl TerminalPanelView {
         );
         root.add_child(
             AccessibleNode::new(
-                "terminal.action.clear",
+                "terminal.action.kill",
                 AccessibleRole::Button,
-                "Clear Terminal",
-                layout.clear_btn_rect,
+                "Kill Terminal",
+                layout.kill_btn_rect,
             )
             .with_action("press"),
         );
         root.add_child(
             AccessibleNode::new(
-                "terminal.action.kill",
+                "terminal.action.more",
                 AccessibleRole::Button,
-                "Kill Terminal",
-                layout.kill_btn_rect,
+                "Views and More Actions...",
+                layout.more_btn_rect,
             )
             .with_action("press"),
         );
@@ -3414,12 +3518,16 @@ impl TerminalPanelView {
 
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.terminal.background));
 
-        // Header toolbar
-        scene.push_finite_quad(
-            Quad::new(layout.header_rect)
-                .with_background(theme.sidebar_bg)
-                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
-        );
+        // Toolbar: in the panel's title bar (drawn by the panel) or in a row of its own.
+        let title_bar_slot = self.title_bar_slot();
+        if title_bar_slot.is_none() {
+            scene.push_finite_quad(
+                Quad::new(layout.header_rect)
+                    .with_background(theme.sidebar_bg)
+                    .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+            );
+        }
+        let toolbar_hover = title_bar_slot.and_then(|s| s.hover);
 
         let active_tab_idx = self.manager.active_tab_index();
         for (idx, tab_rect, close_rect) in &layout.tab_rects {
@@ -3473,37 +3581,27 @@ impl TerminalPanelView {
             let _ = close_rect;
         }
 
-        let sidebar_on = layout.sidebar_rect.is_some();
         for (btn_rect, icon, highlighted) in [
             (layout.new_btn_rect, "$(add)", false),
             (layout.profile_btn_rect, "$(chevron-down)", self.profile_dropdown.open),
             (layout.split_btn_rect, "$(split-horizontal)", false),
-            (layout.clear_btn_rect, "$(clear-all)", false),
             (layout.kill_btn_rect, "$(trash)", false),
-            (layout.sidebar_toggle_rect, "$(layout-sidebar-right)", sidebar_on),
+            (layout.more_btn_rect, "$(ellipsis)", self.more_menu_open),
         ] {
-            if highlighted {
-                scene.push_finite_quad(
-                    Quad::new(btn_rect)
-                        .with_background(theme.activity_bar_active_border.with_alpha(0.3))
-                        .with_corner_radius(5.0),
+            if highlighted || crate::hover::is_hovered(toolbar_hover, btn_rect) {
+                crate::hover::push_toolbar_hover(
+                    scene,
+                    crate::hover::toolbar_hover_rect(btn_rect),
+                    theme,
                 );
             }
-            let icon_size = ui_font.font_size.min(btn_rect.width());
-            let _ = push_label_glyph_runs(
+            crate::hover::push_centered_codicon(
                 scene,
                 icon,
-                Point::new(
-                    btn_rect.min_x() + (btn_rect.width() - icon_size) / 2.0,
-                    btn_rect.min_y() + (btn_rect.height() - ui_font.line_height) / 2.0,
-                ),
                 btn_rect,
+                16.0f32.min(btn_rect.width()),
+                theme.interactive.icon_foreground,
                 ui_font,
-                icon_size,
-                theme.tab_active_fg,
-                false,
-                false,
-                false,
             );
         }
 
@@ -3644,6 +3742,16 @@ impl TerminalPanelView {
             self.profile_registry.profiles(),
             default_prof_id,
             layout.profile_btn_rect,
+            bounds,
+            theme,
+            ui_font,
+            scene,
+            &mut all_targets,
+        );
+        render_overlays::render_more_actions_menu(
+            self.more_menu_open,
+            self.tabs_sidebar_visible(),
+            layout.more_btn_rect,
             bounds,
             theme,
             ui_font,
@@ -3802,17 +3910,19 @@ impl View for TerminalPanelView {
 
         match event {
             InputEvent::MouseDown(mouse) => {
-                if !mouse.position.x.is_finite()
-                    || !mouse.position.y.is_finite()
-                    || !bounds.contains(mouse.position)
+                if !mouse.position.x.is_finite() || !mouse.position.y.is_finite() {
+                    return EventResult::Ignored;
+                }
+                let ui_font = self.last_ui_font.read().clone();
+                let layout = self.compute_layout(bounds, &ui_font);
+                // The toolbar may sit in the host's title bar, above `bounds`.
+                if !bounds.contains(mouse.position) && !layout.header_rect.contains(mouse.position)
                 {
                     return EventResult::Ignored;
                 }
 
-                let ui_font = self.last_ui_font.read().clone();
                 let term_font = self.last_font.read().clone();
                 let prev_bounds = *self.last_layout_bounds.read();
-                let layout = self.compute_layout(bounds, &ui_font);
                 let mut targets = self.build_click_targets(&layout);
                 // Preserve overlay & sidebar click targets captured during render when bounds match.
                 if prev_bounds == Some(bounds) {
@@ -3823,9 +3933,8 @@ impl View for TerminalPanelView {
                             TerminalClickTarget::NewButton
                                 | TerminalClickTarget::ProfileDropdownButton
                                 | TerminalClickTarget::SplitButton
-                                | TerminalClickTarget::ClearButton
                                 | TerminalClickTarget::KillButton
-                                | TerminalClickTarget::ToggleTabsSidebar
+                                | TerminalClickTarget::MoreActionsButton
                                 | TerminalClickTarget::SelectTab(_)
                                 | TerminalClickTarget::CloseTab(_)
                                 | TerminalClickTarget::FocusPane(_)
@@ -3840,6 +3949,8 @@ impl View for TerminalPanelView {
 
                 for (rect, target) in targets.into_iter().rev() {
                     if rect.contains(mouse.position) {
+                        // Any click closes the `...` menu; its own button toggles it below.
+                        let more_was_open = std::mem::take(&mut self.more_menu_open);
                         match target {
                             TerminalClickTarget::NewButton => {
                                 self.profile_dropdown.open = false;
@@ -3848,6 +3959,10 @@ impl View for TerminalPanelView {
                             TerminalClickTarget::ProfileDropdownButton => {
                                 self.profile_dropdown.open = !self.profile_dropdown.open;
                                 self.profile_dropdown.selected_index = 0;
+                            }
+                            TerminalClickTarget::MoreActionsButton => {
+                                self.profile_dropdown.open = false;
+                                self.more_menu_open = !more_was_open;
                             }
                             TerminalClickTarget::SelectProfile(profile_id) => {
                                 let _ = self.create_terminal_from_profile(&profile_id, None);
@@ -3999,6 +4114,7 @@ impl View for TerminalPanelView {
                     }
                 }
 
+                self.more_menu_open = false;
                 self.is_focused = true;
                 EventResult::Consumed
             }
@@ -5889,6 +6005,165 @@ mod tests {
         panel.pty_mode = false;
         assert!(panel.has_open_terminal());
         assert!(!TerminalPanelView::empty().has_open_terminal());
+    }
+
+    fn target_center(panel: &TerminalPanelView, want: &TerminalClickTarget) -> Point {
+        let rect = panel
+            .click_targets
+            .read()
+            .iter()
+            .find(|(_, t)| t == want)
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("no {want:?} target"));
+        Point::new(
+            rect.min_x() + rect.width() / 2.0,
+            rect.min_y() + rect.height() / 2.0,
+        )
+    }
+
+    /// Hand-test note P7: in the panel the toolbar sits in the panel title bar, not a row of its own.
+    #[test]
+    fn panel_hosted_toolbar_sits_in_the_title_bar_and_gives_the_terminal_its_full_height() {
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        // The panel's title bar is the 26 px row above the terminal's bounds.
+        let bounds = Rect::from_xywh(0.0, 526.0, 900.0, 214.0);
+        let slot = TerminalTitleBarSlot {
+            height: 26.0,
+            min_x: 300.0,
+            max_x: 846.0,
+            hover: None,
+        };
+
+        let mut own_row = TerminalPanelView::new();
+        let own_rows = own_row.compute_layout(bounds, &font).pane_area_rect.height();
+        own_row.resize_to_bounds(bounds);
+        let mut panel = TerminalPanelView::new();
+        panel.set_title_bar_slot(Some(slot));
+        let layout = panel.compute_layout(bounds, &font);
+        assert_eq!(layout.body_rect, bounds);
+        assert_eq!(layout.pane_area_rect.min_y(), bounds.min_y());
+        assert_eq!(layout.pane_area_rect.height(), own_rows + 26.0);
+        assert_eq!(layout.header_rect.max_y(), bounds.min_y());
+        for btn in [
+            layout.new_btn_rect,
+            layout.profile_btn_rect,
+            layout.split_btn_rect,
+            layout.kill_btn_rect,
+            layout.more_btn_rect,
+        ] {
+            assert!(btn.max_y() <= bounds.min_y() && btn.min_y() >= bounds.min_y() - 26.0);
+            assert!(btn.min_x() >= slot.min_x && btn.max_x() <= slot.max_x);
+        }
+        // Order as in VS Code: + v split trash ..., right-aligned before the panel's own actions.
+        assert!(layout.new_btn_rect.max_x() <= layout.profile_btn_rect.min_x());
+        assert!(layout.profile_btn_rect.max_x() <= layout.split_btn_rect.min_x());
+        assert!(layout.split_btn_rect.max_x() <= layout.kill_btn_rect.min_x());
+        assert!(layout.kill_btn_rect.max_x() <= layout.more_btn_rect.min_x());
+        assert!(layout.more_btn_rect.max_x() > slot.max_x - 10.0);
+        // With one terminal its icon and name sit just left of `+`.
+        let (_, label_rect, _) = layout.tab_rects[0];
+        assert!(label_rect.max_x() <= layout.new_btn_rect.min_x());
+        assert!(label_rect.min_x() >= slot.min_x);
+        // The grid gets the row back.
+        panel.resize_to_bounds(bounds);
+        assert!(
+            panel.manager.active_terminal().unwrap().rows
+                > own_row.manager.active_terminal().unwrap().rows
+        );
+
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        let title = panel.manager.active_terminal().unwrap().display_title().to_string();
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.trim() == title && r.origin.y < bounds.min_y()));
+        let ellipsis = rustcode_platform::render::codicon("ellipsis").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == ellipsis));
+        assert!(!scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == rustcode_platform::render::codicon("clear-all").unwrap().to_string()));
+
+        // `+` in the title bar is clicked through the terminal's own bounds.
+        let new_pt = target_center(&panel, &TerminalClickTarget::NewButton);
+        assert!(new_pt.y < bounds.min_y());
+        assert_eq!(
+            panel.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(new_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(panel.manager.tabs().len(), 2);
+        // Clicks elsewhere above the terminal are not its business.
+        assert_eq!(
+            panel.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(
+                    Point::new(100.0, bounds.min_y() - 10.0),
+                    MouseButton::Left
+                )),
+                bounds,
+            ),
+            EventResult::Ignored
+        );
+    }
+
+    #[test]
+    fn toolbar_more_menu_clears_the_terminal_and_toggles_the_tabs_list() {
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 260.0);
+        let mut panel = TerminalPanelView::new();
+        panel.manager.active_terminal_mut().unwrap().write_output("some output\n");
+        let click = |panel: &mut TerminalPanelView, pt: Point| {
+            panel.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(pt, MouseButton::Left)),
+                bounds,
+            )
+        };
+
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        let more = target_center(&panel, &TerminalClickTarget::MoreActionsButton);
+        click(&mut panel, more);
+        assert!(panel.more_menu_open);
+        scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Clear Terminal"));
+        assert!(scene.contains_text("Show Tabs"));
+        let clear = target_center(&panel, &TerminalClickTarget::ClearButton);
+        click(&mut panel, clear);
+        assert!(!panel.more_menu_open);
+        assert!(matches!(
+            panel.last_action,
+            Some(TerminalAction::ClearTerminal { .. })
+        ));
+
+        // Show Tabs turns the list on even with one terminal.
+        assert!(!panel.tabs_sidebar_visible());
+        scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        click(&mut panel, more);
+        scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        let show_tabs = target_center(&panel, &TerminalClickTarget::ToggleTabsSidebar);
+        click(&mut panel, show_tabs);
+        assert!(panel.tabs_sidebar_visible());
+
+        // Escape or a click elsewhere closes the menu.
+        panel.more_menu_open = true;
+        let escape = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+        assert!(panel.dismiss_profile_dropdown_for(&escape));
+        assert!(!panel.more_menu_open);
+        panel.more_menu_open = true;
+        let away = InputEvent::MouseDown(MouseEvent::new(
+            Point::new(20.0, 200.0),
+            MouseButton::Left,
+        ));
+        assert!(!panel.dismiss_profile_dropdown_for(&away));
+        assert!(!panel.more_menu_open);
     }
 
     #[test]

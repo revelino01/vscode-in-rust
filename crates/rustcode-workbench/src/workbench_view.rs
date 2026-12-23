@@ -293,7 +293,17 @@ impl WorkbenchView {
             editor_area: EditorAreaView::default(),
             status_bar,
             problems_panel: ProblemsPanel::new(),
-            terminal_panel: TerminalPanelView::new(),
+            terminal_panel: {
+                // The panel hosts the terminal toolbar in its title bar from the start, so the
+                // terminal's grid is sized for its full height even before the first draw.
+                let terminal = TerminalPanelView::new();
+                terminal.set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    None,
+                )));
+                terminal
+            },
             output_panel: OutputPanelView::new(),
             ports_view: Default::default(),
             remote_explorer: Default::default(),
@@ -1114,6 +1124,9 @@ impl WorkbenchView {
                 .read()
                 .iter()
                 .any(|(_, r)| r.contains(pos))
+                || (self.layout.active_panel_tab == "terminal"
+                    && pos.y < regions.panel.min_y() + 26.0
+                    && self.terminal_panel.toolbar_hover_target(pos).is_some())
             {
                 return CursorShape::Pointer;
             }
@@ -1144,6 +1157,21 @@ impl WorkbenchView {
     pub fn toggle_sidebar(&mut self) {
         self.layout.toggle_sidebar();
         self.last_action = Some(WorkbenchAction::SidebarToggled(self.layout.sidebar_visible));
+    }
+
+    /// The part of the panel title bar between the view tabs (ending at `min_x`) and the panel's
+    /// own Maximize/Close actions (starting at `max_x`), where the terminal toolbar goes.
+    pub fn panel_terminal_title_slot(
+        min_x: f32,
+        max_x: f32,
+        hover: Option<Point>,
+    ) -> crate::terminal_panel::TerminalTitleBarSlot {
+        crate::terminal_panel::TerminalTitleBarSlot {
+            height: 26.0,
+            min_x,
+            max_x,
+            hover,
+        }
     }
 
     pub fn panel_content_rect(panel_rect: Rect) -> Rect {
@@ -4011,6 +4039,10 @@ impl View for WorkbenchView {
         *self.explorer.open_editors.write() = self.editor_area.open_editor_entries();
         if self.layout.sidebar_visible && regions.sidebar.is_finite_positive() {
             let view_id = self.layout.active_sidebar_view.clone();
+            if ViewPlacementRegistry::normalize_view_id(&view_id) == "terminal" {
+                // Outside the panel the terminal keeps a toolbar row of its own.
+                self.terminal_panel.set_title_bar_slot(None);
+            }
             self.render_placed_view(
                 &view_id,
                 regions.sidebar,
@@ -4282,6 +4314,7 @@ impl View for WorkbenchView {
 
                 cur_x += tab_w + 4.0;
             }
+            let tabs_end_x = cur_x + 4.0;
 
             // Maximize / Restore toggle button next to Close
             let max_rect = Rect::from_xywh(
@@ -4323,6 +4356,15 @@ impl View for WorkbenchView {
             // Content below tab bar
             let content_rect = Self::panel_content_rect(regions.panel);
             let active_tab = self.layout.active_panel_tab.clone();
+            if active_panel_norm == "terminal" {
+                // VS Code puts the terminal actions in the panel title bar, right of the tabs.
+                self.terminal_panel
+                    .set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                        tabs_end_x,
+                        max_rect.min_x(),
+                        self.pointer_hover.pos,
+                    )));
+            }
             self.render_placed_view(
                 &active_tab,
                 content_rect,
@@ -4435,6 +4477,9 @@ impl View for WorkbenchView {
                 .with_font_metrics(ui_font),
             );
             let active_sec = self.layout.active_secondary_sidebar_view.clone();
+            if ViewPlacementRegistry::normalize_view_id(&active_sec) == "terminal" {
+                self.terminal_panel.set_title_bar_slot(None);
+            }
             self.render_placed_view(
                 &active_sec,
                 content_rect,
@@ -5162,6 +5207,17 @@ impl View for WorkbenchView {
                                 }
                                 return EventResult::Consumed;
                             }
+                        }
+                        // The rest of the title bar holds the terminal's toolbar.
+                        let active_tab = self.layout.active_panel_tab.clone();
+                        if ViewPlacementRegistry::normalize_view_id(&active_tab) == "terminal" {
+                            let content_rect = Self::panel_content_rect(regions.panel);
+                            return self.handle_placed_view_event(
+                                &active_tab,
+                                event,
+                                content_rect,
+                                false,
+                            );
                         }
                         EventResult::Consumed
                     } else {
@@ -6460,6 +6516,104 @@ mod tests {
         let mut wb_scene = Scene::new();
         win.view.render(bounds, &theme, &max_font, &mut wb_scene);
         assert_scene_finite(&wb_scene, "workbench_max_font");
+    }
+
+    /// Hand-test note P7: the terminal actions live in the panel title bar, right of the view
+    /// tabs, so the terminal has no toolbar row of its own.
+    #[test]
+    fn terminal_actions_sit_in_the_panel_title_bar() {
+        use crate::terminal_panel::TerminalClickTarget;
+        use rustcode_platform::render::{MouseEvent, MouseMoveEvent};
+
+        let mut view = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        view.layout.set_panel_tab("terminal");
+        let regions = view.compute_regions(bounds);
+        let title_row = Rect::from_xywh(
+            regions.panel.min_x(),
+            regions.panel.min_y(),
+            regions.panel.width(),
+            26.0,
+        );
+        let content = WorkbenchView::panel_content_rect(regions.panel);
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let tabs = view.panel_tab_bounds.read().clone();
+        let tabs_end = tabs
+            .iter()
+            .filter(|(id, _)| id != "maximize" && id != "close")
+            .map(|(_, r)| r.max_x())
+            .fold(f32::MIN, f32::max);
+        let maximize = tabs.iter().find(|(id, _)| id == "maximize").unwrap().1;
+        let targets = view.terminal_panel.click_targets.read().clone();
+        let find = |want: TerminalClickTarget| {
+            targets
+                .iter()
+                .find(|(_, t)| *t == want)
+                .map(|(r, _)| *r)
+                .unwrap()
+        };
+        for btn in [
+            TerminalClickTarget::NewButton,
+            TerminalClickTarget::ProfileDropdownButton,
+            TerminalClickTarget::SplitButton,
+            TerminalClickTarget::KillButton,
+            TerminalClickTarget::MoreActionsButton,
+        ] {
+            let r = find(btn.clone());
+            assert!(
+                title_row.contains(Point::new(r.min_x() + 1.0, r.min_y() + 1.0)),
+                "{btn:?} at {r:?} is not in the panel title bar"
+            );
+            assert!(r.min_x() > tabs_end && r.max_x() <= maximize.min_x(), "{btn:?}");
+        }
+        // The terminal itself starts right under the title bar.
+        let pane = targets
+            .iter()
+            .find_map(|(r, t)| matches!(t, TerminalClickTarget::FocusPane(_)).then_some(*r))
+            .unwrap();
+        assert_eq!(pane.min_y(), content.min_y());
+        // One terminal: its name shows in the title bar.
+        let title = view
+            .terminal_panel
+            .manager
+            .active_terminal()
+            .unwrap()
+            .display_title()
+            .to_string();
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.trim() == title && title_row.contains(r.origin)));
+
+        // Hover shows the shared toolbar highlight and tooltip; a click runs the action.
+        let new_rect = find(TerminalClickTarget::NewButton);
+        let new_pt = Point::new(
+            new_rect.min_x() + new_rect.width() / 2.0,
+            new_rect.min_y() + new_rect.height() / 2.0,
+        );
+        view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent { position: new_pt }),
+            bounds,
+        );
+        assert_eq!(view.cursor_shape_at(new_pt, bounds), CursorShape::Pointer);
+        view.poll_tooltip(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert_eq!(
+            view.pointer_hover.tooltip.visible_text(),
+            Some("New Terminal (Ctrl+Shift+`)")
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(new_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(view.terminal_panel.manager.tabs().len(), 2);
+        assert_eq!(view.layout.active_panel_tab, "terminal");
     }
 
     #[test]

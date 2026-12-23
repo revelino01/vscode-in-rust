@@ -621,6 +621,75 @@ pub fn render_profile_dropdown(
     }
 }
 
+/// Rows of the toolbar's `...` menu: label, the click it stands for, and whether it is checked.
+pub fn more_actions_menu_rows(tabs_shown: bool) -> [(&'static str, TerminalClickTarget, bool); 2] {
+    [
+        ("Clear Terminal", TerminalClickTarget::ClearButton, false),
+        ("Show Tabs", TerminalClickTarget::ToggleTabsSidebar, tabs_shown),
+    ]
+}
+
+/// Render the toolbar's `...` (Views and More Actions) menu under its button.
+#[allow(clippy::too_many_arguments)]
+pub fn render_more_actions_menu(
+    open: bool,
+    tabs_shown: bool,
+    anchor_btn: Rect,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    ui_font: &FontMetrics,
+    scene: &mut Scene,
+    click_targets: &mut Vec<(Rect, TerminalClickTarget)>,
+) {
+    if !open {
+        return;
+    }
+    let rows = more_actions_menu_rows(tabs_shown);
+    let row_h = 24.0;
+    let w = 200.0f32.min((bounds.width() - 8.0).max(120.0));
+    let h = rows.len() as f32 * row_h + 8.0;
+    let x = (anchor_btn.max_x() - w).max(bounds.min_x() + 4.0);
+    let y = anchor_btn.max_y() + 2.0;
+    let popup = Rect::from_xywh(x, y, w, h);
+
+    scene.push_finite_quad(
+        Quad::new(popup)
+            .with_background(theme.sidebar_bg)
+            .with_border(theme.panel_border, 1.0)
+            .with_corner_radius(5.0),
+    );
+    let check = rustcode_platform::render::codicon("check")
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    for (idx, (label, target, checked)) in rows.into_iter().enumerate() {
+        let ry = popup.min_y() + 4.0 + idx as f32 * row_h;
+        let row_rect = Rect::from_xywh(popup.min_x() + 4.0, ry, w - 8.0, row_h);
+        if checked && !check.is_empty() {
+            scene.push_finite_text(
+                GlyphRun::new(
+                    check.clone(),
+                    Point::new(row_rect.min_x() + 4.0, ry + 4.0),
+                    row_rect,
+                    theme.tab_active_fg,
+                    ui_font.font_size * 0.9,
+                )
+                .with_font_metrics(ui_font),
+            );
+        }
+        scene.push_finite_text(
+            GlyphRun::new(
+                label.to_string(),
+                Point::new(row_rect.min_x() + 24.0, ry + 4.0),
+                row_rect,
+                theme.tab_active_fg,
+                ui_font.font_size * 0.8,
+            )
+            .with_font_metrics(ui_font),
+        );
+        click_targets.push((row_rect, target));
+    }
+}
+
 /// Render the right-side Terminal Tabs sidebar with split-tree grouping, icons, color tints,
 /// status dots, stale-env `!` badges, inline rename input, icon/color picker, split/move/kill actions.
 #[allow(clippy::too_many_arguments)]

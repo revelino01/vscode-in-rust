@@ -14281,6 +14281,21 @@ mod tests {
             .unwrap()
             .primary_position();
         assert_eq!(pos.column, text.len());
+        // The view follows the caret sideways (Iteration 2 note C3), and each further move
+        // stays quick.
+        let scroll_left = window.view.editor_area.active_editor().unwrap().scroll_left;
+        assert!(scroll_left > 250_000.0, "scroll_left {scroll_left}");
+        for key in [KeyCode::ArrowLeft, KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+            let t = std::time::Instant::now();
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(key, Modifiers::none())),
+                bounds,
+            );
+            window.render(&mut surface);
+            assert!(t.elapsed() < budget, "move took {:?}", t.elapsed());
+        }
+        let pos = window.view.editor_area.active_editor().unwrap().primary_position();
+        assert_eq!(pos.column, text.len() - 1);
     }
 
     /// Hand-test note F2: Markdown preview is reachable from the palette and opens.

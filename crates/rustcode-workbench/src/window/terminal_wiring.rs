@@ -1776,4 +1776,18 @@ mod tests {
         assert_eq!(win.task_runner.configured_shell, shell);
         assert_eq!(args, default.map(|p| p.args).unwrap_or_default());
     }
+
+    #[test]
+    fn escape_closes_the_terminal_shell_list_wherever_focus_is() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut win = WorkbenchWindow::default();
+        win.view.terminal_panel.profile_dropdown.open = true;
+        win.view.focused_region = FocusedRegion::Editor;
+        let escape = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+        assert_eq!(
+            win.dispatch_event(&escape, bounds),
+            rustcode_platform::render::EventResult::Consumed
+        );
+        assert!(!win.view.terminal_panel.profile_dropdown.open);
+    }
 }

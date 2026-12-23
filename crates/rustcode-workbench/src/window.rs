@@ -9323,6 +9323,11 @@ impl WorkbenchWindow {
             }
         }
 
+        // The terminal's shell list closes on Escape and on any click outside it.
+        if self.view.terminal_panel.dismiss_profile_dropdown_for(event) {
+            return EventResult::Consumed;
+        }
+
         let no_blocking_popup = !self.view.notifications.has_modal()
             && !self.view.is_explorer_input_active()
             && !self.view.context_menu.is_open

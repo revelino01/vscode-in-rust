@@ -2162,7 +2162,18 @@ impl TerminalPanelView {
         record_action: bool,
     ) -> Result<String, String> {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
-        let resolved_shell = shell.or(self.default_shell.as_deref());
+        // No shell given: the default profile, the one the profile list marks "(default)".
+        let (default_shell, default_args) = if shell.is_none() {
+            self.default_shell_launch()
+        } else {
+            (None, Vec::new())
+        };
+        let resolved_shell = shell.or(default_shell.as_deref());
+        let shell_args = if shell.is_none() && shell_args.is_empty() {
+            default_args.as_slice()
+        } else {
+            shell_args
+        };
         let (rows, cols) = self.current_grid_size(None);
         let env_vars = if self.manager.has_pty_spawner() {
             BTreeMap::new()

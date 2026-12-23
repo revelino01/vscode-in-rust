@@ -3154,13 +3154,17 @@ impl WorkbenchWindow {
 
         #[cfg(windows)]
         let shell_setting_key = "terminal.integrated.shell.windows";
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let shell_setting_key = "terminal.integrated.shell.osx";
+        #[cfg(not(any(windows, target_os = "macos")))]
         let shell_setting_key = "terminal.integrated.shell.linux";
 
+        // Deprecated `terminal.integrated.shell.<os>`: only a non-empty value overrides the
+        // default profile (`terminal.integrated.defaultProfile.<os>`).
         self.view.terminal_panel.default_shell = self
             .config
-            .get_for_resource::<String>(shell_setting_key, active_path.as_deref());
-        self.task_runner.configured_shell = self.view.terminal_panel.default_shell.clone();
+            .get_for_resource::<String>(shell_setting_key, active_path.as_deref())
+            .filter(|s| !s.trim().is_empty());
 
         let blame_setting = self
             .config
@@ -3188,6 +3192,8 @@ impl WorkbenchWindow {
         self.sync_parity_configuration();
         self.sync_font_and_zoom_config();
         self.sync_terminal_settings();
+        // Shell tasks run in the default profile's shell, as in VS Code.
+        self.task_runner.configured_shell = self.view.terminal_panel.default_shell_launch().0;
         self.sync_terminal_theme_palette();
         self.apply_theme_to_all_webviews();
         self.sync_window_title();

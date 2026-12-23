@@ -957,9 +957,18 @@ impl WorkbenchWindow {
         let has_custom_env = ext_state.is_some_and(|s| s.strict_env || !s.env.is_empty());
         if has_custom_env && self.view.terminal_panel.should_spawn_pty() {
             let resolved_cwd = cwd.or_else(|| self.view.terminal_panel.default_cwd.clone());
-            let resolved_shell = shell_path
-                .map(str::to_string)
-                .or_else(|| self.view.terminal_panel.default_shell.clone());
+            // No shell given: the default profile, as for `+` (hand-test notes T5).
+            let (default_shell, default_args) = if shell_path.is_none() {
+                self.view.terminal_panel.default_shell_launch()
+            } else {
+                (None, Vec::new())
+            };
+            let resolved_shell = shell_path.map(str::to_string).or(default_shell);
+            let shell_args = if shell_path.is_none() && shell_args.is_empty() {
+                default_args.as_slice()
+            } else {
+                shell_args
+            };
             let rows = ext_state
                 .and_then(|s| s.rows)
                 .unwrap_or(rustcode_terminal::DEFAULT_TERMINAL_ROWS)
@@ -1752,5 +1761,19 @@ mod tests {
         );
         assert!(win.view.is_command_palette_open);
         assert!(pty.drain_input().is_empty());
+    }
+
+    #[test]
+    fn default_settings_start_the_default_profile_shell() {
+        // No built-in `terminal.integrated.shell.<os>` value may override the default profile,
+        // or new terminals would open a different shell than the list marks "(default)".
+        let mut win = WorkbenchWindow::default();
+        win.sync_configuration();
+        assert_eq!(win.view.terminal_panel.default_shell, None);
+        let default = win.view.terminal_panel.default_profile().cloned();
+        let (shell, args) = win.view.terminal_panel.default_shell_launch();
+        assert_eq!(shell, default.as_ref().map(|p| p.path.clone()));
+        assert_eq!(win.task_runner.configured_shell, shell);
+        assert_eq!(args, default.map(|p| p.args).unwrap_or_default());
     }
 }

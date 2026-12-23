@@ -608,7 +608,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Shell: Linux",
             "The path of the shell that the terminal uses on Linux.",
             SettingsValueType::String,
-            Value::from("/bin/bash"),
+            Value::from(""),
         ),
         #[cfg(windows)]
         SettingsItem::new(
@@ -617,7 +617,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Shell: Windows",
             "The path of the shell that the terminal uses on Windows.",
             SettingsValueType::String,
-            Value::from("cmd.exe"),
+            Value::from(""),
         ),
         SettingsItem::new(
             "git.enableSmartCommit",

@@ -3105,7 +3105,9 @@ impl EditorView {
         let meta = if encoding == TextEncoding::Utf8 {
             fs.write_atomic(&path, &content).await?
         } else {
-            let bytes = encoding.encode(&content);
+            let bytes = encoding
+                .try_encode(&content)
+                .map_err(|e| e.into_save_error(&path))?;
             crate::document::write_atomic_bytes_async(fs, &path, &bytes, &content).await?
         };
         if let Some(doc) = &self.document {

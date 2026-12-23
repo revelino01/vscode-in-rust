@@ -392,6 +392,7 @@ impl WorkbenchWindow {
     /// Tick `AutoSaveService` for `afterDelay` saves. Returns the number of files saved.
     pub fn tick_auto_save(&mut self) -> usize {
         let results = self.auto_save.tick(&self.file_system);
+        self.prompt_unencodable_auto_saves(&results);
         let saved = results.iter().filter(|r| r.is_ok()).count();
         if saved > 0 {
             self.view.editor_area.sync_dirty_states();
@@ -408,10 +409,11 @@ impl WorkbenchWindow {
 
     /// Trigger `onFocusChange` auto-save when focus leaves an editor for `path`.
     pub fn on_editor_focus_lost(&mut self, path: &Path) -> bool {
-        let saved = self
-            .auto_save
-            .on_focus_lost(path, &self.file_system)
-            .is_some_and(|r| r.is_ok());
+        let result = self.auto_save.on_focus_lost(path, &self.file_system);
+        if let Some(result) = result.as_ref().filter(|r| r.is_err()) {
+            self.prompt_unencodable_auto_saves(std::slice::from_ref(result));
+        }
+        let saved = result.is_some_and(|r| r.is_ok());
         if saved {
             self.view.editor_area.sync_dirty_states();
             self.sync_live_status_bar_items();
@@ -423,6 +425,7 @@ impl WorkbenchWindow {
     /// Trigger `onWindowChange` auto-save when the OS window loses focus (Wave 3B hook).
     pub fn on_window_blur_auto_save(&mut self) -> usize {
         let results = self.auto_save.on_window_blur(&self.file_system);
+        self.prompt_unencodable_auto_saves(&results);
         let saved = results.iter().filter(|r| r.is_ok()).count();
         if saved > 0 {
             self.view.editor_area.sync_dirty_states();

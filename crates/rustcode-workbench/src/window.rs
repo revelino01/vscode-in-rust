@@ -239,6 +239,7 @@ mod phase4_editor;
 mod phase5_workbench;
 mod phase6_dev_git;
 mod remote_views;
+mod save_encoding;
 pub(crate) mod tasks_testing;
 pub(crate) mod terminal_wiring;
 pub(crate) mod webviews;
@@ -467,6 +468,9 @@ pub struct WorkbenchWindow {
     builtin_command_disposables: DisposableStore,
     /// Phase 4: Live AutoSave service (defaults to `files.autoSave = "off"`).
     pub auto_save: rustcode_editor::AutoSaveService,
+    /// Files whose "can't be stored in this encoding" prompt was cancelled, so a failing
+    /// auto-save does not ask again until the next save by hand.
+    unencodable_save_declined: HashSet<String>,
     /// Paths of recently closed documents for `take_closed_document_paths()`.
     closed_document_paths: Vec<PathBuf>,
     /// Phase 4: Cross-file workspace undo/redo transaction stack.
@@ -920,6 +924,7 @@ impl WorkbenchWindow {
             auto_save: rustcode_editor::AutoSaveService::new(
                 rustcode_editor::AutoSaveConfig::default(),
             ),
+            unencodable_save_declined: HashSet::new(),
             closed_document_paths: Vec::new(),
             workspace_undo_stack: rustcode_editor::WorkspaceUndoStack::new(),
             diff_backing_paths: HashMap::new(),
@@ -1435,6 +1440,20 @@ impl WorkbenchWindow {
             {
                 self.view.notifications.dismiss_local(id);
                 self.pending_trust_action = None;
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id.starts_with(save_encoding::UNENCODABLE_SAVE_PREFIX)
+                || id.starts_with(save_encoding::UNENCODABLE_SAVE_AS_PREFIX) =>
+            {
+                self.answer_unencodable_save_prompt(id, Some(action_title));
+            }
+            NotificationUiAction::Dismiss { ref id }
+                if id.starts_with(save_encoding::UNENCODABLE_SAVE_PREFIX)
+                    || id.starts_with(save_encoding::UNENCODABLE_SAVE_AS_PREFIX) =>
+            {
+                self.answer_unencodable_save_prompt(id, None);
             }
             NotificationUiAction::SelectAction {
                 ref id,
@@ -6082,6 +6101,9 @@ impl WorkbenchWindow {
             return false;
         };
         let target_path = rustcode_platform::strip_windows_verbatim_prefix(picked_path);
+        if !self.check_save_as_encoding(&active_uri, &content, encoding) {
+            return false;
+        }
         let mut temp_doc = TextDocument::new(&content, Some(target_path.clone()), None);
         if temp_doc.save_with_encoding_sync(&self.file_system, encoding).is_err() {
             return false;
@@ -8965,11 +8987,11 @@ impl WorkbenchWindow {
                 }
             }
         }
-        let saved = self
-            .view
-            .editor_area
-            .save_active_file(&self.file_system)
-            .is_ok();
+        let save_result = self.view.editor_area.save_active_file(&self.file_system);
+        if let Err(err) = &save_result {
+            self.prompt_unencodable_save(err, active_uri.as_deref());
+        }
+        let saved = save_result.is_ok();
         if saved {
             if let Some(uri) = active_uri {
                 self.backup_service.remove_backup(&uri);

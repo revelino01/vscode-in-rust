@@ -442,7 +442,7 @@ impl WorkbenchWindow {
             .position(|tab| tab.uri == uri)
     }
 
-    fn focus_tab(&mut self, group_id: usize, uri: &str) -> bool {
+    pub(super) fn focus_tab(&mut self, group_id: usize, uri: &str) -> bool {
         let Some(index) = self.tab_index(group_id, uri) else {
             return false;
         };

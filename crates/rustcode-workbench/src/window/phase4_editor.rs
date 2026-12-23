@@ -1844,7 +1844,9 @@ mod tests {
     fn test_phase4_editor_settings_sync_and_language_override() {
         let dir = make_phase4_temp_dir("settings_sync");
         let rs_file = dir.join("main.rs");
-        std::fs::write(&rs_file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        // No indented lines: with `editor.detectIndentation` on, indentation found in the file
+        // would win over `[rust]`'s `editor.tabSize`, as in VS Code.
+        std::fs::write(&rs_file, "fn main() {\nlet x = 1;\n}\n").unwrap();
 
         let mut win = WorkbenchWindow::default();
         win.config

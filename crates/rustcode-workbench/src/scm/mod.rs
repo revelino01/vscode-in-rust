@@ -2253,11 +2253,11 @@ impl View for ScmView {
             match self.branch_name() {
                 Some(branch) => self
                     .localizer
-                    .localize("scm.titleBranch", "SOURCE CONTROL: {0}", &[branch]),
-                None => self.localizer.t("scm.title", "SOURCE CONTROL"),
+                    .localize("scm.titleBranch", "Source Control: {0}", &[branch]),
+                None => self.localizer.t("scm.title", "Source Control"),
             }
         } else {
-            self.localizer.t("scm.title", "SOURCE CONTROL")
+            self.localizer.t("scm.title", "Source Control")
         };
 
         let title_right_reserve = if is_active { 120.0 } else { 16.0 };
@@ -5157,7 +5157,7 @@ mod tests {
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("SOURCE CONTROL"));
+        assert!(scene.contains_text("Source Control"));
         assert!(scene.contains_text("Open Folder"));
         assert!(!scene.contains_text("Message (Ctrl+Enter to commit)"));
         assert!(!scene.contains_text("STAGED CHANGES"));
@@ -5180,7 +5180,7 @@ mod tests {
 
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("SOURCE CONTROL: main"));
+        assert!(scene.contains_text("Source Control: main"));
         assert!(scene.contains_text("STAGED CHANGES (1)"));
 
         // Focus and type multiline message using Enter for newline and Ctrl+Enter to commit

@@ -1850,9 +1850,10 @@ impl WorkbenchView {
             .into_iter()
             .map(|e| {
                 let label = if e.view_id == "problems" {
-                    format!("PROBLEMS {}", self.problems_panel.total_count())
+                    format!("Problems {}", self.problems_panel.total_count())
                 } else {
-                    e.title.to_ascii_uppercase()
+                    // Title case, like current VS Code (`Terminal`, not `TERMINAL`).
+                    e.title.clone()
                 };
                 (e.view_id.clone(), label)
             })
@@ -1871,22 +1872,22 @@ impl WorkbenchView {
             }
         };
         if !placed.iter().any(|(id, _)| id == "test_results") {
-            placed.push(("test_results".to_string(), "TEST RESULTS".to_string()));
+            placed.push(("test_results".to_string(), "Test Results".to_string()));
         }
         placed.sort_by_key(|(id, _)| priority(id));
 
         let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
         if !active_norm.is_empty() && !placed.iter().any(|(id, _)| id == active_norm) {
             let label = if active_norm == "problems" {
-                format!("PROBLEMS {}", self.problems_panel.total_count())
+                format!("Problems {}", self.problems_panel.total_count())
             } else {
                 self.layout
                     .view_placements
                     .entries()
                     .iter()
                     .find(|e| e.view_id == active_norm)
-                    .map(|e| e.title.to_ascii_uppercase())
-                    .unwrap_or_else(|| active_norm.to_ascii_uppercase())
+                    .map(|e| e.title.clone())
+                    .unwrap_or_else(|| active_norm.to_string())
             };
             placed.push((active_norm.to_string(), label));
         }
@@ -3568,11 +3569,11 @@ impl WorkbenchView {
                 Rect::from_xywh(regions.panel.min_x(), regions.panel.min_y(), regions.panel.width(), tab_h),
             );
             for (idx, (id, label)) in [
-                ("problems", "PROBLEMS"),
-                ("output", "OUTPUT"),
-                ("debug_console", "DEBUG CONSOLE"),
-                ("terminal", "TERMINAL"),
-                ("ports", "PORTS"),
+                ("problems", "Problems"),
+                ("output", "Output"),
+                ("debug_console", "Debug Console"),
+                ("terminal", "Terminal"),
+                ("ports", "Ports"),
             ]
             .iter()
             .enumerate()
@@ -5670,7 +5671,7 @@ mod tests {
         wb.render(bounds, &theme, &font, &mut scene);
 
         assert!(!scene.quads().is_empty());
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
     }
 
     #[test]
@@ -5766,7 +5767,7 @@ mod tests {
 
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("PROBLEMS 1"));
+        assert!(scene.contains_text("Problems 1"));
         assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
@@ -5877,15 +5878,15 @@ mod tests {
         // 2. Render -> EXTENSIONS rendered, NOT EXPLORER
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("EXTENSIONS"));
-        assert!(!scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Extensions"));
+        assert!(!scene.contains_text("Explorer"));
 
         // 3. Also test "workbench.view.extensions" alias
         wb.layout.active_sidebar_view = "workbench.view.extensions".to_string();
         let mut scene_alias = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene_alias);
-        assert!(scene_alias.contains_text("EXTENSIONS"));
-        assert!(!scene_alias.contains_text("EXPLORER"));
+        assert!(scene_alias.contains_text("Extensions"));
+        assert!(!scene_alias.contains_text("Explorer"));
 
         // 4. Click search box in sidebar -> focuses extensions_view search
         let search_rect = wb
@@ -6693,7 +6694,7 @@ mod tests {
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("TESTING"));
+        assert!(scene.contains_text("Testing"));
         assert!(scene.contains_text("demo_test"));
 
         // Clicking test item opens file in editor_area and emits OpenFile
@@ -7207,13 +7208,13 @@ mod tests {
         let expected_size = ui_font.font_size * 0.85;
 
         for (view_id, expected_title) in [
-            ("explorer", "EXPLORER"),
-            ("search", "SEARCH"),
-            ("scm", "SOURCE CONTROL"),
-            ("debug", "RUN AND DEBUG"),
-            ("extensions", "EXTENSIONS"),
-            ("testing", "TESTING"),
-            ("remote", "REMOTE EXPLORER"),
+            ("explorer", "Explorer"),
+            ("search", "Search"),
+            ("scm", "Source Control"),
+            ("debug", "Run and Debug"),
+            ("extensions", "Extensions"),
+            ("testing", "Testing"),
+            ("remote", "Remote Explorer"),
         ] {
             wb.layout.set_sidebar_view(view_id);
             let mut scene = Scene::new();

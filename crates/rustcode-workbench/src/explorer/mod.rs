@@ -3821,7 +3821,7 @@ impl View for FileExplorerView {
 
         let layout = self.compute_layout(bounds, font);
 
-        // Header ("EXPLORER" + "+F" + "+D")
+        // Header ("Explorer" + "+F" + "+D")
         if layout.header_rect.width() > 0.0 && layout.header_rect.height() > 0.0 {
             let title_x = (layout.header_rect.min_x() + 12.0).min(layout.header_rect.max_x());
             let title_y = layout.header_rect.min_y()
@@ -3837,7 +3837,7 @@ impl View for FileExplorerView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        self.localizer.t("explorer.title", "EXPLORER").to_uppercase(),
+                        self.localizer.t("explorer.title", "Explorer"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
@@ -5679,7 +5679,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("main.rs"));
 
         // Click row 2 (main.rs) -> OpenFile action
@@ -7593,7 +7593,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("OPEN EDITORS"));
         assert!(!scene.contains_text("Open Editors"));
         assert!(scene.contains_text("VSCODE-IN-RUST"));

@@ -1025,7 +1025,7 @@ impl View for SearchView {
                 + ((layout.header_rect.height() - font.line_height) * 0.5).max(0.0);
             scene.push_finite_text(
                 GlyphRun::new(
-                    self.localizer.t("search.title", "SEARCH"),
+                    self.localizer.t("search.title", "Search"),
                     Point::new(layout.header_title_rect.min_x(), title_y),
                     layout.header_title_rect,
                     theme.sidebar_header_fg,
@@ -2371,7 +2371,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("SEARCH"));
+        assert!(scene.contains_text("Search"));
         assert!(scene.contains_text("calculate"));
         // Proper singular summary + Open in editor link + separated filename & muted parent dir
         assert!(scene.contains_text("1 result in 1 file"));

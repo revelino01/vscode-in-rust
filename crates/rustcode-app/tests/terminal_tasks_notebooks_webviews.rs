@@ -521,7 +521,7 @@ fn test_output_panel_actions_and_testing_extended_actions_coverage_peek() {
     // Render with Test Results panel & editor gutter coverage markers.
     let mut surface = MockRenderSurface::new(1024.0, 768.0);
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("TEST RESULTS"));
+    assert!(scene.contains_text("Test Results"));
     let markers = window.view.testing_view.gutter_coverage_for_uri(&src_uri);
     assert_eq!(markers.len(), 2);
 }

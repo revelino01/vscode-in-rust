@@ -1760,7 +1760,7 @@ impl View for DebugSidebarView {
         let header_h = 28.0;
 
         let header_title = if let Some(ref cname) = self.active_compound_name {
-            format!("RUN AND DEBUG: [Compound] {cname} ▾")
+            format!("Run and Debug: [Compound] {cname} ▾")
         } else {
             match self.active_launch_configuration() {
                 // The ▾ shows the title is the launch configuration dropdown.
@@ -1768,11 +1768,11 @@ impl View for DebugSidebarView {
                     "{} ▾",
                     self.localizer.localize(
                         "debug.titleConfig",
-                        "RUN AND DEBUG: {0}",
+                        "Run and Debug: {0}",
                         &[cfg.name.as_str()],
                     )
                 ),
-                None => self.localizer.t("debug.title", "RUN AND DEBUG"),
+                None => self.localizer.t("debug.title", "Run and Debug"),
             }
         };
         let dropdown_btn = Rect::from_xywh(
@@ -3312,7 +3312,7 @@ mod tests {
         sidebar.render(bounds, &theme, &font, &mut scene);
         assert!(!scene.contains_text("create a launch.json file."));
         // The title doubles as the launch configuration dropdown.
-        assert!(scene.contains_text("RUN AND DEBUG: Launch ▾"));
+        assert!(scene.contains_text("Run and Debug: Launch ▾"));
     }
 
     #[test]

@@ -1419,7 +1419,7 @@ impl View for TestingSidebarView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        self.localizer.t("testing.title", "TESTING"),
+                        self.localizer.t("testing.title", "Testing"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
@@ -2309,7 +2309,7 @@ mod tests {
 
         let mut empty_scene = Scene::new();
         view.render(bounds, &theme, &font, &mut empty_scene);
-        assert!(empty_scene.contains_text("TESTING"));
+        assert!(empty_scene.contains_text("Testing"));
         assert!(empty_scene.contains_text("No tests found"));
 
         mgr.handle_rpc_call(

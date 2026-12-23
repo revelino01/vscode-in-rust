@@ -2612,7 +2612,7 @@ impl View for ExtensionsSidebarView {
         let title_y = cur_y + ((28.0 - font.line_height) * 0.5).max(0.0);
         scene.push_text(
             GlyphRun::new(
-                self.localizer.t("extensions.title", "EXTENSIONS"),
+                self.localizer.t("extensions.title", "Extensions"),
                 Point::new(bounds.min_x() + 12.0, title_y),
                 Rect::from_xywh(
                     bounds.min_x() + 12.0,
@@ -4593,7 +4593,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXTENSIONS"));
+        assert!(scene.contains_text("Extensions"));
         assert!(scene.contains_text("Search Extensions in Marketplace"));
         assert!(scene.contains_text("INSTALLED (0)"));
         assert!(scene.contains_text("MARKETPLACE ("));

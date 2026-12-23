@@ -562,7 +562,7 @@ impl WorkbenchWindow {
             "workbench.action.debug.start" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
-                } else if self.prompt_if_debugging_not_configured() {
+                } else if self.prompt_if_debugging_not_configured(false) {
                 } else {
                     // `start_debug_session` is async; the runtime loop drives it.
                     self.pending_debug_no_debug = false;
@@ -572,7 +572,7 @@ impl WorkbenchWindow {
             "workbench.action.debug.continue" | "debug.continue" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
-                } else if self.prompt_if_debugging_not_configured() {
+                } else if self.prompt_if_debugging_not_configured(false) {
                 } else {
                     self.pending_debug_no_debug = false;
                     self.pending_debug_start = true;

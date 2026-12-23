@@ -230,7 +230,9 @@ struct PendingDapSnapshot {
 }
 
 mod close_editors;
+mod breakpoint_store;
 mod commands;
+mod debug_setup;
 mod git_jobs;
 mod marketplace_jobs;
 mod notebooks;
@@ -310,6 +312,11 @@ pub struct WorkbenchWindow {
     pub pending_debug_start: bool,
     /// When set alongside `pending_debug_start`, launch with DAP `"noDebug": true` (`Ctrl+F5`).
     pub pending_debug_no_debug: bool,
+    /// Configuration chosen in `Select debugger` (F5 with no launch.json entry); started once
+    /// instead of a launch.json entry and not written to disk.
+    pub pending_dynamic_debug_config: Option<rustcode_protocols::dap::LaunchConfiguration>,
+    /// Workspace storage key and last saved breakpoints snapshot (`breakpoint_store`).
+    persisted_breakpoints: Option<(String, serde_json::Value)>,
     /// Accessibility mode toggled by `editor.action.toggleTabFocusMode` (`Ctrl+M`).
     pub tab_focus_mode: bool,
     /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
@@ -704,6 +711,13 @@ enum PendingLocalPrompt {
     DebugSetVariableInput { variables_reference: u32, name: String },
     DebugAddWatchInput,
     DebugRemoveWatchPick,
+    DebugSelectDebuggerPick { goal: debug_setup::DebugSetupGoal },
+    DebugSelectConfigPick { goal: debug_setup::DebugSetupGoal },
+    DebugConfigInput {
+        goal: debug_setup::DebugSetupGoal,
+        config: Vec<(String, serde_json::Value)>,
+        remaining: Vec<crate::debug::debugger_pick::ConfigInput>,
+    },
     TaskShowRunningPick,
     NewFileEntriesPick,
     UserDataSyncPick,
@@ -794,6 +808,8 @@ impl WorkbenchWindow {
             pending_keybinding_command: None,
             pending_debug_start: false,
             pending_debug_no_debug: false,
+            pending_dynamic_debug_config: None,
+            persisted_breakpoints: None,
             tab_focus_mode: false,
             last_edit_location: None,
             editor_picker_quick_navigate: false,
@@ -1454,6 +1470,22 @@ impl WorkbenchWindow {
                     || id.starts_with(save_encoding::UNENCODABLE_SAVE_AS_PREFIX) =>
             {
                 self.answer_unencodable_save_prompt(id, None);
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                if action_title == crate::search::REPLACE_ALL_CONFIRM_BUTTON {
+                    if let Err(err) = self.execute_workspace_replace() {
+                        self.view.search_view.last_error = Some(err);
+                    }
+                }
+                self.sync_focus_context_keys();
+            }
+            NotificationUiAction::Dismiss { ref id } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.sync_focus_context_keys();
             }
             NotificationUiAction::SelectAction {
                 ref id,
@@ -5759,6 +5791,7 @@ impl WorkbenchWindow {
         self.sync_configuration();
         self.sync_focus_context_keys();
         self.sync_git_blame_and_timeline();
+        self.sync_persisted_breakpoints();
         if self.is_workspace_trusted() {
             self.run_folder_open_tasks();
         }
@@ -6412,6 +6445,39 @@ impl WorkbenchWindow {
         }))
     }
 
+    /// Replace All in files asks first, as VS Code does (hand-test notes N5): "Replace 2
+    /// occurrences across 1 file with 'done'?" with Replace / Cancel. Nothing changes until
+    /// Replace is chosen.
+    pub fn confirm_workspace_replace(&mut self) {
+        if self.view.search_view.query.query.trim().is_empty() {
+            return;
+        }
+        if self.view.search_view.results.file_results.is_empty() {
+            // No results shown yet (search still pending): count what Replace All would change.
+            let open_buffers = self.collect_open_editor_buffers();
+            self.view
+                .search_view
+                .execute_search_with_buffers(self.view.workspace.folders(), &open_buffers);
+        }
+        let (occurrences, files) = self.view.search_view.replace_all_counts();
+        if occurrences == 0 {
+            return;
+        }
+        let message = crate::search::replace_all_confirmation_message(
+            occurrences,
+            files,
+            &self.view.search_view.replace_text,
+        );
+        self.view.notifications.push_builtin_modal(
+            crate::search::REPLACE_ALL_CONFIRM_ID,
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            &message,
+            None,
+            &[crate::search::REPLACE_ALL_CONFIRM_BUTTON, "Cancel"],
+        );
+        self.sync_focus_context_keys();
+    }
+
     pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
         if self.view.search_view.query.query.trim().is_empty() {
             return Ok(WorkspaceReplaceResult::default());
@@ -6598,11 +6664,7 @@ impl WorkbenchWindow {
             SearchAction::ExecuteSearch | SearchAction::Refresh => {
                 self.start_workspace_search();
             }
-            SearchAction::ExecuteReplace => {
-                if let Err(err) = self.execute_workspace_replace() {
-                    self.view.search_view.last_error = Some(err);
-                }
-            }
+            SearchAction::ExecuteReplace => self.confirm_workspace_replace(),
             SearchAction::ReplaceInFile { path } => {
                 if let Err(err) = self.execute_replace_in_file(path) {
                     self.view.search_view.last_error = Some(err);
@@ -6978,6 +7040,13 @@ impl WorkbenchWindow {
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
         let no_debug = std::mem::take(&mut self.pending_debug_no_debug);
+        if let Some(cfg) = self.pending_dynamic_debug_config.as_mut() {
+            if no_debug {
+                cfg.extra
+                    .insert("noDebug".to_string(), serde_json::json!(true));
+            }
+            return self.start_debug_session_full(None).await;
+        }
         let target_idx = config_index
             .or(self.view.debug_sidebar.active_launch_config_index)
             .unwrap_or(0);
@@ -7463,7 +7532,7 @@ impl WorkbenchWindow {
                     self.view.debug_sidebar.select_launch_configuration(*idx);
                 } else if !self.view.debug_sidebar.session.is_active {
                     // The Run and Debug button with nothing configured explains what is missing.
-                    self.prompt_if_debugging_not_configured();
+                    self.prompt_if_debugging_not_configured(false);
                 }
             }
             DebugViewAction::ToggleVariables
@@ -9155,6 +9224,7 @@ impl WorkbenchWindow {
         let result = self.route_event(event, bounds);
         if !matches!(event, InputEvent::MouseMove(_)) {
             self.observe_navigation();
+            self.sync_persisted_breakpoints();
         }
         // Suggestions, parameter hints and hover live in the focused view only (N2).
         let editor_focused = self.view.focused_region == FocusedRegion::Editor;
@@ -17016,6 +17086,10 @@ mod tests {
         assert!(window.view.search_view.results.total_matches >= 2);
 
         window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(crate::notifications::NotificationUiAction::SelectAction {
+            id: crate::search::REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: crate::search::REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
         assert_eq!(
             std::fs::read_to_string(&file_a).unwrap(),
             "let new_token = 1;\n"

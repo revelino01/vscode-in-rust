@@ -1479,12 +1479,12 @@ impl WorkbenchWindow {
                 self.remove_all_breakpoints();
             }
             "workbench.action.debug.configure" | "debug.addConfiguration" => {
-                self.open_launch_json(command_id == "debug.addConfiguration");
+                self.configure_launch_json(command_id == "debug.addConfiguration");
             }
             "workbench.action.debug.run" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
-                } else if self.prompt_if_debugging_not_configured() {
+                } else if self.prompt_if_debugging_not_configured(true) {
                 } else {
                     self.pending_debug_no_debug = true;
                     self.pending_debug_start = true;
@@ -1630,6 +1630,14 @@ impl WorkbenchWindow {
                 }
                 None
             }
+            PendingLocalPrompt::DebugSelectDebuggerPick { goal } => {
+                self.handle_select_debugger_pick(goal, value);
+                None
+            }
+            PendingLocalPrompt::DebugSelectConfigPick { goal } => {
+                self.handle_debug_config_pick(goal, value);
+                None
+            }
             PendingLocalPrompt::ManageTrustedDomainsPick => {
                 if value.get("action").and_then(Value::as_str) == Some("add") {
                     self.pending_local_prompt = Some(PendingLocalPrompt::AddTrustedDomainInput);
@@ -1662,6 +1670,14 @@ impl WorkbenchWindow {
         let state = state?;
         let trimmed = value.trim();
         match state {
+            PendingLocalPrompt::DebugConfigInput {
+                goal,
+                config,
+                remaining,
+            } => {
+                self.handle_debug_config_input(goal, config, remaining, value);
+                None
+            }
             PendingLocalPrompt::DebugConditionalBreakpointInput { uri, line } => {
                 let cond = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 self.view
@@ -3462,33 +3478,43 @@ impl WorkbenchWindow {
         }
     }
 
-    /// Open `.vscode/launch.json` of the first workspace folder, creating VS Code's template
-    /// if missing. When `place_cursor_in_configs` is `true` (`debug.addConfiguration`), move the
-    /// cursor onto the `"configurations"` line.
-    /// F5 always answers (hand-test note T1): with no launch configuration and no attached
-    /// adapter there is nothing to start, so say so and offer the next step instead of doing
-    /// nothing. Returns `true` when it showed that prompt.
-    pub(crate) fn prompt_if_debugging_not_configured(&mut self) -> bool {
-        if !self.view.debug_sidebar.launch_configurations.is_empty() || self.dap_client.is_some()
-        {
+    /// F5 with no launch configuration and no attached adapter (hand-test notes T1): reload
+    /// launch.json in case it changed, and when it still has nothing to run open VS Code's
+    /// `Select debugger` list, which starts the chosen debugger on the current file without
+    /// writing launch.json. Returns `true` when it opened that list.
+    pub(crate) fn prompt_if_debugging_not_configured(&mut self, no_debug: bool) -> bool {
+        if self.dap_client.is_some() {
             return false;
         }
-        let has_folder = !self.view.workspace.folders().is_empty();
-        let message = if has_folder {
-            "There is nothing to run and debug yet. Create a launch.json file to choose a \
-             debugger, or install a debugger extension."
-        } else {
-            "Open a folder to run and debug, or install a debugger extension."
-        };
-        let actions: &[&str] = if has_folder {
-            &[DEBUG_CREATE_LAUNCH_JSON, DEBUG_FIND_EXTENSIONS]
-        } else {
-            &[DEBUG_FIND_EXTENSIONS]
-        };
-        self.view
-            .notifications
-            .push_builtin_info(DEBUG_NOT_CONFIGURED_ID, message, actions);
+        self.reload_launch_configurations();
+        if !self.view.debug_sidebar.launch_configurations.is_empty() {
+            return false;
+        }
+        self.open_select_debugger(debug_setup::DebugSetupGoal::Start { no_debug });
         true
+    }
+
+    /// `Debug: Open 'launch.json'` opens the file when it has configurations; otherwise, like
+    /// `Add Configuration...` and "Create launch.json", it asks for the debugger and writes a
+    /// working entry for it (hand-test notes T2).
+    pub(super) fn configure_launch_json(&mut self, add: bool) {
+        let path = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.join(".vscode").join("launch.json"));
+        let has_entries = path.as_deref().is_some_and(|p| {
+            p.parent()
+                .and_then(Path::parent)
+                .and_then(|root| rustcode_protocols::dap::load_launch_json(root).ok())
+                .is_some_and(|f| !f.configurations.is_empty() || !f.compounds.is_empty())
+        });
+        if !add && has_entries {
+            self.open_launch_json(false);
+        } else {
+            self.open_select_debugger(debug_setup::DebugSetupGoal::WriteLaunchJson);
+        }
     }
 
     pub(super) fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
@@ -4093,16 +4119,16 @@ mod tests {
             .breakpoints
             .is_empty());
 
-        // Hand-test note T1: with nothing configured, F5 explains instead of doing nothing.
+        // Hand-test note T1: with nothing configured, F5 asks which debugger to use.
         assert!(win.view.debug_sidebar.launch_configurations.is_empty());
         win.handle_builtin_command_effects("workbench.action.debug.start");
         assert!(!win.pending_debug_start);
-        assert!(win
-            .view
-            .notifications
-            .notifications()
-            .iter()
-            .any(|n| n.id == DEBUG_NOT_CONFIGURED_ID));
+        assert_eq!(
+            win.view.prompt_overlay.active_prompt().map(|p| p.id).as_deref(),
+            Some(debug_setup::SELECT_DEBUGGER_PICK_ID)
+        );
+        win.view.prompt_overlay.close_local_prompt();
+        win.pending_local_prompt = None;
         win.view
             .debug_sidebar
             .launch_configurations
@@ -6806,7 +6832,28 @@ mod tests {
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
         let mut win = WorkbenchWindow::default();
         win.view.workspace.add_folder(dir.path().to_path_buf(), None);
+        win.view
+            .debug_sidebar
+            .register_contributed_debuggers(&[rustcode_ext_host::manifest::DebuggerContribution {
+                debugger_type: "lldb".to_string(),
+                label: Some("CodeLLDB".to_string()),
+                languages: vec!["rust".to_string()],
+                ..Default::default()
+            }]);
         win.handle_debug_extended_action(DebugExtendedAction::AddLaunchConfiguration);
+        // It asks for the debugger first (hand-test notes T2).
+        assert!(!dir.path().join(".vscode/launch.json").exists());
+        let value = match win.view.prompt_overlay.active_prompt().map(|p| p.kind) {
+            Some(crate::notifications::ActivePromptKind::QuickPick { items, .. }) => items
+                .into_iter()
+                .find(|i| i["label"] == "CodeLLDB")
+                .expect("CodeLLDB row"),
+            _ => panic!("Select debugger is not open"),
+        };
+        win.handle_local_prompt_action(PromptUiAction::SubmitQuickPick {
+            id: String::new(),
+            value,
+        });
         let written = std::fs::read_to_string(dir.path().join(".vscode/launch.json")).unwrap();
         assert!(written.contains("\"lldb\""));
         assert!(!written.contains("\"configurations\": []"));

@@ -947,9 +947,16 @@ fn test_end_to_end_visual_settings_ui_and_config_sync() {
     );
     assert_eq!(app.config.get::<bool>("editor.formatOnSave"), Some(true));
 
-    // 5. Render modified item -> click Reset -> restores default in app.config
+    // 5. Modified item -> gear menu Reset Setting -> restores default in app.config
+    window
+        .view
+        .editor_area
+        .settings_views
+        .get_mut("rustcode://settings")
+        .unwrap()
+        .open_gear_menu = Some("editor.formatOnSave".to_string());
     let scene_mod = window.render(&mut surface);
-    assert!(scene_mod.contains_text("Reset"));
+    assert!(scene_mod.contains_text("Reset Setting"));
 
     let reset_rect = window
         .view
@@ -961,9 +968,11 @@ fn test_end_to_end_visual_settings_ui_and_config_sync() {
         .read()
         .iter()
         .find_map(|t| match t {
-            SettingsHitTarget::ResetButton { key, rect } if key == "editor.formatOnSave" => {
-                Some(*rect)
-            }
+            SettingsHitTarget::GearMenuItem {
+                key,
+                command: rustcode_workbench::settings_ui::SettingsGearCommand::ResetSetting,
+                rect,
+            } if key == "editor.formatOnSave" => Some(*rect),
             _ => None,
         })
         .unwrap();

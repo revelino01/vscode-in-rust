@@ -17,6 +17,7 @@ pub mod editor_area;
 pub mod explorer;
 pub mod extensions_view;
 pub mod hierarchy;
+pub mod hover;
 pub mod image_preview;
 pub mod keybindings_ui;
 pub mod layout;

@@ -3046,6 +3046,10 @@ impl WorkbenchWindow {
             .config
             .get::<u64>("workbench.tree.stickyScrollMaxItemCount")
             .map_or(7, |count| count.max(1) as usize);
+        self.view.pointer_hover.sash_hover_delay = self
+            .config
+            .get::<u64>("workbench.sash.hoverDelay")
+            .map(std::time::Duration::from_millis);
         if self.manage_title_bar_from_config {
             let style = self.title_bar_style();
             if style != self.last_title_bar_style {

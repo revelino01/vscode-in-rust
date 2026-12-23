@@ -5703,6 +5703,20 @@ impl WorkbenchWindow {
                 }
             }
         };
+        if rustcode_protocols::lsp::BuiltinLanguageService::supports_language(&lang)
+            && bridge.lsp_manager.server_binary_missing(&lang, &ws_root)
+        {
+            // Hand-test note L1: with no web language server installed, the built-in
+            // JS/TS/HTML/CSS/JSON support answers. Say so once per server, as information.
+            bridge
+                .lsp_manager
+                .record_failure(&lang, format!("{command} is not installed"));
+            let once_key = (format!("missing-server:{command}"), ws_root.clone());
+            if self.lsp_spawn_attempted.insert(once_key) {
+                log(lsp_builtin_fallback_message(&command, &lang));
+            }
+            return;
+        }
         log(format!(
             "[info] Starting {command} for {} files in {}",
             crate::statusbar::pickers::language_display_name(&lang),
@@ -14221,17 +14235,41 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
     }])
 }
 
-/// Readable title for a command with no registered title, instead of its raw id
-/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
-/// `workbench.view.debug` -> "View: Show Debug".
-/// Output line for a language server that didn't start, with a hint when it isn't installed.
+/// Output line for a language server that didn't start: the program's own reason (what it
+/// printed, such as rustup's "Unknown binary 'rust-analyzer'"), with a hint when it isn't
+/// installed. For rust-analyzer missing from the rustup toolchain the hint is
+/// `rustup component add rust-analyzer`.
 fn lsp_start_failure_message(command: &str, reason: &str) -> String {
+    let reason = reason
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reason = reason.trim_end_matches('.');
     let lower = reason.to_ascii_lowercase();
+    let is_rust_analyzer = Path::new(command)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("rust-analyzer"));
+    let rustup_component_missing = is_rust_analyzer
+        && (lower.contains("unknown binary")
+            || lower.contains("rustup component add")
+            || (lower.contains("not installed") && lower.contains("toolchain")));
     let not_found = lower.contains("not found")
         || lower.contains("cannot find")
         || lower.contains("os error 2")
         || lower.contains("no such file");
-    if not_found {
+    if rustup_component_missing {
+        if lower.contains("rustup component add") {
+            format!("[error] Couldn't start {command}: {reason}.")
+        } else {
+            format!(
+                "[error] Couldn't start {command}: {reason}. Install it with \
+                 `rustup component add rust-analyzer`, then reopen the file."
+            )
+        }
+    } else if not_found {
         format!(
             "[error] Couldn't start {command}: {reason}. Install {command} or add it to PATH, \
              then reopen the file."
@@ -14241,6 +14279,40 @@ fn lsp_start_failure_message(command: &str, reason: &str) -> String {
     }
 }
 
+/// Output line for a language whose server isn't installed but which RustCode's built-in
+/// support covers (hand-test note L1): what is missing and how to get it.
+fn lsp_builtin_fallback_message(command: &str, language_id: &str) -> String {
+    let (languages, install) = match command {
+        "typescript-language-server" => (
+            "JavaScript and TypeScript".to_string(),
+            "install it with `npm install -g typescript-language-server typescript`".to_string(),
+        ),
+        "vscode-css-language-server" => (
+            "CSS, SCSS and Less".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        "vscode-html-language-server" => (
+            "HTML".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        "vscode-json-language-server" => (
+            "JSON".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        _ => (
+            crate::statusbar::pickers::language_display_name(language_id),
+            format!("install {command} or add it to PATH"),
+        ),
+    };
+    format!(
+        "[info] {command} isn't installed, so {languages} files use RustCode's built-in \
+         language support. For full language features, {install}, then reopen the file."
+    )
+}
+
+/// Readable title for a command with no registered title, instead of its raw id
+/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
+/// `workbench.view.debug` -> "View: Show Debug".
 pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
     let words = |segment: &str| -> String {
         let mut out = String::new();
@@ -15006,6 +15078,87 @@ mod tests {
         assert_eq!(window.view.editor_area.model.current_group_ref().tabs.len(), 0);
     }
 
+    /// Hand-test note L1: a missing web language server isn't an error; the built-in support
+    /// answers, and the log says once, at info level, what is missing.
+    #[tokio::test]
+    async fn missing_web_language_server_logs_one_info_line_and_uses_built_in_support() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::{LspClientManager, LspServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("style.css");
+        let scss = dir.path().join("theme.scss");
+        std::fs::write(&css, "a { color: red; }\n").unwrap();
+        std::fs::write(&scss, "$c: red;\n").unwrap();
+        let lsp = Arc::new(LspClientManager::new());
+        for lang in ["css", "scss"] {
+            lsp.register_config(LspServerConfig::new(
+                lang,
+                "rustcode-test-missing-css-server",
+                vec!["--stdio".to_string()],
+                vec![':'],
+            ));
+        }
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            lsp.clone(),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        for (path, name, text) in [
+            (&css, "style.css", "a { color: red; }\n"),
+            (&scss, "theme.scss", "$c: red;\n"),
+        ] {
+            let uri = rustcode_platform::path_to_file_uri(path);
+            window.open_file(&uri, name, text, false);
+        }
+        window.ensure_lsp_for_open_documents();
+        window.ensure_lsp_for_open_documents();
+        window.drain_lsp_server_events();
+
+        let main_text = window
+            .view
+            .output_panel
+            .channels
+            .iter()
+            .find(|c| c.id == "rustcode.main")
+            .map(|c| c.lines.join("\n"))
+            .unwrap_or_default();
+        assert_eq!(
+            main_text.matches("isn't installed").count(),
+            1,
+            "{main_text}"
+        );
+        assert!(main_text.contains(
+            "[info] rustcode-test-missing-css-server isn't installed, so CSS files use \
+             RustCode's built-in language support"
+        ));
+        assert!(!main_text.contains("[error]"), "{main_text}");
+        assert!(!main_text.contains("Starting"), "{main_text}");
+        assert!(lsp.is_language_failed("css") && lsp.is_language_failed("scss"));
+        assert!(lsp.get_client("css").is_none());
+    }
+
+    #[test]
+    fn lsp_builtin_fallback_message_names_what_is_missing() {
+        assert_eq!(
+            lsp_builtin_fallback_message("typescript-language-server", "javascript"),
+            "[info] typescript-language-server isn't installed, so JavaScript and TypeScript \
+             files use RustCode's built-in language support. For full language features, \
+             install it with `npm install -g typescript-language-server typescript`, then \
+             reopen the file."
+        );
+        assert!(
+            lsp_builtin_fallback_message("vscode-json-language-server", "json")
+                .contains("JSON files use RustCode's built-in language support")
+        );
+        assert!(
+            lsp_builtin_fallback_message("vscode-css-language-server", "css")
+                .contains("`npm install -g vscode-langservers-extracted`")
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn language_server_start_failure_is_written_to_output() {
         use rustcode_ext_host::provider::ProviderRegistry;
@@ -15055,6 +15208,36 @@ mod tests {
         assert_eq!(main_name, "RustCode");
         assert!(main_text.contains("RustCode"));
         assert!(main_text.contains("Couldn't start rustcode-test-missing-analyzer"));
+    }
+
+    /// Hand-test note N8: the log shows the program's own reason, and for rust-analyzer
+    /// missing from the rustup toolchain, how to install it.
+    #[test]
+    fn lsp_start_failure_message_shows_the_programs_own_reason() {
+        let old_rustup = "error: Unknown binary 'rust-analyzer' in official toolchain \
+                          'stable-x86_64-pc-windows-msvc'.";
+        assert_eq!(
+            lsp_start_failure_message("rust-analyzer", old_rustup),
+            "[error] Couldn't start rust-analyzer: Unknown binary 'rust-analyzer' in official \
+             toolchain 'stable-x86_64-pc-windows-msvc'. Install it with \
+             `rustup component add rust-analyzer`, then reopen the file."
+        );
+        // Newer rustup already says how to install it: no second hint.
+        let new_rustup = "error: 'rust-analyzer' is not installed for the toolchain 'stable'.\n\
+                          To install, run `rustup component add rust-analyzer`";
+        let message = lsp_start_failure_message("rust-analyzer", new_rustup);
+        assert_eq!(
+            message,
+            "[error] Couldn't start rust-analyzer: 'rust-analyzer' is not installed for the \
+             toolchain 'stable'. To install, run `rustup component add rust-analyzer`."
+        );
+        // A missing program keeps the PATH hint; anything else is shown as the program said it.
+        assert!(lsp_start_failure_message("gopls", "program not found")
+            .ends_with("Install gopls or add it to PATH, then reopen the file."));
+        assert_eq!(
+            lsp_start_failure_message("pyright-langserver", "the program exited with code 3"),
+            "[error] Couldn't start pyright-langserver: the program exited with code 3"
+        );
     }
 
     #[tokio::test]

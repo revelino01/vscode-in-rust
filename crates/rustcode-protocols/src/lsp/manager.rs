@@ -167,6 +167,31 @@ impl LspClientManager {
         self.failed_languages.write().remove(language_id);
     }
 
+    /// Remembers that `language_id`'s server can't start, so later opens don't try again.
+    pub fn record_failure(&self, language_id: &str, reason: impl Into<String>) {
+        self.failed_languages
+            .write()
+            .insert(language_id.to_string(), reason.into());
+    }
+
+    /// True when `language_id`'s server is a program name found nowhere on this machine (the
+    /// workspace's node_modules, the managed server folders, PATH or the usual toolchain
+    /// folders). False with a custom launcher or a configured path, which aren't looked up.
+    pub fn server_binary_missing(&self, language_id: &str, workspace_root: &Path) -> bool {
+        if self.has_custom_launcher() {
+            return false;
+        }
+        let Some(config) = self.get_config(language_id) else {
+            return false;
+        };
+        let command = config.command.as_str();
+        if command.is_empty() || command.contains('/') || command.contains('\\') {
+            return false;
+        }
+        let dirs = self.managed_server_dirs.read().clone();
+        resolve_server_binary(command, Some(workspace_root), &dirs).is_none()
+    }
+
     /// Ensures a language server is running for `lang_id` in `workspace_root`,
     /// spawning and handshaking on first open if configured.
     ///
@@ -289,8 +314,17 @@ impl LspClientManager {
             capabilities: ClientCapabilities::default_lsp_3_17(),
             ..Default::default()
         };
-        arc_client.initialize(init_params).await?;
-        arc_client.initialized().await?;
+        let handshake = match arc_client.initialize(init_params).await {
+            Ok(_) => arc_client.initialized().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = handshake {
+            // "LSP client not running" says nothing; report what the program itself said.
+            return Err(match arc_client.startup_failure_detail().await {
+                Some(detail) => LspError::StartFailed(detail),
+                None => err,
+            });
+        }
 
         self.attach_client(language_id, arc_client.clone());
         Ok(arc_client)
@@ -1069,6 +1103,65 @@ mod tests {
         assert_eq!(
             path_to_file_uri(Path::new(r"\\?\C:\Users\dev\project")),
             "file:///C:/Users/dev/project"
+        );
+    }
+
+    /// Hand-test note N8: a server that exits while starting (rustup's shim without the
+    /// rust-analyzer component) is reported in its own words, not "LSP client not running".
+    #[tokio::test]
+    async fn server_that_exits_while_starting_reports_its_own_error_text() {
+        let message = "error: Unknown binary 'rust-analyzer' in official toolchain 'stable'.";
+        #[cfg(windows)]
+        let (command, args) = (
+            "cmd",
+            vec!["/C".to_string(), format!("echo {message} 1>&2 & exit 1")],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "sh",
+            vec!["-c".to_string(), format!("echo \"{message}\" >&2; exit 1")],
+        );
+        let manager = LspClientManager::new();
+        manager.register_config(LspServerConfig::new("rust", command, args, vec!['.']));
+
+        let started = manager
+            .ensure_server_for_language("rust", &std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(started.is_none());
+        let reason = manager.get_failure_reason("rust").unwrap();
+        assert!(
+            reason.contains("Unknown binary 'rust-analyzer' in official toolchain 'stable'"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not running"), "{reason}");
+    }
+
+    #[test]
+    fn server_binary_missing_only_for_program_names_found_nowhere() {
+        let manager = LspClientManager::new();
+        manager.register_config(LspServerConfig::new(
+            "css",
+            "rustcode-test-missing-css-server",
+            vec!["--stdio".to_string()],
+            vec![':'],
+        ));
+        manager.register_config(LspServerConfig::new(
+            "json",
+            "./bin/json-server",
+            Vec::new(),
+            vec![':'],
+        ));
+        let root = std::env::temp_dir();
+        assert!(manager.server_binary_missing("css", &root));
+        // A configured path isn't looked up; starting it reports its own error.
+        assert!(!manager.server_binary_missing("json", &root));
+        assert!(!manager.server_binary_missing("unconfigured", &root));
+
+        manager.record_failure("css", "not installed");
+        assert_eq!(
+            manager.get_failure_reason("css").as_deref(),
+            Some("not installed")
         );
     }
 

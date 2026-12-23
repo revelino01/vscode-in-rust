@@ -30,6 +30,10 @@ pub enum LspError {
     ChannelClosed,
     #[error("Timeout waiting for response")]
     Timeout,
+    /// The server stopped while starting; carries the program's own words (its stderr) or
+    /// how it exited.
+    #[error("{0}")]
+    StartFailed(String),
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
@@ -228,6 +232,8 @@ pub struct LspClient {
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     stderr_listeners: Arc<Mutex<Vec<StderrListener>>>,
     stderr_tx: broadcast::Sender<String>,
+    /// Set once the server's stderr stream has ended (or when there is none).
+    stderr_closed: Arc<AtomicBool>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
 }
 
@@ -301,12 +307,14 @@ impl LspClient {
         let stderr_lines = Arc::new(Mutex::new(VecDeque::new()));
         let stderr_listeners: Arc<Mutex<Vec<StderrListener>>> = Arc::new(Mutex::new(Vec::new()));
         let (stderr_tx, _) = broadcast::channel::<String>(256);
+        let stderr_closed = Arc::new(AtomicBool::new(stderr.is_none()));
 
         // Continuous stderr drain task (prevents child stderr pipe deadlocks)
         if let Some(err_stream) = stderr {
             let err_lines = stderr_lines.clone();
             let err_listeners = stderr_listeners.clone();
             let err_tx = stderr_tx.clone();
+            let err_closed = stderr_closed.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err_stream);
                 let mut raw = Vec::new();
@@ -334,6 +342,7 @@ impl LspClient {
                         Err(_) => break,
                     }
                 }
+                err_closed.store(true, Ordering::SeqCst);
             });
         }
 
@@ -536,8 +545,51 @@ impl LspClient {
             stderr_lines,
             stderr_listeners,
             stderr_tx,
+            stderr_closed,
             child: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Why a server that stopped while starting did so, in its own words: what it printed on
+    /// stderr (such as rustup's "unknown binary 'rust-analyzer'"), or else how it exited.
+    /// Waits briefly for the process to exit and its stderr to end. `None` while it still runs.
+    pub async fn startup_failure_detail(&self) -> Option<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut exit_status = None;
+        loop {
+            let has_child = {
+                let mut child = self.child.lock();
+                if let (None, Some(c)) = (exit_status, child.as_mut()) {
+                    exit_status = c.try_wait().ok().flatten();
+                }
+                child.is_some()
+            };
+            let exited = exit_status.is_some() || !has_child;
+            if exited && self.stderr_closed.load(Ordering::SeqCst) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if self.is_running() && exit_status.is_none() {
+            return None;
+        }
+        let said: Vec<String> = self
+            .recent_stderr()
+            .into_iter()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let tail = &said[said.len().saturating_sub(6)..];
+        if !tail.is_empty() {
+            return Some(tail.join("\n"));
+        }
+        exit_status.map(|status| match status.code() {
+            Some(code) => format!("the program exited with code {code}"),
+            None => format!("the program exited ({status})"),
+        })
     }
 
     pub fn is_running(&self) -> bool {

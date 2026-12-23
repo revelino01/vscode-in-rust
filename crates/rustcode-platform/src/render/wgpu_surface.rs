@@ -5003,11 +5003,17 @@ mod desktop_impl {
         scratch_buffer: Buffer,
         family_cache: HashMap<String, ResolvedFontFamily>,
         line_cache: BoundedTextCache<Arc<CachedShapedLine>>,
+        /// The few most recent lines too long for `line_cache` (most recent first): a long
+        /// line is measured many times per frame, and shaping it each time made cursor moves
+        /// in it slow.
+        long_lines: Vec<(TextShapeKey, Arc<CachedShapedLine>)>,
     }
 
     impl CosmicMeasurerState {
         const MAX_CACHE_ENTRIES: usize = 2048;
         const MAX_CACHED_LINE_BYTES: usize = 2048;
+        const MAX_LONG_LINES: usize = 4;
+        const MAX_LONG_LINE_BYTES: usize = 16 * 1024;
 
         fn new() -> Self {
             let mut font_system = create_configured_font_system();
@@ -5017,6 +5023,7 @@ mod desktop_impl {
                 scratch_buffer,
                 family_cache: HashMap::new(),
                 line_cache: BoundedTextCache::new(Self::MAX_CACHE_ENTRIES),
+                long_lines: Vec::new(),
             }
         }
 
@@ -5059,6 +5066,17 @@ mod desktop_impl {
             if text.len() <= Self::MAX_CACHED_LINE_BYTES {
                 if let Some(hit) = self.line_cache.get(&lookup) {
                     return Arc::clone(hit);
+                }
+            } else if text.len() <= Self::MAX_LONG_LINE_BYTES {
+                if let Some(i) = self
+                    .long_lines
+                    .iter()
+                    .position(|(key, _)| key.key_parts() == lookup.key_parts())
+                {
+                    let entry = self.long_lines.remove(i);
+                    let hit = Arc::clone(&entry.1);
+                    self.long_lines.insert(0, entry);
+                    return hit;
                 }
             }
 
@@ -5141,6 +5159,10 @@ mod desktop_impl {
             if text.len() <= Self::MAX_CACHED_LINE_BYTES {
                 self.line_cache
                     .insert(lookup.to_owned_key(), Arc::clone(&shaped));
+            } else if text.len() <= Self::MAX_LONG_LINE_BYTES {
+                self.long_lines
+                    .insert(0, (lookup.to_owned_key(), Arc::clone(&shaped)));
+                self.long_lines.truncate(Self::MAX_LONG_LINES);
             }
             shaped
         }

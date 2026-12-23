@@ -1660,7 +1660,7 @@ impl WorkbenchWindow {
             self.view.editor_area.pending_session_tab_plan = None;
             return 0;
         }
-        let count = entries.len();
+        let mut count = entries.len();
         for mut entry in entries {
             let title = if !entry.title.is_empty() {
                 entry.title.clone()
@@ -1679,6 +1679,20 @@ impl WorkbenchWindow {
                     .unwrap_or("Untitled")
                     .to_string()
             };
+
+            // A binary file opens in the read-only hex view and can't have unsaved changes; a
+            // backup of it (hand-test note N9) is dropped, not restored as editable text.
+            let opens_read_only = !entry.is_untitled
+                && entry.file_path.as_deref().is_some_and(|p| {
+                    p.is_file()
+                        && TextDocument::open_or_binary_sync(&self.file_system, p, None, false)
+                            .is_ok_and(|d| d.is_binary || d.is_read_only)
+                });
+            if opens_read_only {
+                self.backup_service.remove_backup(&entry.uri);
+                count -= 1;
+                continue;
+            }
 
             // A buffer that holds unsaved changes already is newer than its backup.
             let area = &self.view.editor_area;
@@ -14372,6 +14386,75 @@ mod tests {
             .unwrap()
             .primary_position();
         assert_eq!(pos.column, text.len());
+        // The view follows the caret sideways (Iteration 2 note C3), and each further move
+        // stays quick.
+        let scroll_left = window.view.editor_area.active_editor().unwrap().scroll_left;
+        assert!(scroll_left > 250_000.0, "scroll_left {scroll_left}");
+        for key in [KeyCode::ArrowLeft, KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+            let t = std::time::Instant::now();
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(key, Modifiers::none())),
+                bounds,
+            );
+            window.render(&mut surface);
+            assert!(t.elapsed() < budget, "move took {:?}", t.elapsed());
+        }
+        let pos = window.view.editor_area.active_editor().unwrap().primary_position();
+        assert_eq!(pos.column, text.len() - 1);
+    }
+
+    /// Iteration 2 note E10: Go to Line shows the typed line before Enter, highlighted, and
+    /// Escape puts the view back.
+    #[test]
+    fn test_goto_line_previews_and_highlights_the_typed_line() {
+        let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        window.open_file("file:///goto.txt", "goto.txt", &text, false);
+        window.render(&mut surface);
+        let key = |window: &mut WorkbenchWindow, code: KeyCode| {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(code, Modifiers::none())),
+                bounds,
+            );
+        };
+        fn editor(window: &WorkbenchWindow) -> &rustcode_editor::view::EditorView {
+            window.view.editor_area.active_editor().unwrap()
+        }
+        assert_eq!(editor(&window).scroll_top, 0.0);
+
+        window.open_goto_line();
+        assert!(window.view.is_command_palette_open);
+        for c in "280".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, Some((279, 279)));
+        assert!(ed.scroll_top > 200.0, "line 280 revealed: {}", ed.scroll_top);
+        // The cursor does not move until the line is picked.
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+        // The highlight is drawn while the palette has focus.
+        window.render(&mut surface);
+        key(&mut window, KeyCode::Backspace);
+        assert_eq!(editor(&window).range_highlight, Some((27, 27)));
+
+        key(&mut window, KeyCode::Escape);
+        assert!(!window.view.is_command_palette_open);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.scroll_top, 0.0);
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+
+        // Enter goes to the line and takes the highlight away.
+        window.open_goto_line();
+        for c in "28".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        key(&mut window, KeyCode::Enter);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.primary_position().line, 27);
     }
 
     /// Hand-test note F2: Markdown preview is reachable from the palette and opens.

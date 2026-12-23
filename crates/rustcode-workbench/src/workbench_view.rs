@@ -713,6 +713,7 @@ impl WorkbenchView {
     }
 
     pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
+        self.clear_goto_line_highlight();
         self.goto_line_preview = None;
         self.editor_area.clear_all_drag_state();
         palette_view.localizer = self.localizer.clone();
@@ -731,6 +732,7 @@ impl WorkbenchView {
     }
 
     pub fn close_command_palette(&mut self) {
+        self.clear_goto_line_highlight();
         self.is_command_palette_open = false;
         self.focused_region = FocusedRegion::Editor;
     }
@@ -747,6 +749,11 @@ impl WorkbenchView {
         let crate::quickinput::GotoLineParseResult::Valid { line_1based, .. } =
             crate::quickinput::parse_goto_line_query(&palette.model.query)
         else {
+            // Nothing (valid) typed: no line is previewed, as in VS Code.
+            self.clear_goto_line_highlight();
+            if let Some(p) = self.goto_line_preview.as_mut() {
+                p.line = None;
+            }
             return;
         };
         let Some(uri) = self
@@ -774,15 +781,36 @@ impl WorkbenchView {
                 });
             }
         }
+        let line = line.min(editor.buffer.read().line_count().saturating_sub(1));
         let pos = rustcode_editor::Position::new(line, 0);
         editor.reveal_range(rustcode_editor::Range::new(pos, pos), 1);
+        editor.range_highlight = Some((line, line));
         if let Some(p) = self.goto_line_preview.as_mut() {
             p.line = Some(line);
         }
     }
 
+    /// Take away the line highlight Go to Line draws while it previews a line.
+    fn clear_goto_line_highlight(&mut self) {
+        let Some(uri) = self.goto_line_preview.as_ref().map(|p| p.uri.clone()) else {
+            return;
+        };
+        let same_editor = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .is_some_and(|t| t.uri == uri);
+        if same_editor {
+            if let Some(editor) = self.editor_area.active_editor_mut() {
+                editor.range_highlight = None;
+            }
+        }
+    }
+
     /// Put the editor back where it was before Go to Line previewed a line.
     fn restore_goto_line_preview(&mut self) {
+        self.clear_goto_line_highlight();
         let Some(preview) = self.goto_line_preview.take() else {
             return;
         };
@@ -4652,6 +4680,12 @@ impl View for WorkbenchView {
                 let res = palette.handle_event(event, regions.command_palette);
                 if palette.last_action.is_none() {
                     self.preview_goto_line();
+                }
+                let Some(palette) = self.command_palette.as_mut() else {
+                    return res;
+                };
+                if palette.last_action.is_some() {
+                    self.clear_goto_line_highlight();
                 }
                 let Some(palette) = self.command_palette.as_mut() else {
                     return res;

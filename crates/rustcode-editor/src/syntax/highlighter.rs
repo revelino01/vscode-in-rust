@@ -160,25 +160,17 @@ impl SyntaxHighlighter {
         &self.theme
     }
 
-    /// Update theme, recompile TextMate/semantic matchers, and re-resolve foreground, background,
-    /// and font styles on already-cached tokens without re-parsing.
+    /// Update theme, recompile TextMate/semantic matchers, and drop cached line tokens so every
+    /// line is styled from scratch by the new theme: colour and font style (bold, italic,
+    /// underline, strikethrough). Re-styling cached tokens in place kept a style the old theme
+    /// set where the new theme sets none, e.g. Dracula's italics after going back to Dark+
+    /// (hand-test note N7).
     pub fn set_theme(&mut self, theme: ColorTheme) {
         self.tm_matcher = theme.build_textmate_matcher();
         self.sem_matcher = theme.build_semantic_matcher();
         self.scope_style_cache.clear();
         self.theme = theme;
-        let lang_id = self.grammar.language_id();
-        for entry in self.cache.values_mut() {
-            for span in &mut entry.tokens {
-                Self::apply_span_theme_style(
-                    &self.theme,
-                    &self.tm_matcher,
-                    &self.sem_matcher,
-                    lang_id,
-                    span,
-                );
-            }
-        }
+        self.cache.clear();
     }
 
     /// Invalidate line cache from a specific line index onwards (e.g. after an edit).
@@ -774,6 +766,49 @@ mod tests {
             .unwrap();
         assert_eq!(comment_tok.color, Some(Rgba::from_hex("#6A9955").unwrap()));
         assert!(comment_tok.metadata.is_italic());
+    }
+
+    /// Hand-test note N7: after a theme with italic and bold token styles, going back to a
+    /// theme without them leaves no italic or bold behind, on lines styled before the switch.
+    #[test]
+    fn theme_switch_resets_font_styles_of_cached_lines() {
+        let styled = ThemeService::parse_theme_json(
+            r##"{
+                "name": "Italic Test",
+                "type": "dark",
+                "tokenColors": [
+                    {
+                        "scope": "keyword",
+                        "settings": { "foreground": "#FF79C6", "fontStyle": "italic bold" }
+                    },
+                    {
+                        "scope": "entity.name",
+                        "settings": { "fontStyle": "italic underline strikethrough" }
+                    },
+                    { "scope": "variable", "settings": { "fontStyle": "italic" } }
+                ]
+            }"##,
+        )
+        .unwrap();
+        let plain = ThemeService::default_dark_theme();
+        let line = "fn shape(a: i32, b: i32) -> Circle { let c = a; }";
+        let mut highlighter = SyntaxHighlighter::new(Arc::new(RustGrammar), plain.clone());
+        let styles = |h: &mut SyntaxHighlighter| {
+            h.get_line_tokens(0, line)
+                .iter()
+                .map(|t| {
+                    let m = t.metadata;
+                    let font = (m.is_bold(), m.is_italic(), m.is_underline(), m.is_strikethrough());
+                    (t.start, t.end, t.color, font)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = styles(&mut highlighter);
+        highlighter.set_theme(styled);
+        let during = styles(&mut highlighter);
+        assert!(during.iter().any(|s| s.3 .1), "the italic theme styles something: {during:?}");
+        highlighter.set_theme(plain);
+        assert_eq!(styles(&mut highlighter), before);
     }
 
     #[test]

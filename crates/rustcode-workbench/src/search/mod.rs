@@ -174,7 +174,48 @@ impl Default for SearchView {
     }
 }
 
+/// Id of the "Replace All" confirmation dialog (hand-test notes N5).
+pub const REPLACE_ALL_CONFIRM_ID: &str = "builtin:searchReplaceAllConfirm";
+/// Primary button of that dialog.
+pub const REPLACE_ALL_CONFIRM_BUTTON: &str = "Replace";
+
+/// VS Code's question before Replace All in files (`buildReplaceAllConfirmationMessage`),
+/// with its singular/plural wording.
+pub fn replace_all_confirmation_message(
+    occurrences: usize,
+    file_count: usize,
+    replace_value: &str,
+) -> String {
+    let occ = if occurrences == 1 {
+        "occurrence"
+    } else {
+        "occurrences"
+    };
+    let files = if file_count == 1 { "file" } else { "files" };
+    if replace_value.is_empty() {
+        format!("Replace {occurrences} {occ} across {file_count} {files}?")
+    } else {
+        format!("Replace {occurrences} {occ} across {file_count} {files} with '{replace_value}'?")
+    }
+}
+
 impl SearchView {
+    /// `(occurrences, files)` in the current results, which Replace All would change.
+    pub fn replace_all_counts(&self) -> (usize, usize) {
+        let files = self
+            .results
+            .file_results
+            .iter()
+            .filter(|f| !f.matches.is_empty())
+            .count();
+        let occurrences = self
+            .results
+            .file_results
+            .iter()
+            .map(|f| f.matches.len())
+            .sum();
+        (occurrences, files)
+    }
     pub fn new() -> Self {
         Self {
             query: SearchQuery::default(),
@@ -2340,6 +2381,75 @@ mod tests {
         }
     }
 
+    /// Hand-test notes N5: VS Code's wording, singular and plural.
+    #[test]
+    fn replace_all_confirmation_wording() {
+        assert_eq!(
+            replace_all_confirmation_message(2, 1, "done"),
+            "Replace 2 occurrences across 1 file with 'done'?"
+        );
+        assert_eq!(
+            replace_all_confirmation_message(1, 1, "x"),
+            "Replace 1 occurrence across 1 file with 'x'?"
+        );
+        assert_eq!(
+            replace_all_confirmation_message(1, 2, "x"),
+            "Replace 1 occurrence across 2 files with 'x'?"
+        );
+        assert_eq!(
+            replace_all_confirmation_message(5, 3, ""),
+            "Replace 5 occurrences across 3 files?"
+        );
+    }
+
+    /// Hand-test notes N5: Replace All asks first; Cancel leaves the files alone.
+    #[test]
+    fn replace_all_asks_first_and_cancel_changes_nothing() {
+        use crate::notifications::NotificationUiAction;
+        use crate::window::WorkbenchWindow;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "zqword and zqword\n").unwrap();
+        let mut window = WorkbenchWindow::default();
+        window.open_workspace(dir.path());
+        window.view.search_view.set_query("zqword");
+        window.view.search_view.set_replace_text("done");
+        window.handle_search_action(&SearchAction::ExecuteReplace);
+        let dialog = window
+            .view
+            .notifications
+            .notifications()
+            .into_iter()
+            .find(|n| n.id == REPLACE_ALL_CONFIRM_ID)
+            .expect("confirmation dialog");
+        assert_eq!(
+            dialog.message,
+            "Replace 2 occurrences across 1 file with 'done'?"
+        );
+        assert!(window.view.notifications.has_modal());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zqword and zqword\n");
+
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: "Cancel".to_string(),
+        });
+        assert!(!window.view.notifications.has_modal());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zqword and zqword\n");
+
+        window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(NotificationUiAction::Dismiss {
+            id: REPLACE_ALL_CONFIRM_ID.to_string(),
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "zqword and zqword\n");
+
+        window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(NotificationUiAction::SelectAction {
+            id: REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "done and done\n");
+    }
+
     #[test]
     fn test_search_view_rendering_and_interaction() {
         let mut view = SearchView::new();
@@ -2987,6 +3097,10 @@ mod tests {
 
         // 3. Replace All: updates closed b.rs on disk AND dirty c.rs in memory while preserving unsaved header!
         window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(crate::notifications::NotificationUiAction::SelectAction {
+            id: crate::search::REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: crate::search::REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
         assert_eq!(
             std::fs::read_to_string(&file_b).unwrap(),
             "let bar = 1;\nlet Bar = 2;\n"
@@ -3048,6 +3162,10 @@ mod tests {
         window.view.search_view.set_replace_text("bar");
         window.view.search_view.set_exclude_text("ignored/**");
         window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(crate::notifications::NotificationUiAction::SelectAction {
+            id: crate::search::REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: crate::search::REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
 
         let text_of = |w: &WorkbenchWindow, p: &Path| {
             let uri = w.view.editor_area.find_open_tab_uri_for_path(p).unwrap();

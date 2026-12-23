@@ -1455,6 +1455,22 @@ impl WorkbenchWindow {
             NotificationUiAction::SelectAction {
                 ref id,
                 ref action_title,
+            } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                if action_title == crate::search::REPLACE_ALL_CONFIRM_BUTTON {
+                    if let Err(err) = self.execute_workspace_replace() {
+                        self.view.search_view.last_error = Some(err);
+                    }
+                }
+                self.sync_focus_context_keys();
+            }
+            NotificationUiAction::Dismiss { ref id } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.sync_focus_context_keys();
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
             } if id == UNTRUSTED_FILE_PROMPT_ID => {
                 self.answer_untrusted_file_prompt(Some(action_title));
             }
@@ -6417,6 +6433,39 @@ impl WorkbenchWindow {
         }))
     }
 
+    /// Replace All in files asks first, as VS Code does (hand-test notes N5): "Replace 2
+    /// occurrences across 1 file with 'done'?" with Replace / Cancel. Nothing changes until
+    /// Replace is chosen.
+    pub fn confirm_workspace_replace(&mut self) {
+        if self.view.search_view.query.query.trim().is_empty() {
+            return;
+        }
+        if self.view.search_view.results.file_results.is_empty() {
+            // No results shown yet (search still pending): count what Replace All would change.
+            let open_buffers = self.collect_open_editor_buffers();
+            self.view
+                .search_view
+                .execute_search_with_buffers(self.view.workspace.folders(), &open_buffers);
+        }
+        let (occurrences, files) = self.view.search_view.replace_all_counts();
+        if occurrences == 0 {
+            return;
+        }
+        let message = crate::search::replace_all_confirmation_message(
+            occurrences,
+            files,
+            &self.view.search_view.replace_text,
+        );
+        self.view.notifications.push_builtin_modal(
+            crate::search::REPLACE_ALL_CONFIRM_ID,
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            &message,
+            None,
+            &[crate::search::REPLACE_ALL_CONFIRM_BUTTON, "Cancel"],
+        );
+        self.sync_focus_context_keys();
+    }
+
     pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
         if self.view.search_view.query.query.trim().is_empty() {
             return Ok(WorkspaceReplaceResult::default());
@@ -6603,11 +6652,7 @@ impl WorkbenchWindow {
             SearchAction::ExecuteSearch | SearchAction::Refresh => {
                 self.start_workspace_search();
             }
-            SearchAction::ExecuteReplace => {
-                if let Err(err) = self.execute_workspace_replace() {
-                    self.view.search_view.last_error = Some(err);
-                }
-            }
+            SearchAction::ExecuteReplace => self.confirm_workspace_replace(),
             SearchAction::ReplaceInFile { path } => {
                 if let Err(err) = self.execute_replace_in_file(path) {
                     self.view.search_view.last_error = Some(err);
@@ -17017,6 +17062,10 @@ mod tests {
         assert!(window.view.search_view.results.total_matches >= 2);
 
         window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(crate::notifications::NotificationUiAction::SelectAction {
+            id: crate::search::REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: crate::search::REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
         assert_eq!(
             std::fs::read_to_string(&file_a).unwrap(),
             "let new_token = 1;\n"

@@ -820,6 +820,10 @@ impl WorkbenchWindow {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
         match id {
             super::notebooks::KERNEL_PICK => self.choose_notebook_kernel(value),
+            super::open_with::OPEN_WITH_PICK => self.apply_open_with_pick(value),
+            super::menu_commands::NEW_WINDOW_PROFILE_PICK => {
+                self.apply_new_window_profile_pick(value)
+            }
             COMMAND_CENTER_PICK => {
                 if let Some(command) = text("command") {
                     self.handle_builtin_command_effects(&command);

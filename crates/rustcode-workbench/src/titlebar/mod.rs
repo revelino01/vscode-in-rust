@@ -16,6 +16,17 @@ use rustcode_platform::Localizer;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// The label of `workbench.action.toggleMultiCursorModifier`: it names the modifier that a
+/// click would switch to.
+fn multi_cursor_modifier_label(ctrl_now: bool) -> &'static str {
+    match (ctrl_now, cfg!(target_os = "macos")) {
+        (false, false) => "Switch to Ctrl+Click for Multi-Cursor",
+        (false, true) => "Switch to Cmd+Click for Multi-Cursor",
+        (true, false) => "Switch to Alt+Click for Multi-Cursor",
+        (true, true) => "Switch to Option+Click for Multi-Cursor",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarEntry {
     pub label: String,
@@ -399,6 +410,65 @@ impl TitleBarView {
         self.set_command_enabled("workbench.action.closeFolder", state.has_workspace);
     }
 
+    /// Populate `File > New Window with Profile` with the profiles, as `(id, name)`.
+    pub fn set_new_window_profiles(&mut self, profiles: &[(String, String)]) {
+        let items: Vec<MenuBarEntry> = profiles
+            .iter()
+            .map(|(id, name)| {
+                MenuBarEntry::command(
+                    name,
+                    &format!("workbench.profiles.actions.newWindowWithProfile:{id}"),
+                    "",
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        if let Some(entry) = self
+            .menus
+            .iter_mut()
+            .filter(|m| m.id == "File")
+            .flat_map(|m| m.items.iter_mut())
+            .find(|e| e.label == "New Window with Profile")
+        {
+            entry.submenu = items;
+        }
+    }
+
+    /// Name the active profile in `File > Share > Export Profile (<name>)...`.
+    pub fn set_export_profile_name(&mut self, name: &str) {
+        let label = format!("Export Profile ({name})...");
+        if let Some(entry) = self
+            .menus
+            .iter_mut()
+            .filter(|m| m.id == "File")
+            .flat_map(|m| m.items.iter_mut())
+            .find(|e| e.label == "Share")
+            .and_then(|share| {
+                share
+                    .submenu
+                    .iter_mut()
+                    .find(|e| e.command_id == "workbench.profiles.actions.exportProfile")
+            })
+        {
+            entry.label = label;
+        }
+    }
+
+    /// Word `Selection > Switch to ... for Multi-Cursor` for the current
+    /// `editor.multiCursorModifier` (`ctrl` is `ctrlCmd`).
+    pub fn set_multi_cursor_modifier_ctrl(&mut self, ctrl: bool) {
+        let label = multi_cursor_modifier_label(ctrl);
+        for menu in self.menus.iter_mut().filter(|m| m.id == "Selection") {
+            for entry in &mut menu.items {
+                if entry.command_id == "workbench.action.toggleMultiCursorModifier" {
+                    entry.label = label.to_string();
+                }
+            }
+        }
+    }
+
     /// Populate `File > Open Recent` submenu entries dynamically from recent folders/workspaces.
     pub fn set_recent_workspaces(&mut self, recent: &[PathBuf]) {
         let mut items = Vec::new();
@@ -482,6 +552,15 @@ impl TitleBarView {
                 .with_mnemonic('n'),
             cmd("New File...", "welcome.showNewFileEntries", "Ctrl+Alt+Win+N"),
             cmd("New Window", "workbench.action.newWindow", "Ctrl+Shift+N"),
+            // Filled with the profiles by `set_new_window_profiles`.
+            sub(
+                "New Window with Profile",
+                vec![cmd(
+                    "Default",
+                    "workbench.profiles.actions.newWindowWithProfile:default",
+                    "",
+                )],
+            ),
             sep(),
             cmd("Open File...", "workbench.action.files.openFile", "Ctrl+O").with_mnemonic('o'),
             cmd("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
@@ -518,10 +597,24 @@ impl TitleBarView {
                 "workbench.action.saveWorkspaceAs",
                 "",
             ),
+            cmd(
+                "Duplicate Workspace",
+                "workbench.action.duplicateWorkspaceInNewWindow",
+                "",
+            ),
             sep(),
             cmd("Save", "workbench.action.files.save", "Ctrl+S").with_mnemonic('s'),
             cmd("Save As...", "workbench.action.files.saveAs", "Ctrl+Shift+S"),
             cmd("Save All", "workbench.action.files.saveAll", "Ctrl+K S"),
+            sep(),
+            sub(
+                "Share",
+                vec![cmd(
+                    "Export Profile (Default)...",
+                    "workbench.profiles.actions.exportProfile",
+                    "",
+                )],
+            ),
             sep(),
             cmd("Auto Save", "file.autoSave", "").with_checked(false),
             sub(
@@ -660,6 +753,18 @@ impl TitleBarView {
                         "editor.action.selectHighlights",
                         "Ctrl+Shift+L",
                     ),
+                    sep(),
+                    cmd(
+                        multi_cursor_modifier_label(false),
+                        "workbench.action.toggleMultiCursorModifier",
+                        "",
+                    ),
+                    cmd(
+                        "Column Selection Mode",
+                        "editor.action.toggleColumnSelection",
+                        "",
+                    )
+                    .with_checked(false),
                 ],
             },
             TopLevelMenu {
@@ -954,6 +1059,12 @@ impl TitleBarView {
                     cmd(
                         "Remove All Breakpoints",
                         "workbench.debug.viewlet.action.removeAllBreakpoints",
+                        "",
+                    ),
+                    sep(),
+                    cmd(
+                        "Install Additional Debuggers...",
+                        "debug.installAdditionalDebuggers",
                         "",
                     ),
                 ],

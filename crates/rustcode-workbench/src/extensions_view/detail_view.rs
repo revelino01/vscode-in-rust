@@ -1999,6 +1999,33 @@ mod tests {
     }
 
     #[test]
+    fn readme_images_from_the_web_open_from_their_alt_text() {
+        let mut view = ExtensionDetailView::new(
+            "demo.shots",
+            "Screenshots Demo",
+            "demo",
+            "1.0.0",
+            "Demo extension",
+        );
+        view.readme_md =
+            Some("# Shots\n\n![Screenshot](https://example.com/images/shot.png)\n".to_string());
+        let bounds = Rect::from_xywh(0.0, 0.0, 960.0, 720.0);
+        let mut scene = Scene::new();
+        view.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_ui(),
+            &mut scene,
+        );
+        assert!(!scene.contains_text("[Screenshot]"));
+        assert!(view.click_targets.read().iter().any(|(_, t)| matches!(
+            t,
+            DetailClickTarget::Action(ExtensionDetailAction::OpenExternalUrl(url))
+                if url == "https://example.com/images/shot.png"
+        )));
+    }
+
+    #[test]
     fn test_extension_detail_rich_markdown_readme_links_tables_and_strikethrough() {
         let mut view = ExtensionDetailView::new(
             "demo.rich-md",

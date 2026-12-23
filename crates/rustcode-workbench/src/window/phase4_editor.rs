@@ -568,6 +568,14 @@ impl WorkbenchWindow {
                 .unwrap_or(5)
                 .clamp(1, 20);
             editor.set_sticky_scroll_max_lines(sticky_max);
+            let multi_cursor_ctrl = config
+                .get_for_language::<String>("editor.multiCursorModifier", res, lang)
+                .is_some_and(|m| m == "ctrlCmd");
+            editor.set_multi_cursor_modifier_ctrl(multi_cursor_ctrl);
+            let column_selection = config
+                .get_for_language::<bool>("editor.columnSelection", res, lang)
+                .unwrap_or(false);
+            editor.set_column_selection(column_selection);
 
             // Guides, occurrences highlight, quick suggestions
             let indent_guides = config

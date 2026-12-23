@@ -526,6 +526,11 @@ pub struct EditorView {
     pub language_config: Option<LanguageConfiguration>,
     pub sticky_scroll_enabled: bool,
     pub sticky_scroll_max_lines: usize,
+    /// `editor.multiCursorModifier` is `ctrlCmd`: Ctrl+Click adds a cursor and Alt+Click goes
+    /// to the definition, the other way round from the default `alt`.
+    pub multi_cursor_modifier_ctrl: bool,
+    /// `editor.columnSelection`: mouse drags and Shift+Arrows make column (box) selections.
+    pub column_selection: bool,
     pub sticky_scroll_model: StickyScrollModel,
     pub bracket_color_config: BracketColorConfig,
     pub inline_blame_enabled: bool,
@@ -689,6 +694,8 @@ impl EditorView {
             language_config: None,
             sticky_scroll_enabled: true,
             sticky_scroll_max_lines: 5,
+            multi_cursor_modifier_ctrl: false,
+            column_selection: false,
             sticky_scroll_model: StickyScrollModel::new(),
             bracket_color_config: BracketColorConfig::default(),
             inline_blame_enabled: false,
@@ -2123,6 +2130,16 @@ impl EditorView {
 
     pub fn set_sticky_scroll_enabled(&mut self, enabled: bool) {
         self.sticky_scroll_enabled = enabled;
+    }
+
+    /// Apply `editor.multiCursorModifier` (`"ctrlCmd"` or `"alt"`).
+    pub fn set_multi_cursor_modifier_ctrl(&mut self, ctrl: bool) {
+        self.multi_cursor_modifier_ctrl = ctrl;
+    }
+
+    /// Apply `editor.columnSelection`.
+    pub fn set_column_selection(&mut self, enabled: bool) {
+        self.column_selection = enabled;
     }
 
     pub fn set_sticky_scroll_max_lines(&mut self, max_lines: usize) {
@@ -12043,8 +12060,15 @@ impl EditorView {
                         true,
                     );
 
+                    // With `editor.multiCursorModifier: ctrlCmd` the Ctrl and Alt gestures
+                    // trade places.
+                    let mut gesture = mouse.modifiers;
+                    if self.multi_cursor_modifier_ctrl {
+                        std::mem::swap(&mut gesture.ctrl, &mut gesture.alt);
+                    }
+
                     // Ctrl+Click opens Document Link if under cursor, otherwise Go to Definition
-                    if mouse.modifiers.ctrl && !mouse.modifiers.alt && !mouse.modifiers.meta {
+                    if gesture.ctrl && !gesture.alt && !gesture.meta {
                         self.cursor_state.clear_secondary_cursors();
                         self.cursor_state.set_primary(target);
                         self.preferred_visual_col = None;
@@ -12063,11 +12087,7 @@ impl EditorView {
                     }
 
                     // Alt+Click adds or removes an independent cursor at the clicked position.
-                    if mouse.modifiers.alt
-                        && !mouse.modifiers.ctrl
-                        && !mouse.modifiers.shift
-                        && !mouse.modifiers.meta
-                    {
+                    if gesture.alt && !gesture.ctrl && !gesture.shift && !gesture.meta {
                         self.preferred_visual_col = None;
                         self.column_select_anchor = None;
                         self.column_select_focus = None;
@@ -12127,7 +12147,14 @@ impl EditorView {
                         *self.cursor_state.primary_mut() = Selection::new(ws, we);
                         self.is_selecting = true;
                         self.drag_mode = DragSelectionMode::Word(ws, we);
-                    } else if mouse.modifiers.shift && mouse.modifiers.alt {
+                    } else if (gesture.shift && gesture.alt)
+                        || (self.column_selection
+                            && !mouse.modifiers.shift
+                            && !mouse.modifiers.ctrl
+                            && !mouse.modifiers.alt
+                            && !mouse.modifiers.meta)
+                    {
+                        // Shift+Alt drag, or any plain drag in Column Selection Mode.
                         self.cursor_state.clear_secondary_cursors();
                         self.cursor_state.set_primary(target);
                         self.is_selecting = true;
@@ -12588,9 +12615,11 @@ impl EditorView {
                         _ => {}
                     }
                 }
-                // Ctrl+Shift+Alt+Arrows/PageUp/PageDown: visual-column box selection
-                if key.modifiers.ctrl && key.modifiers.shift && key.modifiers.alt && !key.modifiers.meta
-                {
+                // Ctrl+Shift+Alt+Arrows/PageUp/PageDown: visual-column box selection, and plain
+                // Shift+Arrows in Column Selection Mode.
+                let column_keys = (key.modifiers.ctrl && key.modifiers.alt)
+                    || (self.column_selection && !key.modifiers.ctrl && !key.modifiers.alt);
+                if column_keys && key.modifiers.shift && !key.modifiers.meta {
                     match key.key {
                         KeyCode::ArrowUp => {
                             self.column_select_up();
@@ -20901,6 +20930,73 @@ mod tests {
             "first Escape after select_from_anchor_to_cursor must collapse selection"
         );
         assert_eq!(view.primary_position(), Position::new(0, 10));
+    }
+
+    #[test]
+    fn multi_cursor_modifier_ctrl_and_column_selection_mode_change_the_gestures() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 300.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut view = EditorView::from_str("line one\nline two\nline three");
+        view.is_focused = true;
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let gw = view.gutter_width(&font);
+        let at = Point::new(gw + 16.0, font.line_height * 1.5);
+        let click = |modifiers: Modifiers| {
+            InputEvent::MouseDown(MouseEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+            })
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        };
+
+        // `editor.multiCursorModifier: ctrlCmd`: Ctrl+Click adds a cursor, Alt+Click goes to
+        // the definition.
+        view.set_multi_cursor_modifier_ctrl(true);
+        view.set_primary_position(Position::new(0, 0));
+        view.last_action = None;
+        view.handle_event(&click(ctrl), bounds);
+        assert_eq!(view.cursor_state.selections.len(), 2);
+        assert!(!matches!(view.last_action, Some(EditorAction::GoToDefinition(_))));
+        view.handle_event(&click(alt), bounds);
+        assert_eq!(view.cursor_state.selections.len(), 1);
+        assert!(matches!(view.last_action, Some(EditorAction::GoToDefinition(_))));
+
+        // Column Selection Mode: a plain drag makes a box selection and Shift+Down extends
+        // it as a column.
+        view.set_multi_cursor_modifier_ctrl(false);
+        view.set_column_selection(true);
+        view.handle_event(&click(Modifiers::none()), bounds);
+        assert!(matches!(view.drag_mode, DragSelectionMode::Column(_)));
+        view.handle_event(
+            &InputEvent::MouseUp(MouseEvent::new(at, MouseButton::Left)),
+            bounds,
+        );
+        let shift_down = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::ArrowDown,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+        view.handle_event(&shift_down, bounds);
+        assert_eq!(view.cursor_state.selections.len(), 2);
+
+        view.set_column_selection(false);
+        view.cursor_state.clear_secondary_cursors();
+        view.set_primary_position(Position::new(0, 0));
+        view.handle_event(&shift_down, bounds);
+        assert_eq!(view.cursor_state.selections.len(), 1);
     }
 }
 

@@ -2940,7 +2940,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         req: Option<&OpenRequest>,
     ) {
-        self.create_window_for_request_with_trust(event_loop, req, false);
+        let _ = self.create_window_for_request_with_trust(event_loop, req, false);
     }
 
     fn create_window_for_request_with_trust(
@@ -2948,7 +2948,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         req: Option<&OpenRequest>,
         force_restricted_empty_window: bool,
-    ) {
+    ) -> Option<WindowId> {
         let mut wb_win = self.new_secondary_window();
         if force_restricted_empty_window {
             wb_win.set_force_restricted_empty_window(true);
@@ -2978,8 +2978,39 @@ impl DesktopApp {
                 let _ = wb_win.maybe_show_startup_trust_prompt();
             }
         }
-        if let Err(err) = self.spawn_os_window(event_loop, wb_win) {
-            eprintln!("Failed spawning secondary window: {err}");
+        match self.spawn_os_window(event_loop, wb_win) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                eprintln!("Failed spawning secondary window: {err}");
+                None
+            }
+        }
+    }
+
+    /// File > Duplicate Workspace and File > New Window with Profile: a new window on the
+    /// request's folders or workspace file, with its profile active.
+    fn create_window_for_new_window_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        req: &rustcode_workbench::window::NewWindowRequest,
+    ) {
+        let open = (!req.paths.is_empty()).then(|| OpenRequest {
+            paths: req.paths.clone(),
+            goto: Vec::new(),
+            new_window: true,
+            reuse_window: false,
+        });
+        let Some(id) = self.create_window_for_request_with_trust(event_loop, open.as_ref(), false)
+        else {
+            return;
+        };
+        let (Some(profile), Some(win)) = (&req.profile, self.windows.get_mut(&id)) else {
+            return;
+        };
+        if win.window.profile_manager.active_profile_id() != profile.as_str() {
+            if let Err(err) = win.window.switch_profile_by_id(profile) {
+                eprintln!("Failed to open the new window with profile '{profile}': {err}");
+            }
         }
     }
 
@@ -3234,6 +3265,7 @@ impl DesktopApp {
         let mut to_close = Vec::new();
         let mut quit = false;
         let mut restricted_opens: Vec<PathBuf> = Vec::new();
+        let mut new_window_requests = Vec::new();
         for (&wid, win) in &mut self.windows {
             if !win.window.pending_restricted_file_opens.is_empty() {
                 restricted_opens.append(&mut win.window.pending_restricted_file_opens);
@@ -3246,6 +3278,7 @@ impl DesktopApp {
                 win.window.pending_new_window_request = false;
                 spawn_count += 1;
             }
+            new_window_requests.append(&mut win.window.pending_new_window_requests);
             if win.window.pending_window_close_request {
                 win.window.pending_window_close_request = false;
                 to_close.push(wid);
@@ -3253,6 +3286,9 @@ impl DesktopApp {
         }
         for _ in 0..spawn_count {
             self.create_window_for_request(event_loop, None);
+        }
+        for req in new_window_requests {
+            self.create_window_for_new_window_request(event_loop, &req);
         }
         for path in restricted_opens {
             let req = OpenRequest {

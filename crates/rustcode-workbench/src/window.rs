@@ -235,7 +235,9 @@ mod commands;
 mod debug_setup;
 mod git_jobs;
 mod marketplace_jobs;
+mod menu_commands;
 mod notebooks;
+mod open_with;
 mod palette_history;
 mod parity_commands;
 mod phase4_editor;
@@ -246,6 +248,7 @@ mod save_encoding;
 pub(crate) mod tasks_testing;
 pub(crate) mod terminal_wiring;
 pub(crate) mod webviews;
+pub use menu_commands::NewWindowRequest;
 pub use notebooks::{NotebookRun, PendingNotebookDebugCell};
 pub use tasks_testing::DispatchedTestRequest;
 pub use terminal_wiring::{
@@ -447,6 +450,9 @@ pub struct WorkbenchWindow {
     inline_blame_override: Option<bool>,
     pub blame_statusbar_enabled: bool,
     pub pending_new_window_request: bool,
+    /// New windows to open on a workspace or with a profile (File > Duplicate Workspace,
+    /// File > New Window with Profile).
+    pub pending_new_window_requests: Vec<NewWindowRequest>,
     pub pending_window_close_request: bool,
     pub pending_window_minimize_request: bool,
     pub pending_window_maximize_toggle_request: bool,
@@ -916,6 +922,7 @@ impl WorkbenchWindow {
             inline_blame_override: None,
             blame_statusbar_enabled: true,
             pending_new_window_request: false,
+            pending_new_window_requests: Vec::new(),
             pending_window_close_request: false,
             pending_window_minimize_request: false,
             pending_window_maximize_toggle_request: false,
@@ -10923,6 +10930,7 @@ impl WorkbenchWindow {
         if self.handle_terminal_wiring_command(command_id)
             || self.handle_testing_wiring_command(command_id)
             || self.handle_webview_wiring_command(command_id)
+            || self.handle_menu_command(command_id)
         {
             return;
         }
@@ -11590,6 +11598,12 @@ impl WorkbenchWindow {
                 });
                 self.view.terminal_panel.create_terminal(None, None, cwd);
                 self.view.focused_region = FocusedRegion::Panel;
+            }
+            "explorer.openWith" => {
+                self.show_open_with_picker();
+            }
+            "files.openTimeline" => {
+                self.open_timeline_for_explorer_file();
             }
             "selectForCompare" => {
                 self.view.explorer.compare_source = self
@@ -13154,6 +13168,10 @@ impl WorkbenchWindow {
                 .map(|t| t.uri.as_str())
                 .filter(|uri| rustcode_platform::is_file_uri(uri))
                 .map(rustcode_platform::file_uri_to_path);
+            let active_uri = file.as_deref().map(rustcode_platform::path_to_file_uri);
+            if self.timeline_held_for_other_file(active_uri.as_deref()) {
+                return false;
+            }
             if self.last_timeline_file != file || !self.view.explorer.timeline.commits.is_empty() {
                 self.last_timeline_file = file.clone();
                 if file.is_some() {
@@ -13192,9 +13210,10 @@ impl WorkbenchWindow {
             .map(|t| t.uri.clone())
             .filter(|u| self.view.editor_area.any_editor_for_uri(u).is_some());
 
+        let timeline_held = self.timeline_held_for_other_file(active_uri.as_deref());
         let Some(uri) = active_uri else {
             self.view.status_bar.model.set_git_blame(None, None);
-            if self.last_timeline_file.take().is_some() {
+            if !timeline_held && self.last_timeline_file.take().is_some() {
                 self.view.explorer.set_timeline(None, Vec::new());
                 changed = true;
             }
@@ -13214,7 +13233,7 @@ impl WorkbenchWindow {
                 changed = true;
             }
         }
-        if self.last_timeline_file.as_ref() != Some(&file_path) {
+        if !timeline_held && self.last_timeline_file.as_ref() != Some(&file_path) {
             self.last_timeline_file = Some(file_path.clone());
             self.ensure_local_history_store();
             let commits = if self.background_git {

@@ -92,6 +92,33 @@ impl MenuBarEntry {
     }
 }
 
+/// Foreground of a greyed-out menu item (`disabledForeground`, `#cccccc80` in Dark+).
+fn disabled_menu_fg(theme: &WorkbenchThemeStyles) -> Rgba {
+    let token = theme.interactive.disabled_foreground;
+    if token.a > 0.0 {
+        token
+    } else {
+        theme.command_palette_fg.with_alpha(0.5)
+    }
+}
+
+/// VS Code's `precondition` (a context key expression) for menu commands that can't always
+/// run; the item is greyed out and can't be clicked while it is false.
+pub fn menu_command_precondition(command_id: &str) -> Option<&'static str> {
+    Some(match command_id {
+        "workbench.action.debug.stop" | "workbench.action.debug.restart" => "inDebugMode",
+        "workbench.action.debug.stepOver"
+        | "workbench.action.debug.stepOut"
+        | "workbench.action.debug.continue" => "debugState == 'stopped'",
+        "workbench.action.debug.stepInto" => "debugState != 'inactive'",
+        "workbench.action.debug.pause" => "debugState == 'running'",
+        "workbench.action.navigateBack" => "canNavigateBack",
+        "workbench.action.navigateForward" => "canNavigateForward",
+        "workbench.action.terminal.split" => "terminalIsOpen",
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopLevelMenu {
     pub id: String,
@@ -302,6 +329,39 @@ impl TitleBarView {
         for menu in &mut self.menus {
             apply(&mut menu.items, command_id, enabled);
         }
+    }
+
+    /// Enable or disable every menu command that has a [`menu_command_precondition`], using
+    /// `is_true` to evaluate the expression against the live context keys.
+    pub fn sync_command_preconditions(&mut self, is_true: &dyn Fn(&str) -> bool) {
+        fn apply(
+            entries: &mut [MenuBarEntry],
+            is_true: &dyn Fn(&str) -> bool,
+            out: &mut HashMap<String, bool>,
+        ) {
+            for entry in entries {
+                if let Some(expr) = menu_command_precondition(&entry.command_id) {
+                    entry.enabled = is_true(expr);
+                    out.insert(entry.command_id.clone(), entry.enabled);
+                }
+                apply(&mut entry.submenu, is_true, out);
+            }
+        }
+        let mut states = HashMap::new();
+        for menu in &mut self.menus {
+            apply(&mut menu.items, is_true, &mut states);
+        }
+        // The title bar's Back/Forward buttons follow the same keys.
+        for cmd in ["workbench.action.navigateBack", "workbench.action.navigateForward"] {
+            if let Some(expr) = menu_command_precondition(cmd) {
+                states.insert(cmd.to_string(), is_true(expr));
+            }
+        }
+        self.enabled_commands.extend(states);
+    }
+
+    fn is_command_enabled(&self, command_id: &str) -> bool {
+        self.enabled_commands.get(command_id) != Some(&false)
     }
 
     /// Synchronize menu checkmarks and enabled states from live workbench layout/editor state.
@@ -1305,7 +1365,7 @@ impl TitleBarView {
             let fg = if item.enabled {
                 theme.command_palette_fg
             } else {
-                theme.breadcrumb_fg
+                disabled_menu_fg(theme)
             };
             if item.checked == Some(true) {
                 scene.push_finite_text(
@@ -1347,7 +1407,11 @@ impl TitleBarView {
                         item.shortcut.clone(),
                         Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
                         row_rect,
-                        theme.breadcrumb_fg,
+                        if item.enabled {
+                            theme.breadcrumb_fg
+                        } else {
+                            disabled_menu_fg(theme)
+                        },
                         font.font_size * 0.9,
                     )
                     .with_font_metrics(font),
@@ -1412,7 +1476,7 @@ impl TitleBarView {
         }
 
         let state = self.chrome.read().clone();
-        let icon = |scene: &mut Scene, name: &str, rect: Rect| {
+        let icon = |scene: &mut Scene, name: &str, rect: Rect, fg: Rgba| {
             if !rect.is_finite_positive() {
                 return;
             }
@@ -1428,7 +1492,7 @@ impl TitleBarView {
                 rect,
                 font,
                 size,
-                bar_fg,
+                fg,
                 false,
                 false,
                 false,
@@ -1439,8 +1503,26 @@ impl TitleBarView {
         let gap_left = menus_end_x + 12.0;
         let gap_right = layout.toggle_primary_rect.min_x() - 12.0;
         if center.is_finite_positive() {
-            icon(scene, "arrow-left", layout.back_rect);
-            icon(scene, "arrow-right", layout.forward_rect);
+            // Greyed out with no history, as VS Code's title bar navigation.
+            let nav_fg = |cmd: &str| {
+                if self.is_command_enabled(cmd) {
+                    bar_fg
+                } else {
+                    bar_fg.with_alpha(bar_fg.a * 0.5)
+                }
+            };
+            icon(
+                scene,
+                "arrow-left",
+                layout.back_rect,
+                nav_fg("workbench.action.navigateBack"),
+            );
+            icon(
+                scene,
+                "arrow-right",
+                layout.forward_rect,
+                nav_fg("workbench.action.navigateForward"),
+            );
             scene.push_finite_quad(
                 Quad::new(center)
                     .with_background(theme.widgets.input_bg)
@@ -1523,7 +1605,7 @@ impl TitleBarView {
             ),
             (layout.close_rect, "chrome-close"),
         ] {
-            icon(scene, name, rect);
+            icon(scene, name, rect, bar_fg);
         }
     }
 
@@ -1888,8 +1970,10 @@ impl TitleBarView {
                 ] {
                     if rect.is_finite_positive() && rect.contains(mouse.position) {
                         self.close_dropdown();
-                        self.last_action =
-                            Some(TitleBarAction::ExecuteCommand(command.to_string()));
+                        if self.is_command_enabled(command) {
+                            self.last_action =
+                                Some(TitleBarAction::ExecuteCommand(command.to_string()));
+                        }
                         return EventResult::Consumed;
                     }
                 }
@@ -2476,5 +2560,75 @@ mod tests {
         assert_eq!(next.shortcut, "Alt+F5");
         assert_eq!(prev.label, "Previous Change");
         assert_eq!(prev.shortcut, "Shift+Alt+F5");
+    }
+
+    fn find_entry<'a>(menus: &'a [TopLevelMenu], command: &str) -> &'a MenuBarEntry {
+        fn walk<'a>(entries: &'a [MenuBarEntry], command: &str) -> Option<&'a MenuBarEntry> {
+            entries.iter().find_map(|e| {
+                if e.command_id == command {
+                    Some(e)
+                } else {
+                    walk(&e.submenu, command)
+                }
+            })
+        }
+        menus
+            .iter()
+            .find_map(|m| walk(&m.items, command))
+            .unwrap_or_else(|| panic!("menu entry {command}"))
+    }
+
+    #[test]
+    fn menu_items_whose_precondition_is_false_are_greyed_out_and_not_selectable() {
+        let mut tb = TitleBarView::new();
+        // No debug session, no history, no terminal.
+        tb.sync_command_preconditions(&|_| false);
+        for cmd in [
+            "workbench.action.debug.stop",
+            "workbench.action.debug.restart",
+            "workbench.action.debug.stepOver",
+            "workbench.action.debug.stepInto",
+            "workbench.action.debug.stepOut",
+            "workbench.action.debug.continue",
+            "workbench.action.navigateBack",
+            "workbench.action.navigateForward",
+            "workbench.action.terminal.split",
+        ] {
+            assert!(!find_entry(&tb.menus, cmd).is_selectable(), "{cmd} must be greyed out");
+        }
+        // Items without a precondition stay usable.
+        assert!(find_entry(&tb.menus, "editor.debug.action.toggleBreakpoint").is_selectable());
+        assert!(find_entry(&tb.menus, "workbench.action.debug.start").is_selectable());
+
+        // Disabled rows are drawn in the disabled foreground, enabled ones are not.
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bar_bounds = Rect::from_xywh(0.0, 0.0, 1200.0, TitleBarView::HEIGHT);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 800.0);
+        assert!(tb.open_menu_by_accelerator('r'));
+        let mut scene = Scene::new();
+        tb.render_dropdown(bar_bounds, win_bounds, &theme, &font, &mut scene);
+        let color_of = |label: &str| {
+            scene
+                .glyph_runs()
+                .into_iter()
+                .find(|g| g.text == label)
+                .map(|g| g.color)
+                .unwrap_or_else(|| panic!("{label} drawn"))
+        };
+        assert_eq!(color_of("Step Over"), disabled_menu_fg(&theme));
+        assert_eq!(color_of("Toggle Breakpoint"), theme.command_palette_fg);
+        // Keyboard navigation skips greyed-out rows.
+        let run = tb.menus.iter().find(|m| m.accelerator == Some('r')).unwrap();
+        let first = TitleBarView::first_selectable_index(&run.items).unwrap();
+        assert!(run.items[first].is_selectable());
+
+        // A paused session enables the stepping commands again.
+        tb.sync_command_preconditions(&|expr| {
+            matches!(expr, "inDebugMode" | "debugState == 'stopped'" | "debugState != 'inactive'")
+        });
+        assert!(find_entry(&tb.menus, "workbench.action.debug.stepOver").is_selectable());
+        assert!(find_entry(&tb.menus, "workbench.action.debug.stop").is_selectable());
+        assert!(!find_entry(&tb.menus, "workbench.action.navigateBack").is_selectable());
     }
 }

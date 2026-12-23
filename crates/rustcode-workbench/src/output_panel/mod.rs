@@ -16,8 +16,8 @@ use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, View, WorkbenchThemeStyles,
+    default_monospace_font_family, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode,
+    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
 
 pub const DEFAULT_MAX_SCROLLBACK: usize = 5000;
@@ -411,6 +411,9 @@ pub struct OutputPanelView {
     last_log_width: RwLock<f32>,
     last_font: RwLock<FontMetrics>,
     rendered_link_targets: RwLock<Vec<(Rect, usize, OutputFileLink)>>,
+    /// Font family of the log text (`editor.fontFamily`, as VS Code's Output view is an
+    /// editor); `None` uses the platform's default monospace family.
+    pub log_font_family: Option<String>,
 }
 
 impl Default for OutputPanelView {
@@ -443,6 +446,7 @@ impl OutputPanelView {
             last_log_width: RwLock::new(560.0),
             last_font: RwLock::new(FontMetrics::default_monospace()),
             rendered_link_targets: RwLock::new(Vec::new()),
+            log_font_family: None,
         }
     }
 
@@ -871,16 +875,30 @@ impl OutputPanelView {
         out
     }
 
+    /// The font the log lines are measured and drawn with: `font` (the panel's) in the log
+    /// family, so text runs are placed with the same family they are drawn in.
+    pub fn log_font(&self, font: &FontMetrics) -> FontMetrics {
+        let mut log_font = font.clone();
+        log_font.font_family = self
+            .log_font_family
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or_else(|| default_monospace_font_family().to_string());
+        log_font
+    }
+
     fn compute_gutter_width(&self, total_raw_lines: usize, font: &FontMetrics) -> f32 {
         if !self.word_wrap {
             return 0.0;
         }
+        let font = &self.log_font(font);
         let digits = total_raw_lines.max(1).to_string().len().max(2);
         let sample = "8".repeat(digits);
         (font.text_width_sized(&sample, font.font_size * 0.8) + 14.0).max(28.0)
     }
 
     fn wrap_cols(&self, text_area_w: f32, font: &FontMetrics) -> usize {
+        let font = &self.log_font(font);
         let cell_w = font.text_width_sized("M", font.font_size * 0.9).max(5.0);
         ((text_area_w / cell_w).floor() as usize).max(8)
     }
@@ -1250,6 +1268,7 @@ impl OutputPanelView {
             .take(vr.char_end.saturating_sub(vr.char_start))
             .collect();
         let font_size = font.font_size * 0.9;
+        let font = &self.log_font(font);
         let mut col_off = slice_chars.len();
         let mut acc = String::new();
         for (i, ch) in slice_chars.iter().enumerate() {
@@ -1458,6 +1477,37 @@ fn word_bounds_chars(chars: &[char], col: usize) -> (usize, usize) {
         e += 1;
     }
     (s, e)
+}
+
+/// Advance of `chunk` (part of `span`) in `font`, with the span's bold/italic style.
+fn span_chunk_width(span: &OutputRenderSpan, chunk: &str, font: &FontMetrics, size: f32) -> f32 {
+    font.measure_styled_text(chunk, &font.font_family, size, span.bold, span.italic)
+}
+
+/// Width of a visual row's text from its start (`row_start`) up to char column `col`, summing
+/// each span's styled advance exactly as the row is drawn.
+fn row_prefix_width(
+    spans: &[OutputRenderSpan],
+    row_start: usize,
+    row_end: usize,
+    col: usize,
+    font: &FontMetrics,
+    size: f32,
+) -> f32 {
+    let mut x = 0.0;
+    for sp in spans {
+        if sp.char_start >= col {
+            break;
+        }
+        let s = sp.char_start.max(row_start);
+        let e = sp.char_end.min(row_end).min(col);
+        if s >= e {
+            continue;
+        }
+        let chunk = slice_chars(&sp.text, s - sp.char_start, e - sp.char_start);
+        x += span_chunk_width(sp, &chunk, font, size);
+    }
+    x
 }
 
 fn slice_chars(s: &str, start: usize, end: usize) -> String {
@@ -1707,6 +1757,7 @@ impl View for OutputPanelView {
         scene.push_clip(layout.log_rect);
         let rows = self.build_visual_rows(&vis, layout.log_rect.width(), font);
         let text_font_size = font.font_size * 0.9;
+        let log_font = self.log_font(font);
 
         if self.channels.is_empty() {
             scene.push_finite_text(GlyphRun::new(
@@ -1789,12 +1840,33 @@ impl View for OutputPanelView {
                             ),
                             theme.tab_inactive_fg,
                             font.font_size * 0.8,
-                        ));
+                        )
+                        .with_font_metrics(&log_font)
+                        // Keep the run's default vertical placement.
+                        .with_line_height(0.0));
                     }
                 }
 
                 let vline = &vis[vr.visible_idx];
-                let row_plain = slice_chars(&vline.parsed.plain, vr.char_start, vr.char_end);
+                let hovered = self
+                    .hovered_link
+                    .as_ref()
+                    .filter(|(vi, _)| *vi == vr.visible_idx)
+                    .map(|(_, l)| l);
+                let spans = build_highlighted_spans(&vline.parsed, &vline.links, hovered, theme);
+                // X offset of a column in this row, measured in the font and style each span
+                // is drawn in, so highlights line up with the text (hand-test notes N11).
+                let x_at = |col: usize| {
+                    text_origin_x
+                        + row_prefix_width(
+                            &spans,
+                            vr.char_start,
+                            vr.char_end,
+                            col,
+                            &log_font,
+                            text_font_size,
+                        )
+                };
 
                 // Selection highlight quad
                 if let Some(sel) = self.selection {
@@ -1810,14 +1882,8 @@ impl View for OutputPanelView {
                             let ov_s = sel_s.max(vr.char_start);
                             let ov_e = sel_e.min(vr.char_end);
                             if ov_s < ov_e {
-                                let pre = slice_chars(&row_plain, 0, ov_s - vr.char_start);
-                                let mid = slice_chars(
-                                    &row_plain,
-                                    ov_s - vr.char_start,
-                                    ov_e - vr.char_start,
-                                );
-                                let sx = text_origin_x + font.text_width_sized(&pre, text_font_size);
-                                let sw = font.text_width_sized(&mid, text_font_size).max(4.0);
+                                let sx = x_at(ov_s);
+                                let sw = (x_at(ov_e) - sx).max(4.0);
                                 scene.push_finite_quad(
                                     Quad::new(Rect::from_xywh(sx, y, sw, row_h))
                                         .with_background(
@@ -1834,14 +1900,8 @@ impl View for OutputPanelView {
                     let ov_s = ms.max(vr.char_start);
                     let ov_e = me.min(vr.char_end);
                     if ov_s < ov_e {
-                        let pre = slice_chars(&row_plain, 0, ov_s - vr.char_start);
-                        let mid = slice_chars(
-                            &row_plain,
-                            ov_s - vr.char_start,
-                            ov_e - vr.char_start,
-                        );
-                        let mx = text_origin_x + font.text_width_sized(&pre, text_font_size);
-                        let mw = font.text_width_sized(&mid, text_font_size).max(3.0);
+                        let mx = x_at(ov_s);
+                        let mw = (x_at(ov_e) - mx).max(3.0);
                         let is_active = active_match == Some((vr.visible_idx, ms, me));
                         let bg = if is_active {
                             Rgba::new(0.92, 0.56, 0.14, 0.55)
@@ -1859,14 +1919,8 @@ impl View for OutputPanelView {
                     let ov_s = link.start_char.max(vr.char_start);
                     let ov_e = link.end_char.min(vr.char_end);
                     if ov_s < ov_e {
-                        let pre = slice_chars(&row_plain, 0, ov_s - vr.char_start);
-                        let mid = slice_chars(
-                            &row_plain,
-                            ov_s - vr.char_start,
-                            ov_e - vr.char_start,
-                        );
-                        let lx = text_origin_x + font.text_width_sized(&pre, text_font_size);
-                        let lw = font.text_width_sized(&mid, text_font_size).max(4.0);
+                        let lx = x_at(ov_s);
+                        let lw = (x_at(ov_e) - lx).max(4.0);
                         link_targets_out.push((
                             Rect::from_xywh(lx, y, lw, row_h).clamp_to_bounds(layout.log_rect),
                             vr.visible_idx,
@@ -1875,14 +1929,8 @@ impl View for OutputPanelView {
                     }
                 }
 
-                let hovered = self
-                    .hovered_link
-                    .as_ref()
-                    .filter(|(vi, _)| *vi == vr.visible_idx)
-                    .map(|(_, l)| l);
-                let spans = build_highlighted_spans(&vline.parsed, &vline.links, hovered, theme);
                 let mut cur_x = text_origin_x;
-                for sp in spans {
+                for sp in &spans {
                     let ov_s = sp.char_start.max(vr.char_start);
                     let ov_e = sp.char_end.min(vr.char_end);
                     if ov_s >= ov_e {
@@ -1893,7 +1941,7 @@ impl View for OutputPanelView {
                         ov_s - sp.char_start,
                         ov_e - sp.char_start,
                     );
-                    let cw = font.text_width_sized(&chunk, text_font_size);
+                    let cw = span_chunk_width(sp, &chunk, &log_font, text_font_size);
                     if let Some(bg) = sp.bg {
                         scene.push_finite_quad(
                             Quad::new(Rect::from_xywh(cur_x, y, cw.max(1.0), row_h))
@@ -1910,6 +1958,8 @@ impl View for OutputPanelView {
                                 sp.fg,
                                 text_font_size,
                             )
+                            .with_font_metrics(&log_font)
+                            .with_line_height(0.0)
                             .with_style(sp.bold, sp.italic, sp.underline)
                             .with_strikethrough(sp.strikethrough),
                         );
@@ -2733,5 +2783,104 @@ mod tests {
                 raw: "src/main.rs:42:10".to_string(),
             })
         );
+    }
+
+    /// Measures like a real font: the log family is wider than the UI family, bold is wider.
+    #[derive(Debug)]
+    struct StyledTestMeasurer;
+
+    impl rustcode_platform::render::TextMeasurer for StyledTestMeasurer {
+        fn measure_text(
+            &self,
+            text: &str,
+            _font: &FontMetrics,
+            spec: &rustcode_platform::render::TextMeasureSpec<'_>,
+        ) -> f32 {
+            let per_char = if spec.font_family == "TestMono" { 8.0 } else { 5.0 };
+            let bold = if spec.bold { 2.0 } else { 0.0 };
+            text.chars().count() as f32 * (per_char + bold)
+        }
+
+        fn measure_line_prefix_width(
+            &self,
+            line: &str,
+            byte_end: usize,
+            _font: &FontMetrics,
+            _tab_size: usize,
+        ) -> f32 {
+            line[..byte_end].chars().count() as f32 * 8.0
+        }
+
+        fn hit_test_line_utf16(
+            &self,
+            _line: &str,
+            rel_x: f32,
+            _font: &FontMetrics,
+            _tab_size: usize,
+            _round: bool,
+        ) -> usize {
+            (rel_x / 8.0) as usize
+        }
+    }
+
+    #[test]
+    fn log_runs_are_placed_with_the_font_and_style_they_are_drawn_in() {
+        let mut panel = OutputPanelView::new();
+        panel.log_font_family = Some("TestMono".to_string());
+        panel.ensure_channel("ch", "Tasks");
+        panel.append_line("ch", "[error] build failed at src/main.rs:42:10 again");
+        let font = FontMetrics::new("TestUI", 13.0).with_measurer(
+            rustcode_platform::render::SharedTextMeasurer::new(StyledTestMeasurer),
+        );
+        let log_font = panel.log_font(&font);
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 200.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        let start = scene
+            .glyph_runs()
+            .into_iter()
+            .position(|g| g.text.starts_with("[error]"))
+            .expect("the [error] badge is drawn");
+        let runs: Vec<&GlyphRun> = scene.glyph_runs()[start..]
+            .iter()
+            .copied()
+            .take_while(|g| g.origin.y == scene.glyph_runs()[start].origin.y)
+            .collect();
+        assert!(runs.len() >= 3, "badge, message and link are separate runs");
+        assert!(runs[0].bold, "the badge is bold, so it is wider than plain text");
+        for pair in runs.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert_eq!(a.font_family, "TestMono", "runs are drawn in the log font");
+            let advance = log_font.measure_styled_text(
+                &a.text,
+                &a.font_family,
+                a.font_size,
+                a.bold,
+                a.italic,
+            );
+            assert!(
+                (b.origin.x - (a.origin.x + advance)).abs() < 0.01,
+                "{:?} starts at {} but {:?} ends at {}",
+                b.text,
+                b.origin.x,
+                a.text,
+                a.origin.x + advance
+            );
+        }
+
+        // The clickable link lines up with the drawn link text.
+        let link_run = runs
+            .iter()
+            .find(|g| g.text == "src/main.rs:42:10")
+            .expect("link run");
+        let link_rect = panel
+            .click_targets
+            .read()
+            .iter()
+            .find_map(|(r, t)| matches!(t, OutputClickTarget::FileLink { .. }).then_some(*r))
+            .expect("link target");
+        assert!((link_rect.min_x() - link_run.origin.x).abs() < 0.01);
     }
 }

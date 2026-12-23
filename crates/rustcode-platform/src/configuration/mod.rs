@@ -273,11 +273,7 @@ impl ConfigurationService {
                     "fontSize": 14,
                     "fontWeight": "normal",
                     "lineHeight": 0,
-                    "letterSpacing": 0,
-                    "shell": {
-                        "linux": "/bin/bash",
-                        "windows": "cmd.exe"
-                    }
+                    "letterSpacing": 0
                 }
             },
             "git": {
@@ -2225,14 +2221,10 @@ mod tests {
         assert!(files_excl.get("**/node_modules").is_none());
 
         assert_eq!(config.get::<u32>("terminal.integrated.fontSize"), Some(14));
-        assert_eq!(
-            config.get::<String>("terminal.integrated.shell.linux"),
-            Some("/bin/bash".into())
-        );
-        assert_eq!(
-            config.get::<String>("terminal.integrated.shell.windows"),
-            Some("cmd.exe".into())
-        );
+        // The deprecated `terminal.integrated.shell.*` settings have no default (as in
+        // VS Code), so new terminals start the default profile.
+        assert_eq!(config.get::<String>("terminal.integrated.shell.linux"), None);
+        assert_eq!(config.get::<String>("terminal.integrated.shell.windows"), None);
         assert_eq!(config.get::<bool>("git.enableSmartCommit"), Some(false));
         assert_eq!(
             config.get::<String>("extensions.autoUpdate"),

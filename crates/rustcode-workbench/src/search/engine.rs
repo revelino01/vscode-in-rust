@@ -2,6 +2,7 @@
 //! (`ignore` + `grep-regex` + `grep-searcher`) and `nucleo-matcher` file ranking.
 
 use crate::workspace::WorkspaceFolder;
+use rustcode_editor::TextEncoding;
 use grep_matcher::Matcher as GrepMatcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks::UTF8, BinaryDetection, SearcherBuilder};
@@ -48,6 +49,9 @@ pub struct SearchQuery {
     pub only_open_editors: bool,
     /// Whether to apply workspace `search.exclude` / `files.exclude` config settings.
     pub use_exclude_settings: bool,
+    /// `files.autoGuessEncoding`: files that aren't UTF-8 are read as the editor reads them,
+    /// guessing their encoding when set and as Windows-1252 otherwise.
+    pub auto_guess_encoding: bool,
 }
 
 impl Default for SearchQuery {
@@ -67,6 +71,7 @@ impl Default for SearchQuery {
             context_lines_after: 0,
             only_open_editors: false,
             use_exclude_settings: true,
+            auto_guess_encoding: false,
         }
     }
 }
@@ -244,6 +249,47 @@ pub struct WorkspaceReplaceResult {
     pub files_modified: usize,
     pub total_replacements: usize,
     pub modified_files: Vec<ReplaceFileOutcome>,
+    /// Files left unchanged because the replacement can't be stored in their encoding,
+    /// with the reason.
+    pub skipped_files: Vec<(PathBuf, String)>,
+}
+
+/// Read a text file for search or Replace in Files the way the editor opens it: BOMs,
+/// UTF-16, then UTF-8, then (`files.autoGuessEncoding`) a guessed encoding or Windows-1252.
+/// `Ok(None)` for binary files.
+pub fn read_text_file_like_editor(
+    path: &Path,
+    auto_guess_encoding: bool,
+) -> Result<Option<(String, TextEncoding)>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    Ok(TextEncoding::decode_with_options(&bytes, None, auto_guess_encoding).ok())
+}
+
+/// `text` in `encoding`, or `None` when some character can't be stored in it (the bytes
+/// wouldn't read back as the same text).
+pub fn encode_text_exactly(text: &str, encoding: TextEncoding) -> Option<Vec<u8>> {
+    let bytes = encoding.encode(text);
+    match TextEncoding::decode_with_options(&bytes, Some(encoding), false) {
+        Ok((back, _)) if back == text => Some(bytes),
+        _ => None,
+    }
+}
+
+fn unencodable_message(path: &Path, encoding: TextEncoding) -> String {
+    format!(
+        "'{}' was not changed: the replacement has characters that can't be stored in {}.",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        encoding.label()
+    )
+}
+
+/// Write replaced `text` back in the file's own `encoding`, or explain why it can't be.
+fn write_in_encoding(path: &Path, text: &str, encoding: TextEncoding) -> Result<(), String> {
+    let bytes =
+        encode_text_exactly(text, encoding).ok_or_else(|| unencodable_message(path, encoding))?;
+    fs::write(path, bytes).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
 }
 
 /// Perform in-process text search across all workspace folders.
@@ -1033,13 +1079,10 @@ pub fn replace_in_file_excluding_matches(
     if query.query.trim().is_empty() {
         return Ok(None);
     }
-    let bytes =
-        fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-    if bytes.contains(&0) {
+    let Some((content, encoding)) = read_text_file_like_editor(path, query.auto_guess_encoding)?
+    else {
         return Ok(None);
-    }
-    let content = String::from_utf8(bytes)
-        .map_err(|_| format!("File '{}' is not valid UTF-8", path.display()))?;
+    };
     let (updated_content, replacements) = replace_in_text_excluding_matches(
         &content,
         query,
@@ -1050,8 +1093,7 @@ pub fn replace_in_file_excluding_matches(
     if replacements == 0 {
         return Ok(None);
     }
-    fs::write(path, updated_content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    write_in_encoding(path, &updated_content, encoding)?;
     Ok(Some(ReplaceFileOutcome {
         file_path: path.to_path_buf(),
         replacements,
@@ -1082,13 +1124,10 @@ pub fn replace_single_match_in_file(
     if query.query.trim().is_empty() {
         return Ok(None);
     }
-    let bytes =
-        fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-    if bytes.contains(&0) {
+    let Some((content, encoding)) = read_text_file_like_editor(path, query.auto_guess_encoding)?
+    else {
         return Ok(None);
-    }
-    let content = String::from_utf8(bytes)
-        .map_err(|_| format!("File '{}' is not valid UTF-8", path.display()))?;
+    };
     let (updated_content, replaced) = replace_single_match_in_text(
         &content,
         query,
@@ -1101,8 +1140,7 @@ pub fn replace_single_match_in_file(
     if !replaced {
         return Ok(None);
     }
-    fs::write(path, updated_content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    write_in_encoding(path, &updated_content, encoding)?;
     Ok(Some(ReplaceFileOutcome {
         file_path: path.to_path_buf(),
         replacements: 1,
@@ -1180,13 +1218,9 @@ pub fn replace_in_workspace_with_dismissals(
             {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            if bytes.contains(&0) {
-                continue;
-            }
-            let Ok(content) = String::from_utf8(bytes) else {
+            let Ok(Some((content, encoding))) =
+                read_text_file_like_editor(&path, query.auto_guess_encoding)
+            else {
                 continue;
             };
 
@@ -1204,7 +1238,13 @@ pub fn replace_in_workspace_with_dismissals(
                 &file_dismissed,
             )?;
             if replacements > 0 {
-                fs::write(&path, updated_content.as_bytes())
+                // Never corrupt a file: skip it when the new text can't be stored in its encoding.
+                let Some(bytes) = encode_text_exactly(&updated_content, encoding) else {
+                    let reason = unencodable_message(&path, encoding);
+                    result.skipped_files.push((path, reason));
+                    continue;
+                };
+                fs::write(&path, bytes)
                     .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
                 result.files_modified += 1;
                 result.total_replacements += replacements;
@@ -2082,6 +2122,11 @@ struct FastSearchContext<'s> {
     budget: usize,
     approx_matches: AtomicUsize,
     cancelled: Option<&'s AtomicBool>,
+    /// `files.autoGuessEncoding` for files that aren't UTF-8.
+    auto_guess_encoding: bool,
+    /// The query has only ASCII characters, so the raw-byte prefilter is also valid for
+    /// files in ASCII-compatible legacy encodings.
+    ascii_query: bool,
 }
 
 impl FastSearchContext<'_> {
@@ -2176,6 +2221,7 @@ impl FileSearchScratch {
     }
 
     /// Search a file handle streaming via `bom_searcher` (used for files `>= 64 KiB`).
+    /// Files that aren't UTF-8 are searched as the editor decodes them.
     fn search_large_file(
         &mut self,
         ctx: &FastSearchContext<'_>,
@@ -2183,8 +2229,30 @@ impl FileSearchScratch {
         remaining: usize,
         out: &mut Vec<TextSearchMatch>,
     ) -> Result<bool, ()> {
+        // A query with non-ASCII characters can't match the raw bytes of a file in a legacy
+        // encoding, so read the file whole and search the text the editor shows.
+        if !ctx.ascii_query
+            && file
+                .metadata()
+                .is_ok_and(|m| m.len() <= MAX_WHOLE_READ_FOR_DECODING)
+        {
+            let mut handle = file;
+            handle.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+            let mut data = Vec::new();
+            handle.read_to_end(&mut data).map_err(|_| ())?;
+            return search_complete_slice_inner(
+                &mut self.fast_searcher,
+                &mut self.bom_searcher,
+                ctx,
+                &data,
+                remaining,
+                out,
+            );
+        }
         let multiline = ctx.multiline;
-        self.bom_searcher
+        let before = out.len();
+        let streamed = self
+            .bom_searcher
             .search_file(
                 ctx.matcher,
                 file,
@@ -2200,8 +2268,27 @@ impl FileSearchScratch {
                     Ok(keep_going)
                 }),
             )
-            .map(|()| false)
-            .map_err(|_| ())
+            .map(|()| false);
+        if streamed.is_ok() {
+            return Ok(false);
+        }
+        // Not UTF-8: read it whole and search the text the editor shows.
+        out.truncate(before);
+        let mut handle = file;
+        handle.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+        let mut data = Vec::new();
+        handle.read_to_end(&mut data).map_err(|_| ())?;
+        if has_text_bom(&data) {
+            return Err(());
+        }
+        search_decoded_slice(
+            &mut self.fast_searcher,
+            &mut self.bom_searcher,
+            ctx,
+            &data,
+            remaining,
+            out,
+        )
     }
 
     /// Open and search `path` using a single-syscall read into the reused 64 KiB buffer
@@ -2291,7 +2378,15 @@ fn search_complete_slice_inner(
             .map(|()| false)
             .map_err(|_| ())
     } else {
-        if !ctx.prefilter.may_match(data) {
+        let may_match = ctx.prefilter.may_match(data);
+        if !may_match && (ctx.ascii_query || data.is_ascii()) {
+            return Ok(true);
+        }
+        if std::str::from_utf8(data).is_err() {
+            // Not UTF-8 (such as a Windows-1252 file): search the text the editor shows.
+            return search_decoded_slice(fast_searcher, bom_searcher, ctx, data, remaining, out);
+        }
+        if !may_match {
             return Ok(true);
         }
         fast_searcher
@@ -2325,6 +2420,33 @@ fn search_complete_slice_inner(
         }
         Ok(true)
     }
+}
+
+/// Largest file read whole to decode it for a non-ASCII query; bigger files are streamed and
+/// searched as UTF-8 only.
+const MAX_WHOLE_READ_FOR_DECODING: u64 = 64 * 1024 * 1024;
+
+/// Decode a file that isn't UTF-8 as the editor does and search the decoded text.
+/// `Err(())` for binary data.
+fn search_decoded_slice(
+    fast_searcher: &mut grep_searcher::Searcher,
+    bom_searcher: &mut grep_searcher::Searcher,
+    ctx: &FastSearchContext<'_>,
+    data: &[u8],
+    remaining: usize,
+    out: &mut Vec<TextSearchMatch>,
+) -> Result<bool, ()> {
+    let (text, _) =
+        TextEncoding::decode_with_options(data, None, ctx.auto_guess_encoding).map_err(|_| ())?;
+    // `text` is UTF-8 now, so this doesn't come back here.
+    search_complete_slice_inner(
+        fast_searcher,
+        bom_searcher,
+        ctx,
+        text.as_bytes(),
+        remaining,
+        out,
+    )
 }
 
 struct FolderSearchVisitorBuilder<'s> {
@@ -5215,6 +5337,8 @@ fn walk_and_search_folder(
         budget,
         approx_matches: AtomicUsize::new(0),
         cancelled,
+        auto_guess_encoding: query.auto_guess_encoding,
+        ascii_query: query.query.is_ascii(),
     };
     let collected = Mutex::new(Vec::new());
 
@@ -6082,7 +6206,7 @@ mod tests {
             b"prefix\x00RUSTCODE_PERF_NEEDLE_100K\n",
         )
         .unwrap();
-        // Invalid UTF-8 on matching line must be skipped without aborting search
+        // Not UTF-8 on the matching line: found as the editor decodes it (Windows-1252)
         fs::write(
             root.join("shard_01/bad_utf8.rs"),
             b"\x80\x81 bad RUSTCODE_PERF_NEEDLE_100K\n",
@@ -6164,6 +6288,7 @@ mod tests {
             matched_rels,
             vec![
                 "shard_00/a.rs",
+                "shard_01/bad_utf8.rs",
                 "shard_01/bom_utf16.rs",
                 "shard_01/bom_utf8.rs",
                 "shard_01/git_ignored.rs",
@@ -6209,7 +6334,7 @@ mod tests {
             .map(|f| f.relative_path.to_string_lossy().replace('\\', "/"))
             .collect();
         assert!(!gi_rels.contains(&"shard_01/git_ignored.rs".to_string()));
-        assert_eq!(gi_rels.len(), 5);
+        assert_eq!(gi_rels.len(), 6);
 
         // 3. `include_hidden == true` on fast walker surfaces `.dotfile.rs` and `.hidden_dir/secret.rs`
         let q_hidden = SearchQuery {
@@ -7106,5 +7231,96 @@ mod tests {
         #[cfg(any(windows, target_os = "macos"))]
         assert!(global_dir_content_cache().get(&hidden_dir_key).is_none());
         assert_eq!(try_search_text(&folders, &q_hidden).unwrap().total_matches, 1);
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    fn folder(dir: &Path) -> Vec<WorkspaceFolder> {
+        vec![WorkspaceFolder::new(dir.to_path_buf(), None, 0)]
+    }
+
+    fn literal(query: &str) -> SearchQuery {
+        SearchQuery {
+            query: query.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finds_words_in_windows_1252_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        // "café needle\nnaïve\n" in Windows-1252: not valid UTF-8.
+        fs::write(tmp.path().join("legacy.txt"), b"caf\xe9 needle\nna\xefve\n").unwrap();
+        fs::write(tmp.path().join("plain.txt"), "nothing here\n").unwrap();
+
+        let ascii = search_text(&folder(tmp.path()), &literal("needle"));
+        assert_eq!(ascii.total_matches, 1);
+        assert_eq!(ascii.file_results[0].matches[0].line_content, "café needle");
+
+        let accented = search_text(&folder(tmp.path()), &literal("naïve"));
+        assert_eq!(accented.total_matches, 1);
+        assert_eq!(accented.file_results[0].matches[0].line_number, 2);
+    }
+
+    #[test]
+    fn large_windows_1252_files_are_searched_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut data = Vec::new();
+        for _ in 0..20_000 {
+            data.extend_from_slice(b"filler line caf\xe9\n");
+        }
+        data.extend_from_slice(b"the needle r\xe9sum\xe9\n");
+        fs::write(tmp.path().join("big.txt"), &data).unwrap();
+
+        let res = search_text(&folder(tmp.path()), &literal("needle résumé"));
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.file_results[0].matches[0].line_number, 20_001);
+    }
+
+    #[test]
+    fn replace_in_files_keeps_the_original_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.txt");
+        fs::write(&path, b"caf\xe9 old\n").unwrap();
+
+        let res = replace_in_workspace(&folder(tmp.path()), &literal("old"), "naïve").unwrap();
+        assert_eq!(res.files_modified, 1);
+        assert!(res.skipped_files.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"caf\xe9 na\xefve\n");
+    }
+
+    #[test]
+    fn replace_in_files_skips_files_that_cannot_store_the_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("legacy.txt");
+        let utf8 = tmp.path().join("utf8.txt");
+        fs::write(&legacy, b"caf\xe9 old\n").unwrap();
+        fs::write(&utf8, "old\n").unwrap();
+
+        // U+4E2D can't be stored in Windows-1252: never write `&#20013;` into the file.
+        let res = replace_in_workspace(&folder(tmp.path()), &literal("old"), "中").unwrap();
+        assert_eq!(res.files_modified, 1);
+        assert_eq!(fs::read(&legacy).unwrap(), b"caf\xe9 old\n");
+        assert_eq!(fs::read_to_string(&utf8).unwrap(), "中\n");
+        assert_eq!(res.skipped_files.len(), 1);
+        assert_eq!(res.skipped_files[0].0, legacy);
+        assert!(res.skipped_files[0].1.contains("legacy.txt"));
+
+        let single = replace_in_file(&legacy, &literal("old"), "中", false);
+        assert!(single.is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), b"caf\xe9 old\n");
+    }
+
+    #[test]
+    fn exact_encoding_rejects_lossy_output() {
+        assert_eq!(
+            encode_text_exactly("café", TextEncoding::Windows1252).as_deref(),
+            Some(&b"caf\xe9"[..])
+        );
+        assert!(encode_text_exactly("中", TextEncoding::Windows1252).is_none());
+        assert!(encode_text_exactly("€", TextEncoding::Iso8859_1).is_none());
     }
 }

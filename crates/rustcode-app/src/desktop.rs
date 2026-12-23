@@ -1566,6 +1566,8 @@ pub fn menu_sync_state_key(window: &WorkbenchWindow) -> u64 {
     window.view.layout.activity_bar_visible.hash(&mut h);
     std::mem::discriminant(&window.view.layout.activity_bar_location).hash(&mut h);
     (window.title_bar_style() == TitleBarStyle::Native).hash(&mut h);
+    // Greyed-out items (Run menu debug actions, Back/Forward, Split Terminal).
+    window.menu_precondition_inputs().hash(&mut h);
 
     if let Ok(recent) = window.storage_backend.recent_workspaces() {
         recent.len().hash(&mut h);

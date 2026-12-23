@@ -677,6 +677,67 @@ impl TerminalPanelView {
         self.profile_registry.default_profile()
     }
 
+    /// Close the open shell (profile) list on Escape or on a click anywhere outside it, as
+    /// VS Code's dropdown menus do; ArrowUp/ArrowDown/Enter pick from it. Call before the
+    /// event is routed anywhere else. Returns `true` when the event was used up.
+    pub fn dismiss_profile_dropdown_for(&mut self, event: &InputEvent) -> bool {
+        if !self.profile_dropdown.open {
+            return false;
+        }
+        match event {
+            InputEvent::KeyDown(key) => {
+                let rows = self.profile_registry.profiles().len().min(10);
+                match key.key {
+                    KeyCode::Escape => {
+                        self.profile_dropdown.open = false;
+                        true
+                    }
+                    KeyCode::ArrowDown if rows > 0 => {
+                        self.profile_dropdown.selected_index =
+                            (self.profile_dropdown.selected_index + 1) % rows;
+                        true
+                    }
+                    KeyCode::ArrowUp if rows > 0 => {
+                        self.profile_dropdown.selected_index =
+                            (self.profile_dropdown.selected_index + rows - 1) % rows;
+                        true
+                    }
+                    KeyCode::Enter => {
+                        let picked = self
+                            .profile_registry
+                            .profiles()
+                            .get(self.profile_dropdown.selected_index)
+                            .map(|p| p.id.clone());
+                        self.profile_dropdown.open = false;
+                        if let Some(id) = picked {
+                            let _ = self.create_terminal_from_profile(&id, None);
+                        }
+                        true
+                    }
+                    // Any other key (a shortcut such as Run Task) closes the list and goes on.
+                    _ => {
+                        self.profile_dropdown.open = false;
+                        false
+                    }
+                }
+            }
+            InputEvent::MouseDown(mouse) => {
+                let inside = self.click_targets.read().iter().any(|(rect, target)| {
+                    matches!(
+                        target,
+                        TerminalClickTarget::SelectProfile(_)
+                            | TerminalClickTarget::ProfileDropdownButton
+                    ) && rect.contains(mouse.position)
+                });
+                if !inside {
+                    self.profile_dropdown.open = false;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Spawn a new terminal from a named/ID profile in `profile_registry`.
     pub fn create_terminal_from_profile(
         &mut self,
@@ -1874,6 +1935,16 @@ impl TerminalPanelView {
         }
     }
 
+    /// Whether a terminal exists (`terminalIsOpen`). The headless placeholder that stands in
+    /// until the panel first starts a shell doesn't count.
+    pub fn has_open_terminal(&self) -> bool {
+        match self.manager.terminals() {
+            [] => false,
+            [only] => !(self.should_spawn_pty() && Self::is_untouched_headless_placeholder(only)),
+            _ => true,
+        }
+    }
+
     pub fn has_active_terminal(&self) -> bool {
         self.manager.active_terminal().is_some()
     }
@@ -2162,7 +2233,18 @@ impl TerminalPanelView {
         record_action: bool,
     ) -> Result<String, String> {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
-        let resolved_shell = shell.or(self.default_shell.as_deref());
+        // No shell given: the default profile, the one the profile list marks "(default)".
+        let (default_shell, default_args) = if shell.is_none() {
+            self.default_shell_launch()
+        } else {
+            (None, Vec::new())
+        };
+        let resolved_shell = shell.or(default_shell.as_deref());
+        let shell_args = if shell.is_none() && shell_args.is_empty() {
+            default_args.as_slice()
+        } else {
+            shell_args
+        };
         let (rows, cols) = self.current_grid_size(None);
         let env_vars = if self.manager.has_pty_spawner() {
             BTreeMap::new()
@@ -5773,6 +5855,54 @@ mod tests {
             })
             .collect();
         assert_eq!(kill_targets, vec![&second]);
+    }
+
+    #[test]
+    fn terminal_is_open_ignores_the_startup_placeholder() {
+        let mut panel = TerminalPanelView::new();
+        panel.pty_mode = true;
+        // Only the placeholder that stands in until a shell starts: no terminal yet.
+        assert_eq!(panel.manager.terminals().len(), 1);
+        assert!(!panel.has_open_terminal());
+        panel.pty_mode = false;
+        assert!(panel.has_open_terminal());
+        assert!(!TerminalPanelView::empty().has_open_terminal());
+    }
+
+    #[test]
+    fn shell_list_closes_on_escape_and_on_clicks_outside_it() {
+        let mut panel = TerminalPanelView::new();
+        let button = Rect::from_xywh(300.0, 0.0, 20.0, 20.0);
+        let row = Rect::from_xywh(100.0, 22.0, 220.0, 24.0);
+        *panel.click_targets.write() = vec![
+            (button, TerminalClickTarget::ProfileDropdownButton),
+            (row, TerminalClickTarget::SelectProfile("bash".into())),
+        ];
+        let escape = InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none()));
+        let click =
+            |x, y| InputEvent::MouseDown(MouseEvent::new(Point::new(x, y), MouseButton::Left));
+
+        // Closed: nothing is used up.
+        assert!(!panel.dismiss_profile_dropdown_for(&escape));
+
+        panel.profile_dropdown.open = true;
+        assert!(panel.dismiss_profile_dropdown_for(&escape));
+        assert!(!panel.profile_dropdown.open);
+
+        // Clicks on the list or its button are left to the list; others close it and go on.
+        panel.profile_dropdown.open = true;
+        assert!(!panel.dismiss_profile_dropdown_for(&click(150.0, 30.0)));
+        assert!(panel.profile_dropdown.open);
+        assert!(!panel.dismiss_profile_dropdown_for(&click(305.0, 5.0)));
+        assert!(panel.profile_dropdown.open);
+        assert!(!panel.dismiss_profile_dropdown_for(&click(50.0, 200.0)));
+        assert!(!panel.profile_dropdown.open);
+
+        // Another shortcut (such as Run Task) closes it too and is not swallowed.
+        panel.profile_dropdown.open = true;
+        let other = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('b'), Modifiers::none()));
+        assert!(!panel.dismiss_profile_dropdown_for(&other));
+        assert!(!panel.profile_dropdown.open);
     }
 
     #[test]

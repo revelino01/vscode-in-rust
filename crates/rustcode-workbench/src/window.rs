@@ -7572,14 +7572,27 @@ impl WorkbenchWindow {
                 EditorCompletionKind::Text
             }
         });
+        // A single-line `textEdit` says which text the item replaces (it may start before the
+        // word being typed) and, per LSP, its `newText` wins over `insertText`.
+        let (replace_start, insert_text) = match item.text_edit {
+            Some(edit) if edit.range.start.line == edit.range.end.line => (
+                Some(Position::new(
+                    edit.range.start.line as usize,
+                    edit.range.start.character as usize,
+                )),
+                Some(edit.new_text),
+            ),
+            _ => (None, item.insert_text),
+        };
         CompletionItem {
             label: item.label,
             kind,
             detail: item.detail,
             documentation: item.documentation,
-            insert_text: item.insert_text,
+            insert_text,
             filter_text: item.filter_text,
             sort_text: item.sort_text,
+            replace_start,
         }
     }
 

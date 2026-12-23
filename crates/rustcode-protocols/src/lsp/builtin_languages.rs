@@ -1466,6 +1466,23 @@ fn expand_emmet_numbering(input: &str, index: usize) -> String {
     out
 }
 
+/// Attributes Emmet writes without a value when the abbreviation gives none (`input[disabled]`).
+const EMMET_BOOLEAN_ATTRIBUTES: &[&str] = &[
+    "async", "autofocus", "autoplay", "checked", "controls", "default", "defer", "disabled",
+    "hidden", "loop", "multiple", "muted", "novalidate", "open", "readonly", "required",
+    "reversed", "selected",
+];
+
+/// Attributes Emmet adds to a bare tag (`a` gives `<a href="">`), as VS Code does.
+const EMMET_DEFAULT_ATTRIBUTES: &[(&str, &[(&str, &str)])] = &[
+    ("a", &[("href", "")]),
+    ("img", &[("src", ""), ("alt", "")]),
+    ("input", &[("type", "text")]),
+    ("link", &[("rel", "stylesheet"), ("href", "")]),
+    ("form", &[("action", "")]),
+    ("label", &[("for", "")]),
+];
+
 fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &mut String) {
     let count = node.repeat.max(1);
     for r in 1..=count {
@@ -1477,6 +1494,25 @@ fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &
         out.push_str(&indent);
         out.push('<');
         out.push_str(&node.tag);
+        let attr_text = |k: &str, v: &Option<String>| match v {
+            Some(val) => format!(" {}=\"{}\"", k, expand_emmet_numbering(val, num)),
+            None if EMMET_BOOLEAN_ATTRIBUTES.contains(&k.to_ascii_lowercase().as_str()) => {
+                format!(" {k}")
+            }
+            // `a[href]` gives `<a href="">`, as in VS Code.
+            None => format!(" {k}=\"\""),
+        };
+        // Emmet's default attributes for a few tags come first; the abbreviation may set them.
+        let defaults = EMMET_DEFAULT_ATTRIBUTES
+            .iter()
+            .find(|(tag, _)| tag.eq_ignore_ascii_case(&node.tag))
+            .map_or(&[][..], |(_, attrs)| *attrs);
+        for (k, default) in defaults {
+            match node.attrs.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)) {
+                Some((name, v)) => out.push_str(&attr_text(name, v)),
+                None => out.push_str(&format!(" {k}=\"{default}\"")),
+            }
+        }
         if let Some(id) = &node.id {
             out.push_str(&format!(" id=\"{}\"", expand_emmet_numbering(id, num)));
         }
@@ -1489,10 +1525,8 @@ fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &
             out.push_str(&format!(" class=\"{}\"", cls.join(" ")));
         }
         for (k, v) in &node.attrs {
-            if let Some(val) = v {
-                out.push_str(&format!(" {}=\"{}\"", k, expand_emmet_numbering(val, num)));
-            } else {
-                out.push_str(&format!(" {}", k));
+            if !defaults.iter().any(|(d, _)| d.eq_ignore_ascii_case(k)) {
+                out.push_str(&attr_text(k, v));
             }
         }
         out.push('>');
@@ -1635,42 +1669,77 @@ const HTML_TAGS: &[&str] = &[
     "script", "style", "link", "meta", "canvas", "svg", "pre", "code",
 ];
 
+/// Byte index in `before` (the line up to the cursor) where the HTML Emmet abbreviation typed
+/// before the cursor starts: after the last whitespace and after any tag that ends there, so
+/// `<p>ul>li*3` gives `ul>li*3` and `<li><a` gives `a` (right after a `<`).
+pub fn emmet_html_abbreviation_start(before: &str) -> usize {
+    let word_start = before
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    let word = &before[word_start..];
+    match word.rfind('<') {
+        Some(lt) => match word[lt..].find('>') {
+            Some(gt) => word_start + lt + gt + 1,
+            None => word_start + lt + 1,
+        },
+        None => word_start,
+    }
+}
+
 fn html_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let prefix_chars = (position.character as usize).min(line.len());
     let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
 
-    // Check Emmet abbreviation token right before cursor
-    let token = before
-        .rsplit(|c: char| c.is_whitespace() || c == '<')
-        .next()
-        .unwrap_or("");
-    if !before.ends_with('<') && !token.is_empty() {
-        if let Some(expanded) = expand_emmet_html(token) {
-            let mut emmet_item = LspCompletionItem::new(token)
-                .with_kind(CompletionItemKind::Snippet)
-                .with_detail("Emmet Abbreviation")
-                .with_doc(format!("```html\n{}\n```", expanded))
-                .with_insert_text(expanded);
-            emmet_item.sort_text = Some(format!("0_{}", token));
-            items.push(emmet_item);
+    // The Emmet abbreviation (or tag name after `<`) typed right before the cursor.
+    let token_start = emmet_html_abbreviation_start(before);
+    let token = &before[token_start..];
+    let lead = &before[..token_start];
+
+    if lead.ends_with('<') {
+        // `<di|`: tag names, completing the tag the `<` started (as VS Code's HTML support).
+        for &tag in HTML_TAGS {
+            let insert = if HTML_VOID_ELEMENTS.contains(&tag) {
+                format!("{tag}>")
+            } else {
+                format!("{tag}>$0</{tag}>")
+            };
+            let mut item = LspCompletionItem::new(tag)
+                .with_kind(CompletionItemKind::Property)
+                .with_detail("HTML element")
+                .with_insert_text(insert);
+            item.insert_text_format = Some(InsertTextFormat::Snippet);
+            items.push(item);
         }
+        return items;
     }
 
-    // Standard HTML tags
-    for &tag in HTML_TAGS {
-        let insert = if HTML_VOID_ELEMENTS.contains(&tag) {
-            format!("<{}>", tag)
-        } else {
-            format!("<{}>$0</{}>", tag, tag)
-        };
-        let mut item = LspCompletionItem::new(tag)
-            .with_kind(CompletionItemKind::Property)
-            .with_detail("HTML element")
-            .with_insert_text(insert);
-        item.insert_text_format = Some(InsertTextFormat::Snippet);
-        items.push(item);
+    // Outside a tag, VS Code offers the Emmet expansion of the whole abbreviation, never tag
+    // names matched against a fragment of it (`h3` for the `3` of `ul>li*3`).
+    let inside_tag = matches!(
+        (lead.rfind('<'), lead.rfind('>')),
+        (Some(open), close) if close.is_none_or(|c| c < open)
+    );
+    if token.is_empty() || inside_tag {
+        return items;
+    }
+    if let Some(expanded) = expand_emmet_html(token) {
+        // The editor gives later lines of an inserted completion the line's indentation.
+        let start = LspPosition::new(position.line, lead.encode_utf16().count() as u32);
+        let end = LspPosition::new(position.line, before.encode_utf16().count() as u32);
+        let mut emmet_item = LspCompletionItem::new(token)
+            .with_kind(CompletionItemKind::Snippet)
+            .with_detail("Emmet Abbreviation")
+            .with_doc(format!("```html\n{}\n```", expanded))
+            .with_insert_text(expanded.clone());
+        emmet_item.filter_text = Some(token.to_string());
+        emmet_item.sort_text = Some(format!("0_{}", token));
+        emmet_item.text_edit = Some(LspTextEdit {
+            range: LspRange::new(start, end),
+            new_text: expanded,
+        });
+        items.push(emmet_item);
     }
 
     items
@@ -3215,5 +3284,61 @@ mod js_completion_tests {
         assert!(labels("const a = [[1]];\na[0].", 1, 5).is_empty());
         assert!(labels("f().", 0, 4).is_empty());
         assert!(labels("1.", 0, 2).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod emmet_html_tests {
+    use super::*;
+
+    fn html(text: &str, ch: u32) -> Vec<LspCompletionItem> {
+        html_completions(text, LspPosition::new(0, ch))
+    }
+
+    /// Hand-test note E5: the Emmet entry covers the whole abbreviation, and no tag name is
+    /// matched against a fragment of it.
+    #[test]
+    fn emmet_suggestion_covers_the_whole_abbreviation() {
+        let items = html("ul>li*3", 7);
+        assert_eq!(items.len(), 1, "only the Emmet entry");
+        let edit = items[0].text_edit.as_ref().unwrap();
+        assert_eq!(items[0].label, "ul>li*3");
+        assert_eq!((edit.range.start.character, edit.range.end.character), (0, 7));
+        assert_eq!(edit.new_text.matches("<li></li>").count(), 3);
+
+        // After a closed tag, the abbreviation starts after its `>`.
+        let items = html("  <p>ul>li*2", 12);
+        assert_eq!(items[0].label, "ul>li*2");
+        let edit = items[0].text_edit.as_ref().unwrap();
+        assert_eq!(edit.range.start.character, 5);
+
+        // Right after `<`, tag names complete the tag; inside a tag, nothing is offered.
+        let items = html("<di", 3);
+        let div = items.iter().find(|i| i.label == "div").unwrap();
+        assert_eq!(div.insert_text.as_deref(), Some("div>$0</div>"));
+        assert!(items.iter().all(|i| i.detail.as_deref() != Some("Emmet Abbreviation")));
+        assert!(html("<div cl", 7).is_empty());
+    }
+
+    #[test]
+    fn emmet_expands_attributes_like_vs_code() {
+        let e = |a: &str| expand_emmet_html(a).unwrap();
+        assert_eq!(e("div.box"), "<div class=\"box\"></div>");
+        assert_eq!(e("p#x"), "<p id=\"x\"></p>");
+        assert_eq!(e("a[href]"), "<a href=\"\"></a>");
+        assert_eq!(e("a"), "<a href=\"\"></a>");
+        assert_eq!(
+            e("a.btn[target=_blank]"),
+            "<a href=\"\" class=\"btn\" target=\"_blank\"></a>"
+        );
+        assert_eq!(e("img"), "<img src=\"\" alt=\"\">");
+        assert_eq!(e("input[disabled]"), "<input type=\"text\" disabled>");
+        assert_eq!(
+            e("ul>li.item$*2"),
+            "<ul>\n  <li class=\"item1\"></li>\n  <li class=\"item2\"></li>\n</ul>"
+        );
+        assert_eq!(emmet_html_abbreviation_start("<li><a"), 5);
+        assert_eq!(emmet_html_abbreviation_start("  <p>ul>li"), 5);
+        assert_eq!(emmet_html_abbreviation_start("x ul>li*3"), 2);
     }
 }

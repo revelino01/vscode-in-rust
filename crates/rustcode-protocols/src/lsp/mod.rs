@@ -8,9 +8,9 @@ pub mod types;
 
 pub use builtin_languages::{
     css_color_presentations, css_extract_colors, default_language_server_configs,
-    discover_standard_servers, expand_emmet_css, expand_emmet_html, format_json_document,
-    json_diagnostics, resolve_server_binary, BuiltinLanguageService, DiscoveredServerStatus,
-    ResolvedServerBinary, ServerBinarySource,
+    discover_standard_servers, emmet_html_abbreviation_start, expand_emmet_css, expand_emmet_html,
+    format_json_document, json_diagnostics, resolve_server_binary, BuiltinLanguageService,
+    DiscoveredServerStatus, ResolvedServerBinary, ServerBinarySource,
 };
 pub use client::{
     ApplyEditHandler, ConfigurationProvider, DiagnosticsListener, LogMessageListener, LspClient,

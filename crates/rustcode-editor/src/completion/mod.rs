@@ -13,6 +13,7 @@ use rustcode_platform::render::{
     CODICON_FONT_FAMILY,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -102,6 +103,11 @@ pub struct CompletionItem {
     pub insert_text: Option<String>,
     pub filter_text: Option<String>,
     pub sort_text: Option<String>,
+    /// Where the text this item replaces starts, when that is before the word being typed
+    /// (the start of an LSP `textEdit` range, such as a whole Emmet abbreviation `ul>li*3`).
+    /// Filtering then uses all the text from here to the cursor, and committing replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_start: Option<Position>,
 }
 
 impl CompletionItem {
@@ -114,6 +120,7 @@ impl CompletionItem {
             insert_text: None,
             filter_text: None,
             sort_text: None,
+            replace_start: None,
         }
     }
 
@@ -367,6 +374,9 @@ pub struct AutocompleteWidget {
     /// Extended metadata keyed by item label (`additionalTextEdits`, `commitCharacters`, `data`, etc.).
     item_extras: HashMap<String, CompletionItemExtras>,
     resolve_hook: Option<CompletionResolveHook>,
+    /// Text of the trigger line before `trigger_position`, for items whose `replace_start`
+    /// lies before it.
+    anchor_line_prefix: String,
 }
 
 impl Default for AutocompleteWidget {
@@ -394,7 +404,34 @@ impl AutocompleteWidget {
             default_commit_characters: Vec::new(),
             item_extras: HashMap::new(),
             resolve_hook: None,
+            anchor_line_prefix: String::new(),
         }
+    }
+
+    /// Give the widget the trigger line's text before `trigger_position`, so items that
+    /// replace more than the typed word (`replace_start`) filter on all of it, and refilter.
+    pub fn set_anchor_line_prefix(&mut self, prefix: impl Into<String>) {
+        self.anchor_line_prefix = prefix.into();
+        if self.is_visible || !self.all_items.is_empty() {
+            let query = self.filter_query.clone();
+            self.update_filter(&query);
+        }
+    }
+
+    /// The text `item` is filtered on: the typed word, or for an item whose `replace_start` is
+    /// before the word, everything from there to the cursor.
+    fn query_for_item<'a>(&'a self, item: &CompletionItem, query: &'a str) -> Cow<'a, str> {
+        let Some(start) = item.replace_start else {
+            return Cow::Borrowed(query);
+        };
+        if start.line != self.trigger_position.line
+            || start.column >= self.trigger_position.column
+        {
+            return Cow::Borrowed(query);
+        }
+        let prefix = &self.anchor_line_prefix;
+        let from = utf16_col_to_byte_offset(prefix, start.column).min(prefix.len());
+        Cow::Owned(format!("{}{}", &prefix[from..], query))
     }
 
     /// Register a `completionItem/resolve` hook invoked automatically when items are selected.
@@ -438,6 +475,7 @@ impl AutocompleteWidget {
         self.all_items = items;
         self.trigger_position = pos;
         self.trigger_char = trigger_char;
+        self.anchor_line_prefix.clear();
         self.filter_query.clear();
         self.selected_index = 0;
         self.scroll_offset = 0;
@@ -450,6 +488,7 @@ impl AutocompleteWidget {
 
     pub fn hide(&mut self) {
         self.is_visible = false;
+        self.anchor_line_prefix.clear();
         self.all_items.clear();
         self.filtered_items.clear();
         self.item_extras.clear();
@@ -466,7 +505,8 @@ impl AutocompleteWidget {
 
         for item in &self.all_items {
             let filter_text = item.effective_filter_text();
-            if let Some(mut score) = fuzzy_match(filter_text, query) {
+            let item_query = self.query_for_item(item, query);
+            if let Some(mut score) = fuzzy_match(filter_text, &item_query) {
                 if self
                     .item_extras
                     .get(&item.label)
@@ -672,12 +712,14 @@ impl AutocompleteWidget {
         let extras = self.item_extras.get(&item.label).cloned().unwrap_or_default();
         let current_pos = cursor_state.primary().active;
 
-        // UTF-16 column range on the trigger line
+        // UTF-16 column range on the trigger line; an item may replace from further back
+        // (its `textEdit` start, such as a whole Emmet abbreviation).
         let replace_start_pos = if current_pos.line == self.trigger_position.line {
-            Position::new(
-                current_pos.line,
-                self.trigger_position.column.min(current_pos.column),
-            )
+            let anchor = item
+                .replace_start
+                .filter(|s| s.line == current_pos.line)
+                .map_or(self.trigger_position.column, |s| s.column);
+            Position::new(current_pos.line, anchor.min(current_pos.column))
         } else {
             current_pos
         };
@@ -1081,6 +1123,41 @@ impl AutocompleteWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An item that replaces more than the typed word (a whole Emmet abbreviation) filters on
+    /// the text from its `replace_start`, so `3` doesn't rank `h3` over `ul>li*3`, and commits
+    /// over all of it.
+    #[test]
+    fn item_with_replace_start_filters_and_commits_over_its_whole_range() {
+        let line = "ul>li*3";
+        let mut emmet = CompletionItem::new("ul>li*3")
+            .with_kind(CompletionItemKind::Snippet)
+            .with_insert_text("<ul></ul>");
+        emmet.replace_start = Some(Position::new(0, 0));
+        let mut widget = AutocompleteWidget::new();
+        widget.show(
+            vec![CompletionItem::new("h3"), emmet, CompletionItem::new("ul")],
+            Position::new(0, 6),
+            None,
+        );
+        widget.update_filter("3");
+        widget.set_anchor_line_prefix("ul>li*");
+        let labels: Vec<&str> = widget
+            .filtered_items
+            .iter()
+            .map(|(i, _)| i.label.as_str())
+            .collect();
+        assert_eq!(labels.first(), Some(&"ul>li*3"));
+        assert!(!labels.contains(&"ul"), "`ul` doesn't match `ul>li*3`");
+
+        let mut buffer = PieceTable::from_str(line);
+        let mut cursor = CursorState::new();
+        cursor.set_primary(Position::new(0, 7));
+        let mut undo = UndoRedoStack::new();
+        let committed = widget.commit(&mut buffer, &mut cursor, &mut undo).unwrap();
+        assert_eq!(committed.label, "ul>li*3");
+        assert_eq!(buffer.to_string(), "<ul></ul>");
+    }
 
     #[test]
     fn test_snippet_expansion() {

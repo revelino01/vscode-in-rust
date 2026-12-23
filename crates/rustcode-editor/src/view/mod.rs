@@ -2901,6 +2901,23 @@ impl EditorView {
         } else {
             self.autocomplete.show(lsp_items, trigger_pos, trigger_char);
         }
+        self.sync_autocomplete_anchor_prefix();
+    }
+
+    /// Hand the suggest widget the text before its anchor, for items that replace more than the
+    /// typed word (a whole Emmet abbreviation such as `ul>li*3`).
+    fn sync_autocomplete_anchor_prefix(&mut self) {
+        let anchor = self.autocomplete.trigger_position;
+        let prefix = self
+            .buffer
+            .read()
+            .get_line_content(anchor.line)
+            .map(|line| {
+                let end = utf16_col_to_byte_offset(&line, anchor.column).min(line.len());
+                line[..end].to_string()
+            })
+            .unwrap_or_default();
+        self.autocomplete.set_anchor_line_prefix(prefix);
     }
 
     pub fn apply_format_edits(&mut self, edits: &[RangeEdit]) -> bool {
@@ -3441,6 +3458,7 @@ impl EditorView {
             if !prefix.is_empty() {
                 self.autocomplete.update_filter(&prefix);
             }
+            self.sync_autocomplete_anchor_prefix();
         }
     }
 

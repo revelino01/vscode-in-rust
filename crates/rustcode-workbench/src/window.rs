@@ -231,6 +231,7 @@ struct PendingDapSnapshot {
 
 mod close_editors;
 mod commands;
+mod debug_setup;
 mod git_jobs;
 mod marketplace_jobs;
 mod notebooks;
@@ -309,6 +310,9 @@ pub struct WorkbenchWindow {
     pub pending_debug_start: bool,
     /// When set alongside `pending_debug_start`, launch with DAP `"noDebug": true` (`Ctrl+F5`).
     pub pending_debug_no_debug: bool,
+    /// Configuration chosen in `Select debugger` (F5 with no launch.json entry); started once
+    /// instead of a launch.json entry and not written to disk.
+    pub pending_dynamic_debug_config: Option<rustcode_protocols::dap::LaunchConfiguration>,
     /// Accessibility mode toggled by `editor.action.toggleTabFocusMode` (`Ctrl+M`).
     pub tab_focus_mode: bool,
     /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
@@ -700,6 +704,13 @@ enum PendingLocalPrompt {
     DebugSetVariableInput { variables_reference: u32, name: String },
     DebugAddWatchInput,
     DebugRemoveWatchPick,
+    DebugSelectDebuggerPick { goal: debug_setup::DebugSetupGoal },
+    DebugSelectConfigPick { goal: debug_setup::DebugSetupGoal },
+    DebugConfigInput {
+        goal: debug_setup::DebugSetupGoal,
+        config: Vec<(String, serde_json::Value)>,
+        remaining: Vec<crate::debug::debugger_pick::ConfigInput>,
+    },
     TaskShowRunningPick,
     NewFileEntriesPick,
     UserDataSyncPick,
@@ -790,6 +801,7 @@ impl WorkbenchWindow {
             pending_keybinding_command: None,
             pending_debug_start: false,
             pending_debug_no_debug: false,
+            pending_dynamic_debug_config: None,
             tab_focus_mode: false,
             last_edit_location: None,
             editor_picker_quick_navigate: false,
@@ -6966,6 +6978,13 @@ impl WorkbenchWindow {
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
         let no_debug = std::mem::take(&mut self.pending_debug_no_debug);
+        if let Some(cfg) = self.pending_dynamic_debug_config.as_mut() {
+            if no_debug {
+                cfg.extra
+                    .insert("noDebug".to_string(), serde_json::json!(true));
+            }
+            return self.start_debug_session_full(None).await;
+        }
         let target_idx = config_index
             .or(self.view.debug_sidebar.active_launch_config_index)
             .unwrap_or(0);
@@ -7451,7 +7470,7 @@ impl WorkbenchWindow {
                     self.view.debug_sidebar.select_launch_configuration(*idx);
                 } else if !self.view.debug_sidebar.session.is_active {
                     // The Run and Debug button with nothing configured explains what is missing.
-                    self.prompt_if_debugging_not_configured();
+                    self.prompt_if_debugging_not_configured(false);
                 }
             }
             DebugViewAction::ToggleVariables

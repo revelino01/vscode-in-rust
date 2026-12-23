@@ -11,6 +11,7 @@
 
 pub mod breakpoints;
 pub mod console;
+pub mod debugger_pick;
 pub mod views;
 pub mod watch;
 

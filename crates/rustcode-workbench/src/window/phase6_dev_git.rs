@@ -1931,8 +1931,8 @@ impl WorkbenchWindow {
                 self.start_debug_compound_sync(&name);
             }
             DebugExtendedAction::AddLaunchConfiguration => {
-                // Same as Debug: Add Configuration: write a starter launch.json, not an empty list.
-                self.open_launch_json(true);
+                // Same as Debug: Add Configuration: ask for the debugger, write its entry.
+                self.configure_launch_json(true);
             }
             DebugExtendedAction::RequestCompletions { text, column } => {
                 if let (Some(client), Ok(handle)) =
@@ -2368,6 +2368,9 @@ impl WorkbenchWindow {
                 completed.resolved_inputs,
                 completed.post_debug_task,
             )
+        } else if let Some(cfg) = self.pending_dynamic_debug_config.take() {
+            // Chosen in `Select debugger` (F5 with nothing in launch.json): run it once.
+            (cfg, HashMap::new(), None)
         } else if let Some(cfg) = self
             .view
             .debug_sidebar
@@ -2566,6 +2569,20 @@ impl WorkbenchWindow {
             return Ok(arc_client);
         }
 
+        // A debugger extension (such as Python Debugger with its bundled debugpy) says how to
+        // start its adapter through a DebugAdapterDescriptorFactory; use that when it answers.
+        if let Some((command, args, desc_cwd)) =
+            self.ext_debug_adapter_executable(resolved_cfg).await
+        {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Ok(spawned) =
+                DapClient::spawn_process(&command, &arg_refs, desc_cwd.or(cwd.clone()))
+            {
+                let arc_client = Arc::new(spawned);
+                self.attach_dap_client(Arc::clone(&arc_client));
+                return Ok(arc_client);
+            }
+        }
         let adapter_cmd = match resolved_cfg.adapter_type.as_str() {
             "lldb" | "codelldb" => "codelldb".to_string(),
             "cppdbg" | "gdb" => "gdb".to_string(),

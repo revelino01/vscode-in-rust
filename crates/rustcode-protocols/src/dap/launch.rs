@@ -45,17 +45,19 @@ pub struct LaunchConfiguration {
     #[serde(rename = "type")]
     pub adapter_type: String,
     pub request: String,
-    #[serde(default)]
+    // Unset attributes are left out of the DAP `launch` arguments: adapters such as debugpy
+    // reject `"program": null` for a module launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
-    #[serde(default, rename = "stopOnEntry")]
+    #[serde(default, rename = "stopOnEntry", skip_serializing_if = "Option::is_none")]
     pub stop_on_entry: Option<bool>,
-    #[serde(default, rename = "preLaunchTask")]
+    #[serde(default, rename = "preLaunchTask", skip_serializing_if = "Option::is_none")]
     pub pre_launch_task: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,

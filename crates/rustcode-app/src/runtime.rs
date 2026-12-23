@@ -6083,10 +6083,10 @@ mod tests {
         let mut restored = ctx.create_window().with_storage_backend(Arc::clone(&storage));
         restored.open_workspace(&ws);
         assert!(restore_workbench_state(&mut restored, Some(&ws)).unwrap());
-        assert_eq!(restored.theme.current().name, "Default Dark Modern");
+        assert_eq!(restored.theme.current().name, "Dark 2026");
         assert_eq!(
             restored.theme_styles().statusbar_bg,
-            rustcode_platform::render::Rgba::from_hex("#181818").unwrap()
+            rustcode_platform::render::Rgba::from_hex("#191A1B").unwrap()
         );
     }
 

@@ -132,9 +132,9 @@ async fn test_end_to_end_syntax_highlighting_and_file_io() {
     let mut surface = MockRenderSurface::new(1024.0, 768.0);
     let scene = window.render(&mut surface);
 
-    // Verify syntax colors present: keyword purple (#C586C0) and comment green (#6A9955)
-    let keyword_color = Rgba::from_hex("#C586C0").unwrap();
-    let comment_color = Rgba::from_hex("#6A9955").unwrap();
+    // A freshly opened file uses the active theme's token colours: Dark 2026 keywords and comments
+    let keyword_color = Rgba::from_hex("#FF7B72").unwrap();
+    let comment_color = Rgba::from_hex("#8B949E").unwrap();
     assert!(scene.glyph_runs().iter().any(|r| r.color == keyword_color));
     assert!(scene.glyph_runs().iter().any(|r| r.color == comment_color));
     assert!(scene.contains_text("pub fn add"));
@@ -884,7 +884,7 @@ fn test_end_to_end_breadcrumbs_minimap_and_settings_live_toggles() {
             .editor_area
             .content_rect(regions.editor_area)
             .min_y(),
-        regions.editor_area.min_y() + 35.0
+        regions.editor_area.min_y() + 32.0
     );
     assert!(
         window

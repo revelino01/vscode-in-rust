@@ -1,21 +1,32 @@
 {
   "out-of-scope AI/Copilot/Chat/Agent surfaces (excluded from v2.0 parity)": [
+    "agentStatusIndicator.background",
+    "agents.background",
+    "agentsBadge.background",
+    "agentsBadge.foreground",
+    "agentsChatInput.background",
     "agentsChatInput.border",
     "agentsChatInput.focusBorder",
+    "agentsChatInput.foreground",
+    "agentsChatInput.placeholderForeground",
+    "agentsGradient.tintColor",
+    "agentsNewSessionButton.background",
     "agentsNewSessionButton.border",
+    "agentsNewSessionButton.foreground",
+    "agentsNewSessionButton.hoverBackground",
+    "agentsPanel.background",
     "agentsPanel.border",
+    "agentsPanel.foreground",
+    "agentsUnreadBadge.background",
+    "agentsUnreadBadge.foreground",
     "chat.editedFileForeground",
+    "chat.inputWorkingBorderColor1",
+    "chat.requestBubbleBackground",
+    "chat.requestBubbleHoverBackground",
     "chat.slashCommandBackground",
-    "chat.slashCommandForeground"
-  ],
-  "out-of-scope experimental modern layout (only classic activity bar and tabs are drawn)": [
-    "editorGroupHeader.connectedTabsBackground",
-    "modernActivityBar.border",
-    "modernActivityBarItem.activeBackground",
-    "modernActivityBarItem.activeForeground",
-    "modernActivityBarItem.hoverBackground",
-    "modernActivityBarItem.hoverForeground",
-    "surface.border"
+    "chat.slashCommandForeground",
+    "chat.thinkingShimmer",
+    "inlineChat.border"
   ],
   "deferred workbench surface: compact status bar item hover state is not separately tracked": [
     "statusBarItem.compactHoverBackground"
@@ -46,5 +57,79 @@
     "editorMarkerNavigationWarning.background",
     "settings.focusedRowBackground",
     "sideBar.dropBackground"
+  ],
+  "deferred workbench surface: command center has no active state of its own": [
+    "commandCenter.activeBackground",
+    "commandCenter.activeBorder",
+    "commandCenter.activeForeground"
+  ],
+  "deferred workbench surface: scroll shadows under sticky rows and filters": [
+    "editorStickyScroll.shadow",
+    "listFilterWidget.shadow",
+    "panelStickyScroll.shadow",
+    "sideBarStickyScroll.shadow"
+  ],
+  "deferred workbench surface: warning and error badges use the normal badge colors": [
+    "activityErrorBadge.background",
+    "activityErrorBadge.foreground",
+    "activityWarningBadge.background",
+    "activityWarningBadge.foreground",
+    "problemsWarningIcon.foreground"
+  ],
+  "deferred workbench surface: activity bar at the top uses the side activity bar colors": [
+    "activityBar.activeFocusBorder",
+    "activityBarTop.activeBorder",
+    "activityBarTop.inactiveForeground"
+  ],
+  "deferred workbench surface: peek result text follows the list colors": [
+    "peekViewResult.fileForeground",
+    "peekViewResult.lineForeground",
+    "peekViewResult.selectionForeground"
+  ],
+  "deferred workbench surface: comment ranges are not tinted in the editor": [
+    "editorCommentsWidget.rangeActiveBackground",
+    "editorCommentsWidget.rangeBackground"
+  ],
+  "deferred workbench surface: status bar items share one hover color": [
+    "statusBarItem.errorHoverBackground",
+    "statusBarItem.prominentHoverForeground",
+    "statusBarItem.remoteHoverBackground",
+    "statusBarItem.remoteHoverForeground"
+  ],
+  "deferred workbench surface: extension buttons use the shared button colors": [
+    "button.secondaryBorder",
+    "extensionButton.prominentBackground",
+    "extensionButton.prominentForeground",
+    "extensionButton.prominentHoverBackground"
+  ],
+  "out-of-scope celebration animation": [
+    "confetti.color1",
+    "confetti.color2",
+    "confetti.color3",
+    "confetti.color4",
+    "confetti.color5",
+    "confetti.color6"
+  ],
+  "deferred Dark/Light 2026 surface: shares the color of the surface around it": [
+    "breadcrumb.activeSelectionForeground",
+    "breadcrumbPicker.background",
+    "checkbox.foreground",
+    "editor.placeholder.foreground",
+    "editorSuggestWidget.focusOutline",
+    "editorSuggestWidget.selectedIconForeground",
+    "list.invalidItemForeground",
+    "menu.selectionBorder",
+    "minimapSlider.activeBackground",
+    "notificationCenter.border",
+    "notificationLink.foreground",
+    "panelSection.border",
+    "panelSectionHeader.border",
+    "quickInputTitle.background",
+    "surface.foreground",
+    "tab.divider",
+    "tab.unfocusedInactiveBackground"
+  ],
+  "deferred Modern UI token not drawn separately": [
+    "modernActivityBar.border"
   ]
 }

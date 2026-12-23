@@ -273,8 +273,8 @@ async fn test_m2_2_all_five_managers_wired_live() {
     });
     let mut surface = MockRenderSurface::new(1280.0, 800.0);
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("MERCURIAL"));
-    assert!(scene.contains_text("WORKING CHANGES"));
+    assert!(scene.contains_text("Mercurial"));
+    assert!(scene.contains_text("Working Changes"));
     assert!(scene.contains_text("app.rs"));
 
     // --- (B) ExtHostDebugManager -> DebugSidebarView & DebugConsoleView ---

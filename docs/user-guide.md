@@ -41,6 +41,17 @@ and Debug, Testing, Extensions), editor groups, panel (Problems, Output, Termina
 The command palette (Ctrl+Shift+P, Cmd+Shift+P on macOS) lists every command. On macOS the default
 keybindings use Cmd like VS Code; the Ctrl forms also work.
 
+The defaults follow VS Code 1.151: the Dark 2026 / Light 2026 themes and the Modern UI, which draws
+the side bar, editor and panel as rounded cards with gaps.
+
+| Setting | What it does |
+|---|---|
+| `workbench.experimental.modernUI` | `false` brings back the flat layout with square edges |
+| `window.density.layout` | `compact` drops the gaps between the cards |
+| `workbench.experimental.modernUIEditorTabStyle` | `connected` or `pill` editor tabs |
+| `workbench.experimental.modernUIUppercaseViewHeaders` | `true` for uppercase section headers |
+| `workbench.colorTheme` | `Default Dark Modern` is the previous default theme |
+
 ## Settings and keybindings
 
 - User settings: `settings.json` in the user data directory (`%APPDATA%\rustcode` on Windows,

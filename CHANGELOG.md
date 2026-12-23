@@ -6,6 +6,33 @@ All notable changes to RustCode are documented here. The format follows
 
 ## [Unreleased]
 
+Compared side by side with VS Code 1.151.1.
+
+### Added
+
+- Dark 2026 and Light 2026 themes, now the defaults. A theme set in `settings.json` is kept.
+- VS Code's Modern UI, on by default: rounded cards with gaps, taller title and status bars, title-case headers, connected editor and panel tabs, sash grips. Settings: `workbench.experimental.modernUI`, `modernUIEditorTabStyle`, `modernUIUppercaseViewHeaders`, `window.density.layout`.
+- `editor.showFoldingControls`. Fold arrows show while the pointer is over the gutter, or always on a collapsed region.
+- Testing without tests shows VS Code's welcome text and an "Install Additional Test Extensions..." button.
+
+### Changed
+
+- Opening the panel focuses it, and starts a shell when the Terminal tab is showing.
+- Source Control: no "Staged Changes" group while nothing is staged, count badges, authors and branch pills in the graph.
+- Run and Debug hides Variables, Watch, Call Stack and Breakpoints until there is something to show.
+- Extensions lists popular extensions only until the first one is installed. Searches still show the marketplace.
+- The command palette lists commands by name before you type.
+- Defaults that differed from VS Code: `editor.guides.bracketPairs` is `false`, `search.exclude` has `**/*.code-search` and `**/bower_components` instead of `**/target`, `files.exclude` has `**/.jj` instead of `**/CVS`.
+
+### Fixed
+
+- Files opened with default settings used the old Dark+ token colors whatever the theme was.
+- Plain identifiers use the `variable.other` scope, as in VS Code's grammars.
+- The minimap no longer sits under the scrollbar, and overview ruler marks line up with it.
+- Source Control: long file names no longer run into the status letter.
+- Settings: long values stay inside their input box.
+- Accessibility: activity bar and panel tab nodes match what is drawn.
+
 ## [2.1.2] - 2026-12-10
 
 ### Fixed

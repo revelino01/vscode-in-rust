@@ -313,7 +313,7 @@ fn rustcode_context_sync_helpers_do_not_panic_and_render_scene() {
     win.window.sync_custom_editors();
     win.window.sync_webviews();
     let scene = win.render();
-    assert!(scene.contains_text("EXPLORER") && !scene.glyph_runs().is_empty());
+    assert!(scene.contains_text("Explorer") && !scene.glyph_runs().is_empty());
 }
 
 // ============================================================================
@@ -1273,7 +1273,7 @@ fn closing_active_editor_when_no_editors_open_is_safe_noop() {
         .current_group_ref()
         .tabs
         .is_empty());
-    assert!(scene.contains_text("EXPLORER"));
+    assert!(scene.contains_text("Explorer"));
 }
 
 #[test]

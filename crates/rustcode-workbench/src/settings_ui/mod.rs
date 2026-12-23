@@ -790,38 +790,406 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             ]),
             Value::from("onExit"),
         ),
+        SettingsItem::new(
+            "editor.insertSpaces",
+            "Editor",
+            "Insert Spaces",
+            "Insert spaces when pressing Tab. This setting is overridden based on the file contents when editor.detectIndentation is on.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "editor.multiCursorModifier",
+            "Editor",
+            "Multi Cursor Modifier",
+            "The modifier to be used to add multiple cursors with the mouse. The Go to Definition and Open Link mouse gestures adapt so they do not conflict with it.",
+            SettingsValueType::Enum(vec!["ctrlCmd".into(), "alt".into()]),
+            Value::from("alt"),
+        ),
+        SettingsItem::new(
+            "editor.columnSelection",
+            "Editor",
+            "Column Selection",
+            "Enable that the selection with the mouse and keys is doing column selection.",
+            SettingsValueType::Bool,
+            Value::from(false),
+        ),
+        SettingsItem::new(
+            "files.exclude",
+            "Files",
+            "Exclude",
+            "Configure glob patterns for excluding files and folders. The Explorer decides which files and folders to show or hide based on this setting.",
+            SettingsValueType::Object,
+            serde_json::json!({
+                "**/.git": true,
+                "**/.svn": true,
+                "**/.hg": true,
+                "**/CVS": true,
+                "**/.DS_Store": true,
+                "**/Thumbs.db": true
+            }),
+        ),
+        SettingsItem::new(
+            "files.associations",
+            "Files",
+            "Associations",
+            "Configure glob patterns of file associations to languages (for example \"*.extension\": \"html\").",
+            SettingsValueType::Object,
+            serde_json::json!({}),
+        ),
+        SettingsItem::new(
+            "workbench.editor.labelFormat",
+            "Workbench",
+            "Label Format",
+            "Controls the format of the label for an editor.",
+            SettingsValueType::Enum(vec![
+                "default".into(),
+                "short".into(),
+                "medium".into(),
+                "long".into(),
+            ]),
+            Value::from("default"),
+        ),
+        SettingsItem::new(
+            "workbench.editor.wrapTabs",
+            "Workbench",
+            "Wrap Tabs",
+            "Controls whether tabs should be wrapped over multiple lines when exceeding available space.",
+            SettingsValueType::Bool,
+            Value::from(false),
+        ),
+        SettingsItem::new(
+            "workbench.activityBar.location",
+            "Workbench",
+            "Activity Bar: Location",
+            "Controls the location of the Activity Bar.",
+            SettingsValueType::Enum(vec![
+                "default".into(),
+                "top".into(),
+                "bottom".into(),
+                "hidden".into(),
+            ]),
+            Value::from("default"),
+        ),
+        SettingsItem::new(
+            "zenMode.fullScreen",
+            "Zen Mode",
+            "Full Screen",
+            "Controls whether turning on Zen Mode also puts the workbench into full screen mode.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "explorer.sortOrder",
+            "Explorer",
+            "Sort Order",
+            "Controls the property-based sorting of files and folders in the Explorer.",
+            SettingsValueType::Enum(vec![
+                "default".into(),
+                "mixed".into(),
+                "filesFirst".into(),
+                "type".into(),
+                "modified".into(),
+                "foldersNestsFiles".into(),
+            ]),
+            Value::from("default"),
+        ),
+        SettingsItem::new(
+            "explorer.autoReveal",
+            "Explorer",
+            "Auto Reveal",
+            "Controls whether the Explorer should automatically reveal and select files when opening them.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "explorer.compactFolders",
+            "Explorer",
+            "Compact Folders",
+            "Controls whether the Explorer should render folders in a compact form.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "search.useIgnoreFiles",
+            "Search",
+            "Use Ignore Files",
+            "Controls whether to use .gitignore and .ignore files when searching for files.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "http.proxy",
+            "HTTP",
+            "Proxy",
+            "The proxy setting to use. If not set, will be inherited from the http_proxy and https_proxy environment variables.",
+            SettingsValueType::String,
+            Value::from(""),
+        ),
+        SettingsItem::new(
+            "http.proxyStrictSSL",
+            "HTTP",
+            "Proxy Strict SSL",
+            "Controls whether the proxy server certificate should be verified against the list of supplied CAs.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "update.mode",
+            "Update",
+            "Mode",
+            "Configure whether you receive automatic updates.",
+            SettingsValueType::Enum(vec![
+                "none".into(),
+                "manual".into(),
+                "start".into(),
+                "default".into(),
+            ]),
+            Value::from("default"),
+        ),
+        SettingsItem::new(
+            "security.workspace.trust.enabled",
+            "Security",
+            "Trust: Enabled",
+            "Controls whether or not Workspace Trust is enabled.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "security.workspace.trust.startupPrompt",
+            "Security",
+            "Trust: Startup Prompt",
+            "Controls when the startup prompt to trust a workspace is shown.",
+            SettingsValueType::Enum(vec!["always".into(), "once".into(), "never".into()]),
+            Value::from("once"),
+        ),
+        SettingsItem::new(
+            "security.workspace.trust.banner",
+            "Security",
+            "Trust: Banner",
+            "Controls when the restricted mode banner is shown.",
+            SettingsValueType::Enum(vec![
+                "always".into(),
+                "untilDismissed".into(),
+                "never".into(),
+            ]),
+            Value::from("untilDismissed"),
+        ),
+        SettingsItem::new(
+            "security.workspace.trust.untrustedFiles",
+            "Security",
+            "Trust: Untrusted Files",
+            "Controls how to handle opening untrusted files in a trusted workspace.",
+            SettingsValueType::Enum(vec!["prompt".into(), "open".into(), "newWindow".into()]),
+            Value::from("prompt"),
+        ),
+        SettingsItem::new(
+            "security.workspace.trust.emptyWindow",
+            "Security",
+            "Trust: Empty Window",
+            "Controls whether or not the empty window is trusted by default.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
     ]
 }
 
-/// Returns the default category tree for the settings sidebar.
+/// Returns the default category tree for the settings sidebar: VS Code's table of contents
+/// (`settingsLayout.ts`). Groups with no settings are left out when it is drawn.
 pub fn default_categories() -> Vec<SettingsCategory> {
+    let leaves = |items: &[(&str, &str)]| -> Vec<SettingsCategory> {
+        items
+            .iter()
+            .map(|(id, label)| SettingsCategory::leaf(id, label))
+            .collect()
+    };
     vec![
+        SettingsCategory::leaf("commonlyUsed", "Commonly Used"),
         SettingsCategory::group(
             "editor",
-            "Editor",
-            vec![
-                SettingsCategory::leaf("editor.font", "Font"),
-                SettingsCategory::leaf("editor.cursor", "Cursor"),
-                SettingsCategory::leaf("editor.minimap", "Minimap"),
-                SettingsCategory::leaf("editor.formatting", "Formatting"),
-            ],
+            "Text Editor",
+            leaves(&[
+                ("editor.cursor", "Cursor"),
+                ("editor.find", "Find"),
+                ("editor.font", "Font"),
+                ("editor.formatting", "Formatting"),
+                ("editor.diffEditor", "Diff Editor"),
+                ("editor.minimap", "Minimap"),
+                ("editor.suggestions", "Suggestions"),
+                ("editor.files", "Files"),
+            ]),
         ),
         SettingsCategory::group(
             "workbench",
             "Workbench",
-            vec![
-                SettingsCategory::leaf("workbench.appearance", "Appearance"),
-                SettingsCategory::leaf("workbench.layout", "Layout"),
-            ],
+            leaves(&[
+                ("workbench.appearance", "Appearance"),
+                ("workbench.breadcrumbs", "Breadcrumbs"),
+                ("workbench.editor", "Editor Management"),
+                ("workbench.settings", "Settings Editor"),
+                ("workbench.zenMode", "Zen Mode"),
+                ("workbench.screencastMode", "Screencast Mode"),
+            ]),
         ),
-        SettingsCategory::leaf("files", "Files"),
-        SettingsCategory::leaf("terminal", "Terminal"),
-        SettingsCategory::leaf("git", "Git"),
-        SettingsCategory::leaf("extensions", "Extensions"),
-        SettingsCategory::leaf("window", "Window"),
-        SettingsCategory::leaf("search", "Search"),
-        SettingsCategory::leaf("breadcrumbs", "Breadcrumbs"),
+        SettingsCategory::group(
+            "window",
+            "Window",
+            leaves(&[("window.newWindow", "New Window")]),
+        ),
+        SettingsCategory::group(
+            "features",
+            "Features",
+            leaves(&[
+                ("features.accessibilitySignals", "Accessibility Signals"),
+                ("features.accessibility", "Accessibility"),
+                ("features.explorer", "Explorer"),
+                ("features.search", "Search"),
+                ("features.debug", "Debug"),
+                ("features.testing", "Testing"),
+                ("features.scm", "Source Control"),
+                ("features.extensions", "Extensions"),
+                ("features.terminal", "Terminal"),
+                ("features.task", "Task"),
+                ("features.problems", "Problems"),
+                ("features.output", "Output"),
+                ("features.comments", "Comments"),
+                ("features.remote", "Remote"),
+                ("features.timeline", "Timeline"),
+                ("features.notebook", "Notebook"),
+                ("features.mergeEditor", "Merge Editor"),
+                ("features.chat", "Chat"),
+            ]),
+        ),
+        SettingsCategory::group(
+            "application",
+            "Application",
+            leaves(&[
+                ("application.http", "HTTP"),
+                ("application.keyboard", "Keyboard"),
+                ("application.update", "Update"),
+                ("application.telemetry", "Telemetry"),
+                ("application.settingsSync", "Settings Sync"),
+                ("application.other", "Other"),
+            ]),
+        ),
+        SettingsCategory::group(
+            "security",
+            "Security",
+            leaves(&[("security.workspace", "Workspace")]),
+        ),
+        // Settings of extensions, one child per extension; Git is built in.
+        SettingsCategory::group("extensions", "Extensions", leaves(&[("ext:git", "Git")])),
     ]
+}
+
+/// The settings VS Code lists under Commonly Used.
+const COMMONLY_USED: [&str; 12] = [
+    "files.autoSave",
+    "editor.fontSize",
+    "editor.fontFamily",
+    "editor.tabSize",
+    "editor.renderWhitespace",
+    "editor.cursorStyle",
+    "editor.multiCursorModifier",
+    "editor.insertSpaces",
+    "editor.wordWrap",
+    "files.exclude",
+    "files.associations",
+    "workbench.editor.enablePreview",
+];
+
+/// The setting patterns of each table-of-contents entry, in VS Code's order. A setting
+/// belongs to the first child of a group that matches it, otherwise to the group itself.
+const TOC_PATTERNS: &[(&str, &[&str])] = &[
+    ("editor.cursor", &["editor.cursor*"]),
+    ("editor.find", &["editor.find.*"]),
+    ("editor.font", &["editor.font*"]),
+    ("editor.formatting", &["editor.format*"]),
+    ("editor.diffEditor", &["diffEditor.*"]),
+    ("editor.minimap", &["editor.minimap.*"]),
+    ("editor.suggestions", &["editor.*suggest*"]),
+    ("editor.files", &["files.*"]),
+    ("editor", &["editor.*"]),
+    (
+        "workbench.appearance",
+        &[
+            "workbench.activityBar.*",
+            "workbench.*color*",
+            "workbench.fontAliasing",
+            "workbench.iconTheme",
+            "workbench.sidebar.location",
+            "workbench.*.visible",
+            "workbench.tips.enabled",
+            "workbench.tree.*",
+            "workbench.view.*",
+        ],
+    ),
+    ("workbench.breadcrumbs", &["breadcrumbs.*"]),
+    ("workbench.editor", &["workbench.editor.*"]),
+    ("workbench.settings", &["workbench.settings.*"]),
+    ("workbench.zenMode", &["zenMode.*"]),
+    ("workbench.screencastMode", &["screencastMode.*"]),
+    ("workbench", &["workbench.*"]),
+    ("window.newWindow", &["window.*newwindow*"]),
+    ("window", &["window.*"]),
+    ("features.accessibilitySignals", &["accessibility.signal*"]),
+    ("features.accessibility", &["accessibility.*"]),
+    ("features.explorer", &["explorer.*", "outline.*"]),
+    ("features.search", &["search.*"]),
+    ("features.debug", &["debug.*", "launch"]),
+    ("features.testing", &["testing.*"]),
+    ("features.scm", &["scm.*"]),
+    ("features.extensions", &["extensions.*"]),
+    ("features.terminal", &["terminal.*"]),
+    ("features.task", &["task.*"]),
+    ("features.problems", &["problems.*"]),
+    ("features.output", &["output.*"]),
+    ("features.comments", &["comments.*"]),
+    ("features.remote", &["remote.*"]),
+    ("features.timeline", &["timeline.*"]),
+    ("features.notebook", &["notebook.*", "interactiveWindow.*"]),
+    ("features.mergeEditor", &["mergeEditor.*"]),
+    ("features.chat", &["chat.*", "inlineChat.*"]),
+    ("application.http", &["http.*"]),
+    ("application.keyboard", &["keyboard.*"]),
+    ("application.update", &["update.*"]),
+    ("application.telemetry", &["telemetry.*"]),
+    ("application.settingsSync", &["settingsSync.*"]),
+    ("application.other", &["application.*"]),
+    ("security.workspace", &["security.workspace.*"]),
+    ("security", &["security.*"]),
+];
+
+/// Case-insensitive match of a setting key against a VS Code TOC pattern, where `*` stands
+/// for any run of characters.
+fn toc_pattern_matches(pattern: &str, key: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase();
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = key.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// The table-of-contents entry a core setting belongs to, or `None` when no core entry
+/// lists it (it then goes under Extensions).
+pub fn toc_entry_for_key(key: &str) -> Option<&'static str> {
+    TOC_PATTERNS
+        .iter()
+        .find(|(_, patterns)| patterns.iter().any(|p| toc_pattern_matches(p, key)))
+        .map(|(id, _)| *id)
 }
 
 // ── Action ───────────────────────────────────────────────────────────────────
@@ -957,53 +1325,89 @@ impl SettingsUiState {
     }
 
     /// Returns whether `item` belongs to `category_id` (empty / `"all"` matches all items).
+    /// A group holds its own settings and those of its children.
     pub fn matches_category(item: &SettingsItem, category_id: &str) -> bool {
         if category_id.is_empty() || category_id.eq_ignore_ascii_case("all") {
             return true;
         }
-        match category_id {
-            "editor.font" => item.key.starts_with("editor.font"),
-            "editor.cursor" => item.key.starts_with("editor.cursor"),
-            "editor.minimap" => item.key.starts_with("editor.minimap"),
-            "editor.formatting" => item.key.starts_with("editor.format"),
-            "workbench.appearance" => {
-                matches!(
-                    item.key.as_str(),
-                    "workbench.colorTheme" | "workbench.iconTheme"
-                )
+        if category_id == "commonlyUsed" {
+            return COMMONLY_USED.contains(&item.key.as_str());
+        }
+        // Extension settings go under Extensions, whatever their keys, as in VS Code.
+        let core_entry = if item.extension_id.is_some() {
+            None
+        } else {
+            toc_entry_for_key(&item.key)
+        };
+        if let Some(target) = category_id.strip_prefix("ext:") {
+            return core_entry.is_none() && item.category.eq_ignore_ascii_case(target);
+        }
+        if category_id == "extensions" {
+            return core_entry.is_none();
+        }
+        core_entry.is_some_and(|entry| {
+            entry == category_id
+                || entry
+                    .strip_prefix(category_id)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    /// The table-of-contents entries that hold at least one setting; VS Code leaves the
+    /// others out.
+    pub fn nonempty_categories(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for item in &self.all_items {
+            if COMMONLY_USED.contains(&item.key.as_str()) {
+                ids.insert("commonlyUsed".to_string());
             }
-            "workbench.layout" => matches!(
-                item.key.as_str(),
-                "workbench.sideBar.location" | "workbench.statusBar.visible"
-            ),
-            other if other.starts_with("ext:") => {
-                let target = &other[4..];
-                item.category.eq_ignore_ascii_case(target)
-            }
-            "extensions" => {
-                item.category.eq_ignore_ascii_case("extensions")
-                    || item.key.to_lowercase().starts_with("extensions.")
-                    || !matches!(
-                        item.category.as_str(),
-                        "Editor"
-                            | "Workbench"
-                            | "Files"
-                            | "Terminal"
-                            | "Git"
-                            | "Window"
-                            | "Search"
-                            | "Breadcrumbs"
-                    )
-            }
-            other => {
-                let cat_lower = other.to_lowercase();
-                item.category.eq_ignore_ascii_case(&cat_lower)
-                    || item
-                        .key
-                        .to_lowercase()
-                        .starts_with(&format!("{}.", cat_lower))
+            let core_entry = if item.extension_id.is_some() {
+                None
+            } else {
+                toc_entry_for_key(&item.key)
+            };
+            match core_entry {
+                Some(entry) => {
+                    ids.insert(entry.split('.').next().unwrap_or(entry).to_string());
+                    ids.insert(entry.to_string());
+                }
+                None => {
+                    ids.insert("extensions".to_string());
+                    ids.insert(format!("ext:{}", item.category.to_ascii_lowercase()));
+                }
             }
         }
+        ids
+    }
+
+    /// The rows of the table of contents as drawn: `(id, label, indent, expanded)`, where
+    /// `expanded` is set for groups. A group shows its children while it or one of them is
+    /// selected.
+    pub fn toc_rows(
+        &self,
+        nonempty: &HashSet<String>,
+    ) -> Vec<(String, String, f32, Option<bool>)> {
+        let mut rows = vec![(String::new(), "All Settings".to_string(), 12.0, None)];
+        for cat in self.categories.iter().filter(|c| nonempty.contains(&c.id)) {
+            let children: Vec<&SettingsCategory> = cat
+                .children
+                .iter()
+                .filter(|c| nonempty.contains(&c.id))
+                .collect();
+            if children.is_empty() {
+                rows.push((cat.id.clone(), cat.label.clone(), 12.0, None));
+                continue;
+            }
+            let expanded = self.selected_category == cat.id
+                || children.iter().any(|c| c.id == self.selected_category);
+            rows.push((cat.id.clone(), cat.label.clone(), 12.0, Some(expanded)));
+            if expanded {
+                for child in children {
+                    rows.push((child.id.clone(), child.label.clone(), 30.0, None));
+                }
+            }
+        }
+        rows
     }
 
     /// Recomputes `filtered_items` by intersecting `selected_category` and structured VS Code
@@ -1179,6 +1583,8 @@ pub struct SettingsUiView {
     pub hit_targets: RwLock<Vec<SettingsHitTarget>>,
     pub last_content_height: RwLock<f32>,
     last_font: RwLock<FontMetrics>,
+    /// The table-of-contents entries with settings, for the item count it was made from.
+    toc_nonempty: RwLock<(usize, HashSet<String>)>,
 }
 
 impl Default for SettingsUiView {
@@ -1211,6 +1617,7 @@ impl SettingsUiView {
             hit_targets: RwLock::new(Vec::new()),
             last_content_height: RwLock::new(0.0),
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            toc_nonempty: RwLock::new((0, HashSet::new())),
         }
     }
 
@@ -2196,16 +2603,17 @@ impl View for SettingsUiView {
         let cat_row_h = 24.0f32;
         let mut cat_y = body_y + 6.0;
 
-        let mut flat_cats: Vec<(String, String, f32)> =
-            vec![(String::new(), "All Settings".to_string(), 12.0)];
-        for cat in &self.state.categories {
-            flat_cats.push((cat.id.clone(), cat.label.clone(), 12.0));
-            for child in &cat.children {
-                flat_cats.push((child.id.clone(), child.label.clone(), 26.0));
+        let nonempty = {
+            let mut cache = self.toc_nonempty.write();
+            if cache.0 != self.state.all_items.len() || cache.1.is_empty() {
+                *cache = (
+                    self.state.all_items.len(),
+                    self.state.nonempty_categories(),
+                );
             }
-        }
-
-        for (id, label, indent) in flat_cats {
+            cache.1.clone()
+        };
+        for (id, label, indent, expanded) in self.state.toc_rows(&nonempty) {
             let row_rect = Rect::from_xywh(sidebar_rect.min_x(), cat_y, sidebar_w, cat_row_h);
             if cat_y + cat_row_h <= sidebar_rect.max_y() {
                 let is_selected = self.state.selected_category == id;
@@ -2219,16 +2627,34 @@ impl View for SettingsUiView {
                 } else {
                     theme.sidebar_fg
                 };
-                scene.push_text(GlyphRun::new(
-                    label,
-                    Point::new(
-                        sidebar_rect.min_x() + indent,
-                        cat_y + (cat_row_h - font.line_height) / 2.0,
-                    ),
-                    row_rect,
-                    text_color,
-                    font.font_size * 0.9,
-                ).with_font_metrics(font));
+                let label_origin = Point::new(
+                    sidebar_rect.min_x() + indent,
+                    cat_y + (cat_row_h - font.line_height) / 2.0,
+                );
+                if let Some(expanded) = expanded {
+                    // A group: its twistie, then its name.
+                    let chevron = if expanded { "chevron-down" } else { "chevron-right" };
+                    rustcode_platform::render::push_label_glyph_runs(
+                        scene,
+                        &format!("$({chevron}) {label}"),
+                        Point::new(label_origin.x - 6.0, label_origin.y),
+                        row_rect,
+                        font,
+                        font.font_size * 0.9,
+                        text_color,
+                        false,
+                        false,
+                        false,
+                    );
+                } else {
+                    scene.push_text(GlyphRun::new(
+                        label,
+                        label_origin,
+                        row_rect,
+                        text_color,
+                        font.font_size * 0.9,
+                    ).with_font_metrics(font));
+                }
                 if let Some(clipped_cat) = row_rect.intersect(&sidebar_rect) {
                     targets.push(SettingsHitTarget::Category {
                         id,
@@ -3287,8 +3713,102 @@ mod tests {
         let cats = default_categories();
         assert!(!cats.is_empty());
         let labels: Vec<&str> = cats.iter().map(|c| c.label.as_str()).collect();
-        assert!(labels.contains(&"Editor"), "Editor category missing");
-        assert!(labels.contains(&"Workbench"), "Workbench category missing");
+        assert_eq!(
+            labels,
+            vec![
+                "Commonly Used",
+                "Text Editor",
+                "Workbench",
+                "Window",
+                "Features",
+                "Application",
+                "Security",
+                "Extensions"
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_toc_follows_vs_code_and_leaves_out_empty_groups() {
+        let state = SettingsUiState::new();
+        let nonempty = state.nonempty_categories();
+        let top: Vec<String> = state
+            .toc_rows(&nonempty)
+            .into_iter()
+            .map(|(_, label, _, _)| label)
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                "All Settings",
+                "Commonly Used",
+                "Text Editor",
+                "Workbench",
+                "Window",
+                "Features",
+                "Application",
+                "Security",
+                "Extensions"
+            ]
+        );
+        // Each setting lands where VS Code puts it.
+        for (key, entry) in [
+            ("editor.fontSize", Some("editor.font")),
+            ("editor.tabSize", Some("editor")),
+            ("files.autoSave", Some("editor.files")),
+            ("workbench.colorTheme", Some("workbench.appearance")),
+            ("workbench.sideBar.location", Some("workbench.appearance")),
+            ("workbench.statusBar.visible", Some("workbench.appearance")),
+            ("workbench.editor.enablePreview", Some("workbench.editor")),
+            ("breadcrumbs.enabled", Some("workbench.breadcrumbs")),
+            ("window.zoomLevel", Some("window")),
+            ("terminal.integrated.fontSize", Some("features.terminal")),
+            ("extensions.autoUpdate", Some("features.extensions")),
+            ("http.proxy", Some("application.http")),
+            ("security.workspace.trust.enabled", Some("security.workspace")),
+            ("git.enableSmartCommit", None),
+        ] {
+            assert_eq!(toc_entry_for_key(key), entry, "{key}");
+        }
+        // An empty child is left out, and children show while their group is selected.
+        let mut state = state;
+        state.select_category("features.terminal");
+        let features: Vec<String> = state
+            .toc_rows(&nonempty)
+            .into_iter()
+            .filter(|(_, _, indent, _)| *indent > 12.0)
+            .map(|(id, _, _, _)| id)
+            .collect();
+        assert_eq!(
+            features,
+            vec![
+                "features.explorer",
+                "features.search",
+                "features.extensions",
+                "features.terminal"
+            ]
+        );
+        state.select_category("ext:git");
+        assert_eq!(
+            state.get_filtered().iter().map(|i| i.key.as_str()).collect::<Vec<_>>(),
+            vec!["git.enableSmartCommit"]
+        );
+        state.select_category("commonlyUsed");
+        assert_eq!(state.get_filtered().len(), COMMONLY_USED.len());
+    }
+
+    #[test]
+    fn new_settings_are_not_shown_as_modified_with_default_configuration() {
+        let mut view = SettingsUiView::default().with_config(ConfigurationService::new());
+        view.sync_from_config(&ConfigurationService::new());
+        let modified: Vec<&str> = view
+            .state
+            .all_items
+            .iter()
+            .filter(|i| i.current_value != i.default_value)
+            .map(|i| i.key.as_str())
+            .collect();
+        assert!(modified.is_empty(), "shown as modified: {modified:?}");
     }
 
     #[test]
@@ -3357,7 +3877,7 @@ mod tests {
     fn test_settings_ui_category_and_search_filtering() {
         let mut view = SettingsUiView::default();
 
-        // Top-level category: editor (18 items incl. font settings, cursorBlinking & accessibilitySupport)
+        // Top-level group: Text Editor (its own editor.* settings and its children, Files included)
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
         let editor_items: Vec<_> = view
             .state
@@ -3365,8 +3885,9 @@ mod tests {
             .into_iter()
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editor_items.len(), 18);
+        assert_eq!(editor_items.len(), 27);
         assert!(editor_items.contains(&"editor.fontSize"));
+        assert!(editor_items.contains(&"files.autoSave"));
 
         // Combined category + search
         view.handle_action(SettingsUiAction::Search("format".into()));
@@ -3383,7 +3904,7 @@ mod tests {
 
         // Clear search while category remains selected
         view.handle_action(SettingsUiAction::Search(String::new()));
-        assert_eq!(view.state.get_filtered().len(), 18);
+        assert_eq!(view.state.get_filtered().len(), 27);
 
         // Nested categories
         view.handle_action(SettingsUiAction::SelectCategory("editor.font".into()));
@@ -3440,17 +3961,32 @@ mod tests {
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>(),
-            vec!["workbench.colorTheme", "workbench.iconTheme"]
+            vec![
+                "workbench.colorTheme",
+                "workbench.iconTheme",
+                "workbench.sideBar.location",
+                "workbench.statusBar.visible",
+                "workbench.preferredHighContrastColorTheme",
+                "workbench.preferredHighContrastLightColorTheme",
+                "workbench.preferredDarkColorTheme",
+                "workbench.preferredLightColorTheme",
+                "workbench.colorCustomizations",
+                "workbench.activityBar.location",
+            ]
         );
 
-        view.handle_action(SettingsUiAction::SelectCategory("workbench.layout".into()));
+        view.handle_action(SettingsUiAction::SelectCategory("workbench.editor".into()));
         assert_eq!(
             view.state
                 .get_filtered()
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>(),
-            vec!["workbench.sideBar.location", "workbench.statusBar.visible"]
+            vec![
+                "workbench.editor.enablePreview",
+                "workbench.editor.labelFormat",
+                "workbench.editor.wrapTabs"
+            ]
         );
 
         // "all" / "" returns all items
@@ -3587,20 +4123,32 @@ mod tests {
         );
         assert!(view.state.search_query.is_empty());
 
-        // Click category "workbench.layout" and click enum option "right"
-        let mut scene4 = Scene::new();
-        view.render(bounds, &theme, &font, &mut scene4);
-        let layout_cat_rect = view
-            .hit_targets
-            .read()
-            .iter()
-            .find_map(|t| match t {
-                SettingsHitTarget::Category { id, rect } if id == "workbench.layout" => {
-                    Some(*rect)
-                }
+        // Click group "Workbench", which shows its children, then "Appearance", then click
+        // enum option "right"
+        let category_rect = |view: &SettingsUiView, wanted: &str| {
+            view.hit_targets.read().iter().find_map(|t| match t {
+                SettingsHitTarget::Category { id, rect } if id == wanted => Some(*rect),
                 _ => None,
             })
-            .unwrap();
+        };
+        let mut scene4 = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene4);
+        assert!(
+            category_rect(&view, "workbench.appearance").is_none(),
+            "children stay folded until their group is selected"
+        );
+        let workbench_rect = category_rect(&view, "workbench").unwrap();
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(workbench_rect.min_x() + 5.0, workbench_rect.min_y() + 5.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(view.state.selected_category, "workbench");
+        let mut scene4b = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene4b);
+        let layout_cat_rect = category_rect(&view, "workbench.appearance").unwrap();
         view.handle_event(
             &InputEvent::MouseDown(MouseEvent::new(
                 Point::new(layout_cat_rect.min_x() + 5.0, layout_cat_rect.min_y() + 5.0),
@@ -3608,7 +4156,7 @@ mod tests {
             )),
             bounds,
         );
-        assert_eq!(view.state.selected_category, "workbench.layout");
+        assert_eq!(view.state.selected_category, "workbench.appearance");
 
         let mut scene5 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene5);

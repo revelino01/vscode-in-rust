@@ -98,8 +98,8 @@ pub fn select_debugger_items(
         .iter()
         .partition(|d| !lang.is_empty() && d.languages.iter().any(|l| l == lang));
     others.retain(|d| !d.builtin);
-    suggested.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
-    others.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    suggested.sort_by_key(|d| d.label.to_lowercase());
+    others.sort_by_key(|d| d.label.to_lowercase());
 
     let mut items = Vec::new();
     if !suggested.is_empty() {

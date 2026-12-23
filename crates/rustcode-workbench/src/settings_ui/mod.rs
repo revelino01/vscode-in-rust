@@ -876,6 +876,78 @@ pub enum SettingsHitTarget {
     ObjectAddEntry { key: String, rect: Rect },
     ObjectRemoveEntry { key: String, entry_key: String, rect: Rect },
     ObjectEntryValueInput { key: String, entry_key: String, rect: Rect },
+    /// The dropdown box of an enum setting (opens its option list).
+    EnumDropdown { key: String, rect: Rect },
+    /// The gear ("More Actions...") button of a setting row.
+    ItemGear { key: String, rect: Rect },
+    /// An entry of a setting's gear menu.
+    GearMenuItem { key: String, command: SettingsGearCommand, rect: Rect },
+}
+
+/// Entries of a setting's gear menu, as in VS Code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGearCommand {
+    ResetSetting,
+    CopySettingId,
+    CopySettingAsJson,
+}
+
+impl SettingsGearCommand {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ResetSetting => "Reset Setting",
+            Self::CopySettingId => "Copy Setting ID",
+            Self::CopySettingAsJson => "Copy Setting as JSON",
+        }
+    }
+}
+
+/// VS Code's setting title: the key's sections as a `Editor › Minimap: ` prefix and the last
+/// one as the label (`fontSize` -> `Font Size`).
+pub fn setting_display_title(key: &str, title: &str) -> (String, String) {
+    let parts: Vec<&str> = key.split('.').filter(|p| !p.is_empty()).collect();
+    let prefix = if parts.len() > 1 {
+        let cats: Vec<String> = parts[..parts.len() - 1].iter().map(|p| wordify(p)).collect();
+        format!("{}: ", cats.join(" › "))
+    } else {
+        String::new()
+    };
+    let label_src = if title.trim().is_empty() {
+        parts.last().copied().unwrap_or(key)
+    } else {
+        title
+    };
+    (prefix, wordify(label_src))
+}
+
+/// `fontSize` -> `Font Size`; text that already has spaces keeps its words, capitalised.
+fn wordify(s: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for chunk in s.split(|c: char| c == ' ' || c == '_') {
+        let mut cur = String::new();
+        let mut prev_lower = false;
+        for ch in chunk.chars() {
+            if ch.is_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+            cur.push(ch);
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+    }
+    words
+        .into_iter()
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -1179,6 +1251,16 @@ pub struct SettingsUiView {
     pub hit_targets: RwLock<Vec<SettingsHitTarget>>,
     pub last_content_height: RwLock<f32>,
     last_font: RwLock<FontMetrics>,
+    /// Enum setting whose dropdown list is open.
+    pub open_enum_dropdown: Option<String>,
+    /// Setting whose gear menu is open.
+    pub open_gear_menu: Option<String>,
+    /// Setting row under the pointer: it shows its gear button.
+    pub hovered_item: Option<String>,
+    /// Setting rows of the last frame, for hover tracking.
+    item_rows: RwLock<Vec<(String, Rect)>>,
+    /// Text a gear command copied, for the window to put on the clipboard.
+    pub pending_clipboard_text: Option<String>,
 }
 
 impl Default for SettingsUiView {
@@ -1211,6 +1293,37 @@ impl SettingsUiView {
             hit_targets: RwLock::new(Vec::new()),
             last_content_height: RwLock::new(0.0),
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            open_enum_dropdown: None,
+            open_gear_menu: None,
+            hovered_item: None,
+            item_rows: RwLock::new(Vec::new()),
+            pending_clipboard_text: None,
+        }
+    }
+
+    /// Run a gear menu command for `key` (Reset Setting, Copy Setting ID, Copy Setting as JSON).
+    pub fn run_gear_command(&mut self, key: &str, command: SettingsGearCommand) {
+        self.open_gear_menu = None;
+        match command {
+            SettingsGearCommand::ResetSetting => {
+                self.handle_action(SettingsUiAction::ResetToDefault(key.to_string()));
+            }
+            SettingsGearCommand::CopySettingId => {
+                self.pending_clipboard_text = Some(key.to_string());
+            }
+            SettingsGearCommand::CopySettingAsJson => {
+                let value = self
+                    .state
+                    .all_items
+                    .iter()
+                    .find(|i| i.key == key)
+                    .map(|i| i.current_value.clone())
+                    .unwrap_or(Value::Null);
+                let mut map = Map::new();
+                map.insert(key.to_string(), value);
+                self.pending_clipboard_text =
+                    serde_json::to_string_pretty(&Value::Object(map)).ok();
+            }
         }
     }
 
@@ -1855,7 +1968,10 @@ impl SettingsUiView {
                 | SettingsHitTarget::ArrayRemove { rect: r, .. }
                 | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
                 | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
-                | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. } => {
+                | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. }
+                | SettingsHitTarget::EnumDropdown { rect: r, .. }
+                | SettingsHitTarget::ItemGear { rect: r, .. }
+                | SettingsHitTarget::GearMenuItem { rect: r, .. } => {
                     if r.contains(pos) {
                         return CursorShape::Pointer;
                     }
@@ -1956,43 +2072,16 @@ fn compute_list_layout(bounds: Rect) -> (Rect, Rect) {
     (sidebar_rect, list_rect)
 }
 
-fn layout_enum_pills(
-    opts: &[String],
-    content_x: f32,
-    ctrl_y: f32,
-    row_max_x: f32,
-    ctrl_h: f32,
-    font: &FontMetrics,
-) -> (Vec<(String, String, Rect)>, usize) {
-    let mut placements = Vec::with_capacity(opts.len());
-    let mut opt_x = content_x;
-    let mut opt_y = ctrl_y;
-    let mut rows = 1usize;
-    let row_step = ctrl_h + 4.0;
-    for opt in opts {
-        let disp = format_enum_label(opt);
-        let opt_w = (font.text_width(&disp) + 14.0).max(36.0);
-        if opt_x > content_x && opt_x + opt_w > row_max_x {
-            opt_x = content_x;
-            opt_y += row_step;
-            rows += 1;
-        }
-        let opt_rect = Rect::from_xywh(opt_x, opt_y, opt_w, ctrl_h);
-        placements.push((opt.clone(), disp, opt_rect));
-        opt_x += opt_w + 6.0;
-    }
-    (placements, rows)
-}
+/// Top of a setting's title line, its description (or check box) line and its control.
+const ITEM_TITLE_Y: f32 = 8.0;
+const ITEM_SECOND_LINE_Y: f32 = 30.0;
+const ITEM_CONTROL_Y: f32 = 52.0;
 
-fn item_height(item: &SettingsItem, list_width: f32, font: &FontMetrics) -> f32 {
-    let base_h = 80.0f32;
+fn item_height(item: &SettingsItem, _list_width: f32, _font: &FontMetrics) -> f32 {
+    // Same padding for every setting: 8 px above the title, 14 px under the last line.
+    let base_h = ITEM_CONTROL_Y + 24.0 + 14.0;
     match &item.value_type {
-        SettingsValueType::Enum(opts) => {
-            let content_offset = 14.0f32;
-            let row_max_x = (list_width - 14.0).max(content_offset);
-            let (_, rows) = layout_enum_pills(opts, content_offset, 46.0, row_max_x, 24.0, font);
-            base_h + (rows.saturating_sub(1) as f32) * 28.0
-        }
+        SettingsValueType::Bool => ITEM_SECOND_LINE_Y + 18.0 + 14.0,
         SettingsValueType::Array => {
             let len = item.current_value.as_array().map_or(0, Vec::len);
             base_h + 26.0 + len as f32 * 26.0
@@ -2078,32 +2167,30 @@ impl View for SettingsUiView {
                 }
                 let tab_rect = Rect::from_xywh(tab_x, bounds.min_y() + 7.0, tab_w, 26.0);
                 let active = self.active_scope == scope;
-                scene.push_quad(
-                    Quad::new(tab_rect)
-                        .with_background(if active {
-                            theme.list_active_selection_bg
-                        } else {
-                            theme.command_palette_bg
-                        })
-                        .with_border(
-                            if active {
-                                theme.activity_bar_active_border
-                            } else {
-                                theme.panel_border
-                            },
+                // VS Code's scope switcher is a row of text tabs; the active one is underlined.
+                if active {
+                    scene.push_quad(
+                        Quad::new(Rect::from_xywh(
+                            tab_rect.min_x() + 4.0,
+                            tab_rect.max_y() - 2.0,
+                            (tab_rect.width() - 8.0).max(0.0),
                             1.0,
-                        )
-                        .with_corner_radius(3.0),
-                );
+                        ))
+                        .with_background(theme.chrome.panel_title_active_border),
+                    );
+                }
                 scene.push_text(
                     GlyphRun::new(
                         label,
-                        Point::new(tab_rect.min_x() + 6.0, tab_rect.min_y() + 5.0),
+                        Point::new(
+                            tab_rect.min_x() + 6.0,
+                            tab_rect.min_y() + (tab_rect.height() - font.line_height) * 0.5,
+                        ),
                         tab_rect,
                         if active {
-                            theme.tab_active_fg
+                            theme.chrome.panel_title_active_fg
                         } else {
-                            theme.sidebar_fg
+                            theme.chrome.panel_title_inactive_fg
                         },
                         font.font_size * 0.82,
                     )
@@ -2260,6 +2347,9 @@ impl View for SettingsUiView {
         };
         let clamped_scroll = safe_scroll.clamp(0.0, max_scroll);
         let mut cur_y = list_rect.min_y() - clamped_scroll;
+        let mut item_rows: Vec<(String, Rect)> = Vec::new();
+        let mut dropdown_anchor: Option<(String, Vec<String>, String, Rect)> = None;
+        let mut gear_anchor: Option<(String, bool, Rect)> = None;
 
         if filtered.is_empty() {
             scene.push_text(GlyphRun::new(
@@ -2314,28 +2404,78 @@ impl View for SettingsUiView {
                     }
 
                     let content_x = row_rect.min_x() + 14.0;
-                    let title_w = font.text_width(&item.title);
+                    item_rows.push((item.key.clone(), row_rect));
+                    // `Editor: Font Size`: the key's sections as a plain prefix, then the bold
+                    // label. The raw ID lives in the gear menu (Copy Setting ID).
+                    let (title_prefix, title_label) =
+                        setting_display_title(&item.key, &item.title);
+                    let title_size = font.font_size * 0.95;
+                    let title_y = cur_y + ITEM_TITLE_Y;
+                    let prefix_w = font.text_width_sized(&title_prefix, title_size);
+                    let label_w = font.text_width_sized(&title_label, title_size);
+                    if !title_prefix.is_empty() {
+                        scene.push_text(
+                            GlyphRun::new(
+                                title_prefix,
+                                Point::new(content_x, title_y),
+                                Rect::from_xywh(content_x, title_y, prefix_w + 2.0, font.line_height),
+                                theme.chrome.settings_header_fg,
+                                title_size,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
                     scene.push_text(
                         GlyphRun::new(
-                            item.title.clone(),
-                            Point::new(content_x, cur_y + 6.0),
-                            Rect::from_xywh(content_x, cur_y + 6.0, title_w + 4.0, font.line_height),
+                            title_label,
+                            Point::new(content_x + prefix_w, title_y),
+                            Rect::from_xywh(
+                                content_x + prefix_w,
+                                title_y,
+                                label_w + 4.0,
+                                font.line_height,
+                            ),
                             theme.chrome.settings_header_fg,
-                            font.font_size * 0.95,
-                        ).with_font_metrics(font)
+                            title_size,
+                        )
+                        .with_font_metrics(font)
                         .with_style(true, false, false),
                     );
 
-                    let key_label = format!("  ({})", item.key);
-                    scene.push_text(GlyphRun::new(
-                        key_label,
-                        Point::new(content_x + title_w + 4.0, cur_y + 6.0),
-                        row_rect,
-                        theme.editor_line_number,
-                        font.font_size * 0.85,
-                    ).with_font_metrics(font));
+                    // Gear ("More Actions...") on the hovered row or the one whose menu is open.
+                    let gear_open = self.open_gear_menu.as_deref() == Some(item.key.as_str());
+                    if gear_open || self.hovered_item.as_deref() == Some(item.key.as_str()) {
+                        let reset_w = (font.text_width("Reset") + 14.0).max(48.0);
+                        let right = if is_modified {
+                            row_rect.max_x() - reset_w - 14.0 - 4.0
+                        } else {
+                            row_rect.max_x() - 14.0
+                        };
+                        let gear_rect = Rect::from_xywh(right - 22.0, title_y - 2.0, 22.0, 22.0);
+                        if gear_open {
+                            crate::hover::push_toolbar_hover(scene, gear_rect, theme);
+                        }
+                        crate::hover::push_centered_codicon(
+                            scene,
+                            "$(gear)",
+                            gear_rect,
+                            16.0,
+                            theme.interactive.icon_foreground,
+                            font,
+                        );
+                        if let Some(clipped) = gear_rect.intersect(&list_rect) {
+                            targets.push(SettingsHitTarget::ItemGear {
+                                key: item.key.clone(),
+                                rect: clipped,
+                            });
+                        }
+                        if gear_open {
+                            gear_anchor = Some((item.key.clone(), is_modified, gear_rect));
+                        }
+                    }
 
                     // Booleans put the check box in front of the description, like VS Code.
+                    // Every setting keeps the same gap between its title and the next line.
                     let is_bool = matches!(item.value_type, SettingsValueType::Bool);
                     let box_size = crate::checkbox::checkbox_size(font);
                     let desc_x = if is_bool {
@@ -2343,21 +2483,22 @@ impl View for SettingsUiView {
                     } else {
                         content_x
                     };
+                    let desc_y = cur_y + ITEM_SECOND_LINE_Y;
                     scene.push_text(GlyphRun::new(
                         item.description.clone(),
-                        Point::new(desc_x, cur_y + 24.0),
+                        Point::new(desc_x, desc_y),
                         row_rect,
                         theme.sidebar_fg,
                         font.font_size * 0.85,
                     ).with_font_metrics(font));
 
-                    let ctrl_y = cur_y + 46.0;
+                    let ctrl_y = cur_y + ITEM_CONTROL_Y;
                     let ctrl_h = 24.0f32;
                     match &item.value_type {
                         SettingsValueType::Bool => {
                             let checked = item.current_value.as_bool().unwrap_or(false);
                             let desc_line_h = font.line_height * 0.85;
-                            let box_y = cur_y + 24.0 + (desc_line_h - box_size) * 0.5;
+                            let box_y = desc_y + (desc_line_h - box_size) * 0.5;
                             let box_rect = Rect::from_xywh(content_x, box_y, box_size, box_size);
                             crate::checkbox::push_checkbox(scene, box_rect, checked, theme, font);
                             // The description next to the box toggles it too.
@@ -2366,7 +2507,7 @@ impl View for SettingsUiView {
                                 .min((row_rect.max_x() - desc_x).max(0.0));
                             let hit_rect = Rect::from_xywh(
                                 content_x,
-                                box_y.min(cur_y + 24.0),
+                                box_y.min(desc_y),
                                 (desc_x - content_x) + desc_w,
                                 box_size.max(desc_line_h),
                             );
@@ -2378,42 +2519,72 @@ impl View for SettingsUiView {
                             }
                         }
                         SettingsValueType::Enum(opts) => {
+                            // A dropdown, like VS Code (its list opens on click).
                             let cur_str = item.current_value.as_str().unwrap_or("");
-                            let row_max_x = (list_rect.max_x() - 14.0).max(content_x);
-                            let (placements, _) = layout_enum_pills(
-                                opts, content_x, ctrl_y, row_max_x, ctrl_h, font,
+                            let opt_size = font.font_size * 0.85;
+                            let widest = opts
+                                .iter()
+                                .map(|o| font.text_width_sized(&format_enum_label(o), opt_size))
+                                .fold(0.0f32, f32::max);
+                            let max_w = (list_rect.max_x() - 14.0 - content_x).max(60.0);
+                            let box_w = (widest + 36.0).clamp(60.0_f32.min(max_w), max_w);
+                            let box_rect = Rect::from_xywh(content_x, ctrl_y, box_w, ctrl_h);
+                            let is_open =
+                                self.open_enum_dropdown.as_deref() == Some(item.key.as_str());
+                            scene.push_quad(
+                                Quad::new(box_rect)
+                                    .with_background(theme.chrome.dropdown_bg)
+                                    .with_border(
+                                        if is_open {
+                                            theme.activity_bar_active_border
+                                        } else {
+                                            theme.chrome.dropdown_border
+                                        },
+                                        1.0,
+                                    )
+                                    .with_corner_radius(2.0),
                             );
-                            for (opt, disp, opt_rect) in placements {
-                                let is_sel = cur_str == opt;
-                                let bg = if is_sel {
-                                    theme.list_active_selection_bg
-                                } else {
-                                    theme.chrome.dropdown_bg
-                                };
-                                scene.push_quad(
-                                    Quad::new(opt_rect)
-                                        .with_background(bg)
-                                        .with_border(theme.chrome.dropdown_border, 1.0)
-                                        .with_corner_radius(3.0),
-                                );
-                                scene.push_text(GlyphRun::new(
-                                    disp,
-                                    Point::new(opt_rect.min_x() + 7.0, opt_rect.min_y() + 4.0),
-                                    opt_rect,
-                                    if is_sel {
-                                        theme.tab_active_fg
-                                    } else {
-                                        theme.chrome.dropdown_fg
-                                    },
-                                    font.font_size * 0.85,
-                                ).with_font_metrics(font));
-                                if let Some(clipped_opt) = opt_rect.intersect(&list_rect) {
-                                    targets.push(SettingsHitTarget::EnumOption {
-                                        key: item.key.clone(),
-                                        value: opt,
-                                        rect: clipped_opt,
-                                    });
-                                }
+                            scene.push_text(
+                                GlyphRun::new(
+                                    format_enum_label(cur_str),
+                                    Point::new(
+                                        box_rect.min_x() + 8.0,
+                                        box_rect.min_y()
+                                            + (box_rect.height() - font.line_height) * 0.5,
+                                    ),
+                                    Rect::from_xywh(
+                                        box_rect.min_x() + 8.0,
+                                        box_rect.min_y(),
+                                        (box_rect.width() - 30.0).max(0.0),
+                                        box_rect.height(),
+                                    ),
+                                    theme.chrome.dropdown_fg,
+                                    opt_size,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            crate::hover::push_centered_codicon(
+                                scene,
+                                "$(chevron-down)",
+                                Rect::from_xywh(
+                                    box_rect.max_x() - 22.0,
+                                    box_rect.min_y(),
+                                    20.0,
+                                    box_rect.height(),
+                                ),
+                                14.0,
+                                theme.chrome.dropdown_fg,
+                                font,
+                            );
+                            if let Some(clipped) = box_rect.intersect(&list_rect) {
+                                targets.push(SettingsHitTarget::EnumDropdown {
+                                    key: item.key.clone(),
+                                    rect: clipped,
+                                });
+                            }
+                            if is_open {
+                                dropdown_anchor =
+                                    Some((item.key.clone(), opts.clone(), cur_str.to_string(), box_rect));
                             }
                         }
                         SettingsValueType::Color => {
@@ -2857,6 +3028,112 @@ impl View for SettingsUiView {
             }
         }
 
+        // Open enum list and gear menu draw over the rows; their entries hit-test first.
+        let mut overlay_targets = Vec::new();
+        if let Some((key, opts, cur, anchor)) = dropdown_anchor {
+            let row_h = 22.0f32;
+            let list_h = opts.len() as f32 * row_h + 2.0;
+            let below = anchor.max_y() + 1.0;
+            let y = if below + list_h <= list_rect.max_y() || anchor.min_y() - list_h < list_rect.min_y() {
+                below
+            } else {
+                anchor.min_y() - 1.0 - list_h
+            };
+            let popup = Rect::from_xywh(anchor.min_x(), y, anchor.width(), list_h);
+            scene.push_quad(
+                Quad::new(popup)
+                    .with_background(theme.chrome.dropdown_bg)
+                    .with_border(theme.activity_bar_active_border, 1.0),
+            );
+            for (i, opt) in opts.iter().enumerate() {
+                let r = Rect::from_xywh(
+                    popup.min_x() + 1.0,
+                    popup.min_y() + 1.0 + i as f32 * row_h,
+                    (popup.width() - 2.0).max(0.0),
+                    row_h,
+                );
+                if *opt == cur {
+                    scene.push_quad(Quad::new(r).with_background(theme.list_active_selection_bg));
+                }
+                scene.push_text(
+                    GlyphRun::new(
+                        format_enum_label(opt),
+                        Point::new(r.min_x() + 7.0, r.min_y() + (row_h - font.line_height) * 0.5),
+                        r,
+                        theme.chrome.dropdown_fg,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
+                if let Some(clipped) = r.intersect(&list_rect) {
+                    overlay_targets.push(SettingsHitTarget::EnumOption {
+                        key: key.clone(),
+                        value: opt.clone(),
+                        rect: clipped,
+                    });
+                }
+            }
+        }
+        if let Some((key, is_modified, anchor)) = gear_anchor {
+            let mut commands = Vec::new();
+            if is_modified {
+                commands.push(SettingsGearCommand::ResetSetting);
+            }
+            commands.push(SettingsGearCommand::CopySettingId);
+            commands.push(SettingsGearCommand::CopySettingAsJson);
+            let row_h = 24.0f32;
+            let menu_w = commands
+                .iter()
+                .map(|c| font.text_width_sized(c.label(), font.font_size * 0.9))
+                .fold(0.0f32, f32::max)
+                + 52.0;
+            let menu_h = commands.len() as f32 * row_h + 8.0;
+            let x = anchor
+                .min_x()
+                .min(list_rect.max_x() - menu_w - 2.0)
+                .max(list_rect.min_x());
+            let y = if anchor.max_y() + menu_h <= list_rect.max_y() {
+                anchor.max_y() + 2.0
+            } else {
+                (anchor.min_y() - menu_h - 2.0).max(list_rect.min_y())
+            };
+            let menu = Rect::from_xywh(x, y, menu_w, menu_h);
+            scene.push_quad(
+                Quad::new(menu)
+                    .with_background(theme.widgets.menu_bg)
+                    .with_border(theme.widgets.menu_border, 1.0)
+                    .with_corner_radius(5.0),
+            );
+            for (i, command) in commands.into_iter().enumerate() {
+                let r = Rect::from_xywh(
+                    menu.min_x() + 4.0,
+                    menu.min_y() + 4.0 + i as f32 * row_h,
+                    (menu.width() - 8.0).max(0.0),
+                    row_h,
+                );
+                scene.push_text(
+                    GlyphRun::new(
+                        command.label().to_string(),
+                        Point::new(r.min_x() + 22.0, r.min_y() + (row_h - font.line_height) * 0.5),
+                        r,
+                        theme.widgets.menu_fg,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
+                if let Some(clipped) = r.intersect(&list_rect) {
+                    overlay_targets.push(SettingsHitTarget::GearMenuItem {
+                        key: key.clone(),
+                        command,
+                        rect: clipped,
+                    });
+                }
+            }
+        }
+        overlay_targets.extend(targets);
+        let targets = overlay_targets;
+        *self.item_rows.write() = item_rows;
+
         theme.push_scrollbar(scene, list_rect, total_h, clamped_scroll);
         scene.pop_clip();
         *self.hit_targets.write() = targets;
@@ -2889,7 +3166,10 @@ impl View for SettingsUiView {
                         | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
                         | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
                         | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. }
-                        | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. } => r,
+                        | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. }
+                        | SettingsHitTarget::EnumDropdown { rect: r, .. }
+                        | SettingsHitTarget::ItemGear { rect: r, .. }
+                        | SettingsHitTarget::GearMenuItem { rect: r, .. } => r,
                     };
                     if rect.contains(mouse.position) {
                         matched_idx = Some(idx);
@@ -2908,6 +3188,10 @@ impl View for SettingsUiView {
                         self.commit_editing_buffer(&active_key);
                     }
                 }
+
+                // A click anywhere closes an open dropdown list or gear menu (after it acts).
+                let had_dropdown = self.open_enum_dropdown.take();
+                let had_gear = self.open_gear_menu.take();
 
                 let Some(idx) = matched_idx else {
                     self.focus = SettingsFocus::None;
@@ -2947,6 +3231,22 @@ impl View for SettingsUiView {
                             key.clone(),
                             value.clone(),
                         ));
+                    }
+                    SettingsHitTarget::EnumDropdown { key, .. } => {
+                        self.focus = SettingsFocus::None;
+                        if had_dropdown.as_deref() != Some(key.as_str()) {
+                            self.open_enum_dropdown = Some(key.clone());
+                        }
+                    }
+                    SettingsHitTarget::ItemGear { key, .. } => {
+                        self.focus = SettingsFocus::None;
+                        if had_gear.as_deref() != Some(key.as_str()) {
+                            self.open_gear_menu = Some(key.clone());
+                        }
+                    }
+                    SettingsHitTarget::GearMenuItem { key, command, .. } => {
+                        self.focus = SettingsFocus::None;
+                        self.run_gear_command(&key.clone(), *command);
                     }
                     SettingsHitTarget::TextInput { key, .. } => {
                         let initial = self
@@ -3019,6 +3319,28 @@ impl View for SettingsUiView {
                     }
                 }
                 EventResult::Consumed
+            }
+            InputEvent::KeyDown(key)
+                if key.key == KeyCode::Escape
+                    && (self.open_enum_dropdown.is_some() || self.open_gear_menu.is_some()) =>
+            {
+                self.open_enum_dropdown = None;
+                self.open_gear_menu = None;
+                EventResult::Consumed
+            }
+            InputEvent::MouseMove(mv) => {
+                let next = self
+                    .item_rows
+                    .read()
+                    .iter()
+                    .find(|(_, r)| r.contains(mv.position))
+                    .map(|(k, _)| k.clone());
+                if next != self.hovered_item {
+                    self.hovered_item = next;
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
             }
             InputEvent::KeyDown(key) => match self.focus.clone() {
                 SettingsFocus::Search => match key.key {
@@ -3612,6 +3934,26 @@ mod tests {
 
         let mut scene5 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene5);
+        // Enum settings are dropdowns: open the list first.
+        let side_bar_dropdown = view
+            .hit_targets
+            .read()
+            .iter()
+            .find_map(|t| match t {
+                SettingsHitTarget::EnumDropdown { key, rect } if key == "workbench.sideBar.location" => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(side_bar_dropdown.min_x() + 4.0, side_bar_dropdown.min_y() + 4.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        view.render(bounds, &theme, &font, &mut Scene::new());
         let right_enum_rect = view
             .hit_targets
             .read()
@@ -3970,7 +4312,10 @@ mod tests {
                     | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
                     | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
                     | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. }
-                    | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. } => {
+                    | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. }
+                    | SettingsHitTarget::EnumDropdown { rect: r, .. }
+                    | SettingsHitTarget::ItemGear { rect: r, .. }
+                    | SettingsHitTarget::GearMenuItem { rect: r, .. } => {
                         assert!(
                             r.min_x() >= list_rect.min_x() && r.max_x() <= list_rect.max_x(),
                             "target {:?} overflowed horizontally: list_rect={:?}",
@@ -3999,11 +4344,13 @@ mod tests {
         }
     }
 
+    /// Hand-test note P8: enum settings are dropdowns; their list stays inside narrow bounds.
     #[test]
-    fn test_settings_ui_narrow_bounds_wraps_enum_pills_within_bounds() {
+    fn test_settings_ui_enum_dropdown_opens_picks_and_closes_within_narrow_bounds() {
+        use rustcode_platform::keybindings::Modifiers;
         use rustcode_platform::render::MouseEvent;
 
-        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 200.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 260.0);
         let (_, list_rect) = compute_list_layout(bounds);
         let theme = WorkbenchThemeStyles::dark_default();
         let font = FontMetrics::default_monospace();
@@ -4011,59 +4358,64 @@ mod tests {
         let mut view = SettingsUiView::default();
         view.handle_action(SettingsUiAction::Open);
         view.handle_action(SettingsUiAction::SelectCategory("editor.cursor".into()));
+        let click = |view: &mut SettingsUiView, r: Rect| {
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(
+                    Point::new((r.min_x() + r.max_x()) * 0.5, (r.min_y() + r.max_y()) * 0.5),
+                    MouseButton::Left,
+                )),
+                bounds,
+            );
+        };
+        let enum_options = |view: &SettingsUiView| -> Vec<(String, Rect)> {
+            view.hit_targets
+                .read()
+                .iter()
+                .filter_map(|t| match t {
+                    SettingsHitTarget::EnumOption { key, value, rect }
+                        if key == "editor.cursorStyle" =>
+                    {
+                        Some((value.clone(), *rect))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-
-        let enum_targets: Vec<(String, Rect)> = view
+        // Closed: one dropdown box, no option buttons.
+        assert!(enum_options(&view).is_empty());
+        let dropdown = view
             .hit_targets
             .read()
             .iter()
-            .filter_map(|t| match t {
-                SettingsHitTarget::EnumOption { key, value, rect } if key == "editor.cursorStyle" => {
-                    Some((value.clone(), *rect))
+            .find_map(|t| match t {
+                SettingsHitTarget::EnumDropdown { key, rect } if key == "editor.cursorStyle" => {
+                    Some(*rect)
                 }
                 _ => None,
             })
-            .collect();
+            .expect("cursor style dropdown");
+        assert!(dropdown.max_x() <= bounds.max_x());
+        assert!(scene.contains_text("line"));
 
-        assert_eq!(enum_targets.len(), 6);
-        let mut distinct_y = Vec::new();
-        for (val, rect) in &enum_targets {
+        click(&mut view, dropdown);
+        assert_eq!(view.open_enum_dropdown.as_deref(), Some("editor.cursorStyle"));
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let options = enum_options(&view);
+        assert_eq!(options.len(), 6);
+        for (val, rect) in &options {
             assert!(
                 rect.min_x() >= list_rect.min_x() && rect.max_x() <= bounds.max_x(),
-                "enum pill '{}' overflowed narrow bounds: {:?}",
-                val,
-                rect
+                "option '{val}' overflowed: {rect:?}"
             );
-            assert!(
-                rect.min_y() >= list_rect.min_y() && rect.max_y() <= bounds.max_y(),
-                "enum pill '{}' overflowed vertically: {:?}",
-                val,
-                rect
-            );
-            if !distinct_y.iter().any(|&y: &f32| (y - rect.min_y()).abs() < 0.5) {
-                distinct_y.push(rect.min_y());
-            }
+            assert!(rect.min_y() >= list_rect.min_y() && rect.max_y() <= bounds.max_y());
         }
-        assert!(distinct_y.len() > 1, "expected enum pills to wrap across multiple rows");
-
-        // Clicking a wrapped pill ("block-outline" on row 3, and "line-thin" at clipped center) works accurately
-        let outline_rect = enum_targets
-            .iter()
-            .find(|(v, _)| v == "block-outline")
-            .unwrap()
-            .1;
-        view.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(
-                Point::new(
-                    (outline_rect.min_x() + outline_rect.max_x()) * 0.5,
-                    (outline_rect.min_y() + outline_rect.max_y()) * 0.5,
-                ),
-                MouseButton::Left,
-            )),
-            bounds,
-        );
+        let outline = options.iter().find(|(v, _)| v == "block-outline").unwrap().1;
+        click(&mut view, outline);
+        assert_eq!(view.open_enum_dropdown, None);
         assert_eq!(
             view.state
                 .all_items
@@ -4074,30 +4426,120 @@ mod tests {
             Value::String("block-outline".into())
         );
 
-        let line_thin_rect = enum_targets
-            .iter()
-            .find(|(v, _)| v == "line-thin")
-            .unwrap()
-            .1;
+        // Escape closes an open list without changing the value.
+        click(&mut view, dropdown);
+        assert!(view.open_enum_dropdown.is_some());
         view.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(
-                Point::new(
-                    (line_thin_rect.min_x() + line_thin_rect.max_x()) * 0.5,
-                    (line_thin_rect.min_y() + line_thin_rect.max_y()) * 0.5,
-                ),
-                MouseButton::Left,
-            )),
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
             bounds,
         );
+        assert_eq!(view.open_enum_dropdown, None);
+    }
+
+    /// Hand-test note P8: titles read `Editor: Font Size`; the raw ID moved to the gear menu.
+    #[test]
+    fn test_settings_ui_titles_and_gear_menu_copy_setting_id() {
+        use rustcode_platform::render::{MouseEvent, MouseMoveEvent};
+
         assert_eq!(
-            view.state
-                .all_items
-                .iter()
-                .find(|i| i.key == "editor.cursorStyle")
-                .unwrap()
-                .current_value,
-            Value::String("line-thin".into())
+            setting_display_title("editor.fontSize", "Font Size"),
+            ("Editor: ".to_string(), "Font Size".to_string())
         );
+        assert_eq!(
+            setting_display_title("editor.minimap.enabled", "enabled"),
+            ("Editor › Minimap: ".to_string(), "Enabled".to_string())
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut view = SettingsUiView::default();
+        view.handle_action(SettingsUiAction::Open);
+        view.handle_action(SettingsUiAction::Search("editor.fontSize".into()));
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Editor: "));
+        assert!(scene.contains_text("Font Size"));
+        assert!(!scene.contains_text("(editor.fontSize)"));
+
+        // Hovering the row shows its gear; the gear menu copies the setting ID.
+        let row = view.item_rows.read()[0].1;
+        let moved = view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(row.min_x() + 50.0, row.min_y() + 10.0),
+            }),
+            bounds,
+        );
+        assert_eq!(moved, EventResult::Consumed);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let gear = view
+            .hit_targets
+            .read()
+            .iter()
+            .find_map(|t| match t {
+                SettingsHitTarget::ItemGear { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("gear on hovered row");
+        let gear_icon = rustcode_platform::render::codicon("gear").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == gear_icon));
+        let press = |view: &mut SettingsUiView, r: Rect| {
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(
+                    Point::new(r.min_x() + 4.0, r.min_y() + 4.0),
+                    MouseButton::Left,
+                )),
+                bounds,
+            );
+        };
+        press(&mut view, gear);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Copy Setting ID"));
+        let copy = view
+            .hit_targets
+            .read()
+            .iter()
+            .find_map(|t| match t {
+                SettingsHitTarget::GearMenuItem {
+                    command: SettingsGearCommand::CopySettingId,
+                    rect,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("Copy Setting ID entry");
+        press(&mut view, copy);
+        assert_eq!(view.pending_clipboard_text.as_deref(), Some("editor.fontSize"));
+        assert_eq!(view.open_gear_menu, None);
+    }
+
+    /// Hand-test note P8: check box settings keep the same gap under their title as others.
+    #[test]
+    fn test_settings_ui_bool_rows_use_the_same_title_gap() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut view = SettingsUiView::default();
+        view.handle_action(SettingsUiAction::Open);
+        view.handle_action(SettingsUiAction::Search("minimap".into()));
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let row = view.item_rows.read()[0].1;
+        let toggle = view
+            .hit_targets
+            .read()
+            .iter()
+            .find_map(|t| match t {
+                SettingsHitTarget::ToggleBool { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("check box");
+        let title_bottom = row.min_y() + ITEM_TITLE_Y + font.line_height;
+        assert!(toggle.min_y() >= title_bottom, "check box touches its title");
+        // No large empty band under the check box line.
+        assert!(row.max_y() - toggle.max_y() <= 20.0);
     }
 
     #[test]
@@ -4112,10 +4554,18 @@ mod tests {
         view.handle_action(SettingsUiAction::Open);
 
         // Initial render populates last_content_height for all items
-        let total_items = view.state.all_items.len() as f32;
+        let (_, list_rect) = compute_list_layout(bounds);
+        let height_of = |view: &SettingsUiView| -> f32 {
+            view.state
+                .get_filtered()
+                .iter()
+                .map(|i| view.item_height_for(i, list_rect.width(), &font))
+                .sum()
+        };
+        let expected_total = height_of(&view);
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert_eq!(*view.last_content_height.read(), total_items * 80.0);
+        assert_eq!(*view.last_content_height.read(), expected_total);
 
         // Filter down to 1 item and scroll BEFORE calling render() again
         view.handle_action(SettingsUiAction::Search("minimap".into()));
@@ -4131,12 +4581,12 @@ mod tests {
         // Also verify SelectCategory("editor") clamps to editor item count before render()
         view.handle_action(SettingsUiAction::Search(String::new()));
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
-        let editor_count = view.state.get_filtered().len() as f32;
+        let editor_h = height_of(&view);
         view.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(500.0, 300.0), 0.0, -10000.0)),
             bounds,
         );
-        assert_eq!(view.scroll_top, editor_count * 80.0 - 660.0);
+        assert_eq!(view.scroll_top, editor_h - 660.0);
     }
 
     #[test]

@@ -9758,6 +9758,12 @@ impl WorkbenchWindow {
         if let Some(prob_act) = self.view.problems_panel.last_action.take() {
             self.handle_problems_action(prob_act);
         }
+        // Settings gear menu: Copy Setting ID / Copy Setting as JSON.
+        for settings_view in self.view.editor_area.settings_views.values_mut() {
+            if let Some(text) = settings_view.pending_clipboard_text.take() {
+                let _ = self.clipboard_backend.write_text(&text);
+            }
+        }
         if let Some(ext_act) = self.view.explorer.last_extended_action.take() {
             self.handle_explorer_extended_action(ext_act);
         }

@@ -436,6 +436,9 @@ impl EditorGroup {
     }
 }
 
+/// URI of the Settings editor tab.
+pub const SETTINGS_EDITOR_URI: &str = "rustcode://settings";
+
 /// Width of the invisible drag area over the line between split editor groups.
 pub const SASH_THICKNESS: f32 = 4.0;
 /// Width of the `editorGroup.border` line that separates split editor groups.
@@ -3854,12 +3857,14 @@ impl EditorAreaView {
     pub fn breadcrumbs_rect_for_group(&self, group_id: usize, bounds: Rect) -> Option<Rect> {
         let font = self.last_ui_font.read().clone();
         let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
-        // VS Code shows no breadcrumbs above the extension page.
+        // VS Code shows no breadcrumbs above the extension page or the Settings editor.
         let has_active_tab = self
             .model
             .group_by_id(group_id)
             .and_then(|g| g.active_tab())
-            .is_some_and(|t| !t.uri.starts_with("extension-detail:"));
+            .is_some_and(|t| {
+                !t.uri.starts_with("extension-detail:") && t.uri != SETTINGS_EDITOR_URI
+            });
         if !bounds.is_finite_positive()
             || !(bounds.min_y() + tab_bar_h).is_finite()
             || !self.breadcrumbs_enabled
@@ -6590,14 +6595,32 @@ impl EditorAreaView {
                     tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact;
                 let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
                 let icon_x = tab_rect.min_x() + if compact_pinned { 6.0 } else { 10.0 };
-                let icon_w = self.file_icons.push(
-                    scene,
-                    &tab.title,
-                    Point::new(icon_x, title_y),
-                    font.line_height,
-                    font.font_size,
-                    fg_color,
-                );
+                let icon_w = if tab.uri == SETTINGS_EDITOR_URI {
+                    // VS Code's `settings-editor-label-icon` in the file icon's 16 px box.
+                    crate::hover::push_centered_codicon(
+                        scene,
+                        "$(settings)",
+                        Rect::from_xywh(
+                            icon_x,
+                            tab_rect.min_y(),
+                            rustcode_platform::render::FILE_ICON_BOX,
+                            tab_rect.height(),
+                        ),
+                        16.0,
+                        fg_color,
+                        font,
+                    );
+                    rustcode_platform::render::FILE_ICON_ADVANCE
+                } else {
+                    self.file_icons.push(
+                        scene,
+                        &tab.title,
+                        Point::new(icon_x, title_y),
+                        font.line_height,
+                        font.font_size,
+                        fg_color,
+                    )
+                };
                 if !compact_pinned {
                     let title_x = icon_x + icon_w;
                     let content_right = (close_x - 4.0).max(title_x);
@@ -8697,6 +8720,21 @@ mod tests {
         assert!(view.update_editor_pointer(Some(Point::new(50.0, 10.0)), bounds));
         assert_eq!(view.hovered_tab_bar, Some(0));
         assert!(thumb_drawn(&view));
+    }
+
+    /// Hand-test note P8: the Settings tab shows the settings codicon and has no breadcrumbs.
+    #[test]
+    fn settings_tab_has_settings_icon_and_no_breadcrumbs() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        view.model.groups[0].open_tab(SETTINGS_EDITOR_URI, "Settings", false);
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        assert!(view.breadcrumbs_rect_for_group(0, bounds).is_none());
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let icon = rustcode_platform::render::codicon("settings").unwrap().to_string();
+        assert!(scene.glyph_runs().iter().any(|r| r.text == icon && r.origin.y < 35.0));
     }
 
     /// Hand-test note P4: split groups get no outline; the active tab marks the active group.

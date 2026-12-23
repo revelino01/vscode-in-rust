@@ -923,7 +923,7 @@ pub fn setting_display_title(key: &str, title: &str) -> (String, String) {
 /// `fontSize` -> `Font Size`; text that already has spaces keeps its words, capitalised.
 fn wordify(s: &str) -> String {
     let mut words: Vec<String> = Vec::new();
-    for chunk in s.split(|c: char| c == ' ' || c == '_') {
+    for chunk in s.split([' ', '_']) {
         let mut cur = String::new();
         let mut prev_lower = false;
         for ch in chunk.chars() {

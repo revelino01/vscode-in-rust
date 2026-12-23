@@ -4123,6 +4123,7 @@ impl ScmView {
         h + 12.0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_file_row(
         &self,
         row_rect: Rect,
@@ -5763,8 +5764,7 @@ mod tests {
         let plus = hovered
             .glyph_runs()
             .into_iter()
-            .filter(|r| r.text == add)
-            .last()
+            .rfind(|r| r.text == add)
             .cloned()
             .expect("row +");
         let letter = hovered

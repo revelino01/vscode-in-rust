@@ -11,6 +11,7 @@ use rustcode_protocols::dap::{
     Capabilities, DapClient, DapError, DataBreakpoint, DataBreakpointAccessType,
     ExceptionBreakpointsFilter, ExceptionFilterOptions, FunctionBreakpoint, SourceBreakpoint,
 };
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +587,149 @@ impl BreakpointsSectionState {
 
     pub fn cancel_condition_edit(&mut self) {
         self.condition_editor = None;
+    }
+
+    /// What VS Code keeps per workspace (`debug.breakpoint`, `debug.functionbreakpoint`,
+    /// `debug.exceptionbreakpoint`, `debug.breakpointactivated`), as one JSON value.
+    ///
+    /// `legacy` (`DebugSessionState::breakpoints`) says which line breakpoints exist (the
+    /// editor gutter only updates that map); this state adds their enabled flag, condition,
+    /// hit count and log message.
+    pub fn persisted_snapshot(&self, legacy: &HashMap<String, Vec<SourceBreakpoint>>) -> Value {
+        let mut paths: Vec<&String> = legacy.keys().collect();
+        paths.sort();
+        let mut source = Vec::new();
+        for path in paths {
+            if path.starts_with("untitled:") {
+                continue;
+            }
+            for sbp in &legacy[path] {
+                let managed = self.source_breakpoints.iter().find(|b| {
+                    b.path == *path && b.line == sbp.line && b.column == sbp.column
+                });
+                let pick = |from_state: Option<&Option<String>>, from_map: &Option<String>| {
+                    from_state
+                        .and_then(|v| v.clone())
+                        .or_else(|| from_map.clone())
+                };
+                source.push(json!({
+                    "path": path,
+                    "line": sbp.line,
+                    "column": sbp.column,
+                    "enabled": managed.is_none_or(|m| m.enabled),
+                    "condition": pick(managed.map(|m| &m.condition), &sbp.condition),
+                    "hitCondition": pick(managed.map(|m| &m.hit_condition), &sbp.hit_condition),
+                    "logMessage": pick(managed.map(|m| &m.log_message), &sbp.log_message),
+                }));
+            }
+        }
+        let function: Vec<Value> = self
+            .function_breakpoints
+            .iter()
+            .map(|b| {
+                json!({
+                    "name": b.name,
+                    "enabled": b.enabled,
+                    "condition": b.condition,
+                    "hitCondition": b.hit_condition,
+                })
+            })
+            .collect();
+        let exceptions: Vec<Value> = self
+            .exception_filters
+            .iter()
+            .filter(|f| f.enabled)
+            .map(|f| json!({ "filter": f.filter, "condition": f.condition }))
+            .collect();
+        json!({
+            "source": source,
+            "function": function,
+            "exceptions": exceptions,
+            "activated": self.global_enabled,
+        })
+    }
+
+    /// Replace all line and function breakpoints with a [`Self::persisted_snapshot`], and
+    /// return the matching `DebugSessionState::breakpoints` map.
+    pub fn restore_persisted(&mut self, snapshot: &Value) -> HashMap<String, Vec<SourceBreakpoint>> {
+        let text = |v: &Value, k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        for bp in std::mem::take(&mut self.source_breakpoints) {
+            self.dirty_source_paths.insert(bp.path);
+        }
+        self.function_breakpoints.clear();
+        self.function_bps_dirty_or_synced = true;
+        let mut legacy: HashMap<String, Vec<SourceBreakpoint>> = HashMap::new();
+        for item in snapshot
+            .get("source")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(path), Some(line)) = (
+                item.get("path").and_then(Value::as_str),
+                item.get("line").and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            let line = line as u32;
+            let column = item.get("column").and_then(Value::as_u64).map(|c| c as u32);
+            let sbp = SourceBreakpoint {
+                line,
+                column,
+                condition: text(item, "condition"),
+                hit_condition: text(item, "hitCondition"),
+                log_message: text(item, "logMessage"),
+            };
+            let id = self.add_source_breakpoint(path, line, column);
+            if let Some(m) = self.source_breakpoints.iter_mut().find(|b| b.id == id) {
+                m.enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                m.condition = sbp.condition.clone();
+                m.hit_condition = sbp.hit_condition.clone();
+                m.log_message = sbp.log_message.clone();
+            }
+            let list = legacy.entry(path.to_string()).or_default();
+            if !list.iter().any(|b| b.line == line && b.column == column) {
+                list.push(sbp);
+            }
+        }
+        for item in snapshot
+            .get("function")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(id) = self.add_function_breakpoint(name) {
+                if let Some(b) = self.function_breakpoints.iter_mut().find(|b| b.id == id) {
+                    b.enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    b.condition = text(item, "condition");
+                    b.hit_condition = text(item, "hitCondition");
+                }
+            }
+        }
+        if let Some(enabled) = snapshot.get("exceptions").and_then(Value::as_array) {
+            for f in &mut self.exception_filters {
+                let saved = enabled
+                    .iter()
+                    .find(|e| e.get("filter").and_then(Value::as_str) == Some(f.filter.as_str()));
+                f.enabled = saved.is_some();
+                if let Some(saved) = saved {
+                    f.condition = text(saved, "condition");
+                }
+            }
+        }
+        self.global_enabled = snapshot
+            .get("activated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        legacy
     }
 
     /// Synchronize legacy `DebugSessionState::breakpoints` map into `source_breakpoints`

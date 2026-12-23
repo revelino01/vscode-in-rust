@@ -230,6 +230,7 @@ struct PendingDapSnapshot {
 }
 
 mod close_editors;
+mod breakpoint_store;
 mod commands;
 mod debug_setup;
 mod git_jobs;
@@ -313,6 +314,8 @@ pub struct WorkbenchWindow {
     /// Configuration chosen in `Select debugger` (F5 with no launch.json entry); started once
     /// instead of a launch.json entry and not written to disk.
     pub pending_dynamic_debug_config: Option<rustcode_protocols::dap::LaunchConfiguration>,
+    /// Workspace storage key and last saved breakpoints snapshot (`breakpoint_store`).
+    persisted_breakpoints: Option<(String, serde_json::Value)>,
     /// Accessibility mode toggled by `editor.action.toggleTabFocusMode` (`Ctrl+M`).
     pub tab_focus_mode: bool,
     /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
@@ -802,6 +805,7 @@ impl WorkbenchWindow {
             pending_debug_start: false,
             pending_debug_no_debug: false,
             pending_dynamic_debug_config: None,
+            persisted_breakpoints: None,
             tab_focus_mode: false,
             last_edit_location: None,
             editor_picker_quick_navigate: false,
@@ -5762,6 +5766,7 @@ impl WorkbenchWindow {
         self.sync_configuration();
         self.sync_focus_context_keys();
         self.sync_git_blame_and_timeline();
+        self.sync_persisted_breakpoints();
         if self.is_workspace_trusted() {
             self.run_folder_open_tasks();
         }
@@ -9153,6 +9158,7 @@ impl WorkbenchWindow {
         let result = self.route_event(event, bounds);
         if !matches!(event, InputEvent::MouseMove(_)) {
             self.observe_navigation();
+            self.sync_persisted_breakpoints();
         }
         // Only the kind of input: key events would otherwise spell out what was typed.
         let kind = match event {

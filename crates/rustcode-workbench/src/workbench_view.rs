@@ -4452,8 +4452,7 @@ impl View for WorkbenchView {
         // 7. Command Palette modal overlay
         if self.is_command_palette_open {
             if let Some(palette) = &self.command_palette {
-                // Dim backdrop
-                scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
+                // No backdrop: VS Code's quick input floats over the undimmed window.
                 palette.render(regions.command_palette, theme, ui_font, scene);
             }
         }

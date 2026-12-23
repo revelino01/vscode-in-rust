@@ -167,6 +167,31 @@ impl LspClientManager {
         self.failed_languages.write().remove(language_id);
     }
 
+    /// Remembers that `language_id`'s server can't start, so later opens don't try again.
+    pub fn record_failure(&self, language_id: &str, reason: impl Into<String>) {
+        self.failed_languages
+            .write()
+            .insert(language_id.to_string(), reason.into());
+    }
+
+    /// True when `language_id`'s server is a program name found nowhere on this machine (the
+    /// workspace's node_modules, the managed server folders, PATH or the usual toolchain
+    /// folders). False with a custom launcher or a configured path, which aren't looked up.
+    pub fn server_binary_missing(&self, language_id: &str, workspace_root: &Path) -> bool {
+        if self.has_custom_launcher() {
+            return false;
+        }
+        let Some(config) = self.get_config(language_id) else {
+            return false;
+        };
+        let command = config.command.as_str();
+        if command.is_empty() || command.contains('/') || command.contains('\\') {
+            return false;
+        }
+        let dirs = self.managed_server_dirs.read().clone();
+        resolve_server_binary(command, Some(workspace_root), &dirs).is_none()
+    }
+
     /// Ensures a language server is running for `lang_id` in `workspace_root`,
     /// spawning and handshaking on first open if configured.
     ///
@@ -1110,6 +1135,34 @@ mod tests {
             "{reason}"
         );
         assert!(!reason.contains("not running"), "{reason}");
+    }
+
+    #[test]
+    fn server_binary_missing_only_for_program_names_found_nowhere() {
+        let manager = LspClientManager::new();
+        manager.register_config(LspServerConfig::new(
+            "css",
+            "rustcode-test-missing-css-server",
+            vec!["--stdio".to_string()],
+            vec![':'],
+        ));
+        manager.register_config(LspServerConfig::new(
+            "json",
+            "./bin/json-server",
+            Vec::new(),
+            vec![':'],
+        ));
+        let root = std::env::temp_dir();
+        assert!(manager.server_binary_missing("css", &root));
+        // A configured path isn't looked up; starting it reports its own error.
+        assert!(!manager.server_binary_missing("json", &root));
+        assert!(!manager.server_binary_missing("unconfigured", &root));
+
+        manager.record_failure("css", "not installed");
+        assert_eq!(
+            manager.get_failure_reason("css").as_deref(),
+            Some("not installed")
+        );
     }
 
     #[tokio::test]

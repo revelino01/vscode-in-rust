@@ -2492,90 +2492,312 @@ const JS_GLOBAL_MEMBERS: &[(&str, &[&str])] = &[
     ("window", &["addEventListener", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "location", "localStorage", "fetch", "innerWidth", "innerHeight"]),
 ];
 
-/// The identifier before `.` when the cursor is completing a member (`obj.` or `obj.pa`).
-fn js_member_access_object(line_before: &str) -> Option<&str> {
-    let trimmed = line_before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
-    let before_dot = trimmed.strip_suffix('.')?;
-    let start = before_dot
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .map_or(0, |i| i + 1);
-    let name = &before_dot[start..];
-    // `a.b.` and calls like `f().` aren't resolved here.
-    if name.is_empty() || before_dot[..start].ends_with('.') {
-        return Some("");
-    }
-    Some(name)
+/// Members of every array value (`Array.prototype`), as TypeScript lists them.
+const JS_ARRAY_MEMBERS: &[&str] = &[
+    "at",
+    "concat",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "length",
+    "map",
+    "pop",
+    "push",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "toLocaleString",
+    "toString",
+    "unshift",
+    "values",
+];
+
+/// Members of every string value (`String.prototype`), as TypeScript lists them.
+const JS_STRING_MEMBERS: &[&str] = &[
+    "at",
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "concat",
+    "endsWith",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "length",
+    "localeCompare",
+    "match",
+    "matchAll",
+    "normalize",
+    "padEnd",
+    "padStart",
+    "repeat",
+    "replace",
+    "replaceAll",
+    "search",
+    "slice",
+    "split",
+    "startsWith",
+    "substring",
+    "toLocaleLowerCase",
+    "toLocaleUpperCase",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "valueOf",
+];
+
+/// What stands before the `.` of a member access being completed.
+#[derive(Debug, PartialEq)]
+enum JsReceiver<'a> {
+    /// A plain identifier: `obj.`
+    Name(&'a str),
+    /// An array literal: `[1, 2].`
+    ArrayLiteral,
+    /// A string or template literal: `"a".`
+    StringLiteral,
+    /// Anything not resolved here (`a.b.`, `f().`, `1.`).
+    Unknown,
 }
 
-/// Top-level keys of `const|let|var name = { ... }` in `text`, in source order.
-fn js_object_literal_keys(text: &str, name: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    for kw in ["const ", "let ", "var "] {
-        let needle = format!("{kw}{name}");
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(&needle) {
-            let at = from + rel + needle.len();
-            from = at;
-            let rest = text[at..].trim_start();
-            let Some(rest) = rest.strip_prefix('=') else {
-                continue;
-            };
-            let Some(body) = rest.trim_start().strip_prefix('{') else {
-                continue;
-            };
-            let mut depth = 1usize;
-            let mut token = String::new();
-            let mut in_str: Option<char> = None;
-            let mut in_value = false;
-            for c in body.chars() {
-                if let Some(q) = in_str {
-                    if c == q {
-                        in_str = None;
-                    } else if depth == 1 {
-                        token.push(c);
-                    }
-                    continue;
-                }
-                match c {
-                    '"' | '\'' | '`' => in_str = Some(c),
-                    '{' | '[' | '(' => depth += 1,
-                    '}' | ']' | ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    ':' if depth == 1 && !in_value => {
-                        let key = token.trim().to_string();
-                        if !key.is_empty() && !keys.contains(&key) {
-                            keys.push(key);
-                        }
-                        token.clear();
-                        in_value = true;
-                    }
-                    ',' if depth == 1 => {
-                        // Shorthand `{ a, b }`.
-                        let key = token.trim().to_string();
-                        let was_value = std::mem::take(&mut in_value);
-                        if !was_value
-                            && !key.is_empty()
-                            && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                            && !keys.contains(&key)
-                        {
-                            keys.push(key);
-                        }
-                        token.clear();
-                    }
-                    _ if depth == 1 => token.push(c),
-                    _ => {}
+/// The type of a value, read from how it is written.
+#[derive(Debug, PartialEq)]
+enum JsValueShape {
+    /// An object literal, with its top-level keys in source order.
+    Object(Vec<String>),
+    Array,
+    String,
+}
+
+fn is_js_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The receiver of the member access the cursor is completing (`obj.` or `obj.pa`), or `None`
+/// when the cursor isn't after a `.`.
+fn js_member_receiver(line_before: &str) -> Option<JsReceiver<'_>> {
+    let trimmed = line_before.trim_end_matches(is_js_ident_char);
+    let before_dot = trimmed.strip_suffix('.')?;
+    let before_dot_trim = before_dot.trim_end();
+    match before_dot_trim.chars().last() {
+        Some(']') => {
+            // `[...]` is an array literal unless it indexes something (`a[0].`, `f()[0].`).
+            let open = matching_open_bracket(before_dot_trim)?;
+            let lead = before_dot_trim[..open].trim_end();
+            let indexes = lead.chars().last().is_some_and(|c| {
+                is_js_ident_char(c) || matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
+            });
+            let keyword_before = lead
+                .rsplit(|c: char| !is_js_ident_char(c))
+                .next()
+                .is_some_and(|w| {
+                    matches!(
+                        w,
+                        "return" | "typeof" | "in" | "of" | "case" | "yield" | "await"
+                    )
+                });
+            return Some(if indexes && !keyword_before {
+                JsReceiver::Unknown
+            } else {
+                JsReceiver::ArrayLiteral
+            });
+        }
+        Some('"' | '\'' | '`') => return Some(JsReceiver::StringLiteral),
+        _ => {}
+    }
+    let start = before_dot
+        .rfind(|c: char| !is_js_ident_char(c))
+        .map_or(0, |i| i + 1);
+    let name = &before_dot[start..];
+    // `a.b.`, calls like `f().` and numbers like `1.` aren't resolved here.
+    if name.is_empty()
+        || before_dot[..start].ends_with('.')
+        || name.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return Some(JsReceiver::Unknown);
+    }
+    Some(JsReceiver::Name(name))
+}
+
+/// Byte index of the `[` that the `]` ending `s` closes, skipping nested brackets and strings.
+fn matching_open_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = chars.len();
+    while i > 0 {
+        i -= 1;
+        let (at, c) = chars[i];
+        if let Some(q) = in_str {
+            let escaped = i > 0 && chars[i - 1].1 == '\\';
+            if c == q && !escaped {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => in_str = Some(c),
+            ']' | ')' | '}' => depth += 1,
+            '[' | '(' | '{' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return (c == '[').then_some(at);
                 }
             }
-            if !keys.is_empty() {
-                return keys;
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The shape of the value that `init` (the text after `=`) starts with: only the outer value
+/// counts, so `{ three: [1, 2] }` is an object and `[{ a: 1 }]` is an array.
+fn js_value_shape(init: &str) -> Option<JsValueShape> {
+    let init = init.trim_start();
+    match init.chars().next()? {
+        '{' => {
+            let keys = js_object_literal_body_keys(&init[1..]);
+            Some(JsValueShape::Object(keys))
+        }
+        '[' => Some(JsValueShape::Array),
+        '"' | '\'' | '`' => Some(JsValueShape::String),
+        _ => None,
+    }
+}
+
+/// Top-level keys of an object literal, given the text after its `{`, in source order.
+fn js_object_literal_body_keys(body: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut depth = 1usize;
+    let mut token = String::new();
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    let mut in_value = false;
+    let push_key = |keys: &mut Vec<String>, key: &str| {
+        let key = key.trim();
+        if !key.is_empty() && !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    };
+    for c in body.chars() {
+        if let Some(q) = in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+                continue;
+            } else if c == q {
+                in_str = None;
+                continue;
+            }
+            if depth == 1 && !in_value {
+                token.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => in_str = Some(c),
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            ':' if depth == 1 && !in_value => {
+                push_key(&mut keys, &token);
+                token.clear();
+                in_value = true;
+            }
+            ',' if depth == 1 => {
+                // Shorthand `{ a, b }`.
+                let was_value = std::mem::take(&mut in_value);
+                let key = token.trim();
+                if !was_value && key.chars().all(is_js_ident_char) {
+                    push_key(&mut keys, key);
+                }
+                token.clear();
+            }
+            _ if depth == 1 && !in_value => token.push(c),
+            _ => {}
+        }
+    }
+    // A last shorthand entry without a trailing comma: `{ a, b }`.
+    let key = token.trim();
+    if !in_value && !key.is_empty() && key.chars().all(is_js_ident_char) {
+        push_key(&mut keys, key);
+    }
+    keys
+}
+
+/// The shape of the value bound by `const|let|var name = ...` in `text` (the last such
+/// declaration wins, as the nearest one before the cursor usually does).
+fn js_declared_value_shape(text: &str, name: &str) -> Option<JsValueShape> {
+    let mut found = None;
+    for kw in ["const", "let", "var"] {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(kw) {
+            let kw_at = from + rel;
+            from = kw_at + kw.len();
+            let starts_word = text[..kw_at]
+                .chars()
+                .last()
+                .is_none_or(|c| !is_js_ident_char(c));
+            if !starts_word {
+                continue;
+            }
+            let rest = &text[kw_at + kw.len()..];
+            let after_kw = rest.trim_start();
+            if after_kw.len() == rest.len() {
+                continue; // `constant`, not `const `
+            }
+            let Some(after_name) = after_kw.strip_prefix(name) else {
+                continue;
+            };
+            if after_name.chars().next().is_some_and(is_js_ident_char) {
+                continue; // `const objective` is not `obj`
+            }
+            let mut after_name = after_name.trim_start();
+            if let Some(typed) = after_name.strip_prefix(':') {
+                // `const obj: Shape = ...`: skip the type annotation.
+                after_name = typed.find('=').map_or("", |i| &typed[i..]);
+            }
+            let Some(init) = after_name.strip_prefix('=') else {
+                continue;
+            };
+            if init.starts_with(['=', '>']) {
+                continue;
+            }
+            if let Some(shape) = js_value_shape(init) {
+                found = Some((kw_at, shape));
             }
         }
     }
-    keys
+    found
+        .into_iter()
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, shape)| shape)
 }
 
 fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
@@ -2586,20 +2808,52 @@ fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspC
     // L1: wrong suggestions are worse than none).
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let cut = line.floor_char_boundary_compat((position.character as usize).min(line.len()));
-    if let Some(object) = js_member_access_object(&line[..cut]) {
-        if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| *g == object) {
-            for &m in *members {
-                let kind = if m.chars().next().is_some_and(char::is_uppercase) {
-                    CompletionItemKind::Constant
+    if let Some(receiver) = js_member_receiver(&line[..cut]) {
+        // Only the text before the cursor declares what the receiver is.
+        let before: String = text
+            .lines()
+            .take(position.line as usize)
+            .chain(std::iter::once(&line[..cut]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shape = match receiver {
+            JsReceiver::ArrayLiteral => Some(JsValueShape::Array),
+            JsReceiver::StringLiteral => Some(JsValueShape::String),
+            JsReceiver::Unknown => None,
+            JsReceiver::Name(name) => js_declared_value_shape(&before, name),
+        };
+        if let (None, JsReceiver::Name(name)) = (&shape, &receiver) {
+            if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| g == name) {
+                for &m in *members {
+                    let kind = if m.chars().next().is_some_and(char::is_uppercase) {
+                        CompletionItemKind::Constant
+                    } else {
+                        CompletionItemKind::Method
+                    };
+                    items.push(LspCompletionItem::new(m).with_kind(kind));
+                }
+                return items;
+            }
+        }
+        let methods = |members: &[&str], items: &mut Vec<LspCompletionItem>| {
+            for &m in members {
+                let kind = if m == "length" {
+                    CompletionItemKind::Property
                 } else {
                     CompletionItemKind::Method
                 };
                 items.push(LspCompletionItem::new(m).with_kind(kind));
             }
-        } else if !object.is_empty() {
-            for key in js_object_literal_keys(text, object) {
-                items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+        };
+        match shape {
+            Some(JsValueShape::Object(keys)) => {
+                for key in keys {
+                    items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+                }
             }
+            Some(JsValueShape::Array) => methods(JS_ARRAY_MEMBERS, &mut items),
+            Some(JsValueShape::String) => methods(JS_STRING_MEMBERS, &mut items),
+            None => {}
         }
         return items;
     }
@@ -2932,5 +3186,34 @@ mod js_completion_tests {
         assert!(labels("a.b.", 0, 4).is_empty());
         // Outside member access, globals and local symbols are still offered.
         assert!(labels("function add() {}\nad", 1, 2).contains(&"add".to_string()));
+    }
+
+    /// Hand-test note N3: only the outer value decides the members, whatever it nests.
+    #[test]
+    fn js_member_completion_uses_the_outer_value_type() {
+        let src = "const obj = {one:1,two:2,three:[1,2,3]};\nobj.";
+        assert_eq!(labels(src, 1, 4), vec!["one", "two", "three"]);
+        let nested = "const o = { a: [1, [2]], b: { c: [3] }, 'd': \"x]}\", e };\no.";
+        assert_eq!(labels(nested, 1, 2), vec!["a", "b", "d", "e"]);
+
+        let arr = labels("const list = [{ a: 1 }, { b: 2 }];\nlist.", 1, 5);
+        assert!(arr.contains(&"filter".to_string()) && arr.contains(&"length".to_string()));
+        assert!(!arr.contains(&"a".to_string()));
+        assert!(labels("[1, [2, 3]].", 0, 12).contains(&"map".to_string()));
+
+        let text = labels("let s = 'it\\'s';\ns.", 1, 2);
+        assert!(text.contains(&"toUpperCase".to_string()));
+        assert!(!text.contains(&"push".to_string()));
+        assert!(labels("\"abc\".", 0, 6).contains(&"split".to_string()));
+
+        // `const objective` doesn't declare `obj`; the nearest declaration before the cursor wins.
+        let shadow = "const objective = [1];\nlet obj = { k: 1 };\nobj.";
+        assert_eq!(labels(shadow, 2, 4), vec!["k"]);
+        let typed = "const obj: Record<string, number> = { x: 1 };\nobj.";
+        assert_eq!(labels(typed, 1, 4), vec!["x"]);
+        // Indexing, calls and numbers aren't guessed.
+        assert!(labels("const a = [[1]];\na[0].", 1, 5).is_empty());
+        assert!(labels("f().", 0, 4).is_empty());
+        assert!(labels("1.", 0, 2).is_empty());
     }
 }

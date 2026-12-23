@@ -13858,63 +13858,9 @@ pub fn get_builtin_completions(
                         .with_insert_text("contains(&$0)"),
                 );
             }
-            "javascript" | "typescript" => {
-                for (name, detail, doc) in [
-                    ("length", "number", "The length of the array or string."),
-                    (
-                        "map",
-                        "(callback: (value: T) => U) => U[]",
-                        "Calls a defined callback function on each element of an array.",
-                    ),
-                    (
-                        "filter",
-                        "(predicate: (value: T) => boolean) => T[]",
-                        "Returns the elements of an array that meet the condition.",
-                    ),
-                    (
-                        "forEach",
-                        "(callback: (value: T) => void) => void",
-                        "Performs the specified action for each element in an array.",
-                    ),
-                    (
-                        "push",
-                        "(...items: T[]) => number",
-                        "Appends new elements to the end of an array.",
-                    ),
-                    (
-                        "pop",
-                        "() => T | undefined",
-                        "Removes the last element from an array and returns it.",
-                    ),
-                    (
-                        "indexOf",
-                        "(searchElement: T) => number",
-                        "Returns the index of the first occurrence of a value in an array.",
-                    ),
-                    (
-                        "includes",
-                        "(searchElement: T) => boolean",
-                        "Determines whether an array includes a certain element.",
-                    ),
-                    (
-                        "toString",
-                        "() => string",
-                        "Returns a string representation of an object.",
-                    ),
-                ] {
-                    items.push(
-                        CompletionItem::new(name)
-                            .with_kind(CompletionItemKind::Method)
-                            .with_detail(detail)
-                            .with_doc(doc)
-                            .with_insert_text(if name == "length" {
-                                "length".to_string()
-                            } else {
-                                format!("{}()", name)
-                            }),
-                    );
-                }
-            }
+            // JS/TS members come from the language service, which knows the receiver's type
+            // (an object literal's keys, array or string methods); a fixed list here mixed
+            // array methods into every `obj.` (hand-test note N3).
             "python" => {
                 for (name, detail, doc) in [
                     (

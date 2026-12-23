@@ -2333,6 +2333,9 @@ pub struct EditorAreaView {
     last_ui_font: RwLock<FontMetrics>,
     last_bounds: RwLock<Rect>,
     pub file_icons: FileIcons,
+    /// The view (group, uri) that may show suggestion, parameter-hint and hover popups; `None`
+    /// while the editor area doesn't have focus.
+    popup_owner: Option<(usize, String)>,
 }
 
 impl Default for EditorAreaView {
@@ -2399,6 +2402,7 @@ impl EditorAreaView {
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_bounds: RwLock::new(Rect::zero()),
             file_icons: FileIcons::default(),
+            popup_owner: None,
         }
     }
 
@@ -2659,6 +2663,57 @@ impl EditorAreaView {
                 f(ed);
             }
         }
+    }
+
+    /// Run `f` on the focused editor view only, and only when it shows `uri`. Answers to a request
+    /// that opens a popup (suggestions, parameter hints, hover, rename, peek) belong to the view
+    /// that asked, not to every view of the same file. Returns whether `f` ran.
+    pub fn for_active_editor_for_uri_mut(
+        &mut self,
+        uri: &str,
+        f: impl FnOnce(&mut EditorView),
+    ) -> bool {
+        let gid = self.model.active_group_id();
+        let shows_uri = self
+            .model
+            .current_group_ref()
+            .active_tab()
+            .is_some_and(|t| t.uri == uri);
+        match self.editor_for_group_mut(gid, uri) {
+            Some(ed) if shows_uri => {
+                f(ed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep suggestion, parameter-hint and hover popups to the focused editor view, as VS Code
+    /// does: when focus moves to another view, group or tab, or leaves the editor area, close
+    /// those popups everywhere but in the view that now has focus.
+    pub fn sync_editor_popup_owner(&mut self, editor_focused: bool) {
+        let owner = if editor_focused {
+            let gid = self.model.active_group_id();
+            self.model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| (gid, t.uri.clone()))
+        } else {
+            None
+        };
+        if owner == self.popup_owner {
+            return;
+        }
+        let keep = owner
+            .as_ref()
+            .and_then(|(gid, uri)| self.editor_for_group(*gid, uri))
+            .map(|ed| ed as *const EditorView);
+        self.popup_owner = owner;
+        self.for_each_editor_mut(|_, ed| {
+            if keep.is_none_or(|k| !std::ptr::eq(k, ed)) {
+                ed.dismiss_popups();
+            }
+        });
     }
 
     pub fn is_minimap_or_sash_dragging(&self) -> bool {
@@ -8539,6 +8594,65 @@ mod tests {
             .to_vec();
         assert_eq!(ranges1.len(), 2);
         assert_eq!(ranges0, ranges1);
+    }
+
+    #[test]
+    fn suggestions_belong_to_the_focused_split_view_only() {
+        use rustcode_editor::completion::CompletionItem;
+
+        let mut area = EditorAreaView::default();
+        let uri = "file:///demo/app.js";
+        area.open_file(uri, "app.js", "const obj = {one: 1};\nobj.\n", false);
+        let right = area.split_active_group(SplitDirection::Horizontal);
+        assert_eq!(area.model.active_group_id(), right);
+        area.sync_editor_popup_owner(true);
+        let items = vec![CompletionItem::new("one")];
+        let visible = |area: &EditorAreaView, gid: usize| {
+            area.editor_for_group(gid, uri).unwrap().autocomplete.is_visible
+        };
+
+        // An answer for app.js opens the list in the focused (right) view only.
+        assert!(area.for_active_editor_for_uri_mut(uri, |ed| {
+            ed.set_primary_position(Position::new(1, 4));
+            ed.merge_lsp_completions(items.clone(), Position::new(1, 4), Some('.'));
+        }));
+        assert!(visible(&area, right));
+        assert!(!visible(&area, 0));
+        // An answer for a file the focused view doesn't show opens nothing.
+        assert!(!area.for_active_editor_for_uri_mut("file:///demo/other.js", |_| {}));
+
+        // Focus moves to the left view: the right view's list closes.
+        assert!(area.model.focus_group(0));
+        area.sync_editor_popup_owner(true);
+        assert!(!visible(&area, right));
+
+        // Focus goes back to the right view: the left view's list closes.
+        area.editor_for_group_mut(0, uri)
+            .unwrap()
+            .autocomplete
+            .show(items.clone(), Position::new(1, 4), Some('.'));
+        assert!(area.model.focus_group(right));
+        area.sync_editor_popup_owner(true);
+        assert!(!visible(&area, 0));
+        area.for_active_editor_for_uri_mut(uri, |ed| {
+            ed.autocomplete
+                .show(items.clone(), Position::new(1, 4), Some('.'))
+        });
+        area.sync_editor_popup_owner(true);
+        assert!(visible(&area, right));
+
+        // Focus leaves the editor area (blur): every list closes.
+        area.sync_editor_popup_owner(false);
+        assert!(!visible(&area, right));
+
+        // Undo closes the list too.
+        area.sync_editor_popup_owner(true);
+        let ed = area.editor_for_group_mut(right, uri).unwrap();
+        ed.set_primary_position(Position::new(1, 4));
+        ed.insert_text("x");
+        ed.autocomplete.show(items, Position::new(1, 4), Some('.'));
+        assert!(ed.undo());
+        assert!(!ed.autocomplete.is_visible);
     }
 
     #[test]

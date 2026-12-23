@@ -17,7 +17,7 @@ use rustcode_platform::render::{KeyCode, KeyEvent, Point};
 use rustcode_platform::storage::MementoScope;
 use rustcode_protocols::dap::SourceBreakpoint;
 use rustcode_protocols::git::{GitGutterChange, GitGutterChangeKind};
-use rustcode_protocols::lsp::{expand_emmet_css, expand_emmet_html};
+use rustcode_protocols::lsp::{emmet_html_abbreviation_start, expand_emmet_css, expand_emmet_html};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -2665,9 +2665,17 @@ impl WorkbenchWindow {
         ) {
             return false;
         }
+        // With the suggest list open, `Tab` accepts its selection; when that is the Emmet
+        // abbreviation, expand it here so the whole abbreviation is replaced and later lines
+        // keep the line's indentation.
+        let list_offers_emmet = |ed: &EditorView| {
+            ed.autocomplete
+                .selected_item()
+                .is_some_and(|item| item.detail.as_deref() == Some("Emmet Abbreviation"))
+        };
         let ready = self.view.editor_area.active_editor().is_some_and(|ed| {
             !ed.is_read_only
-                && !ed.autocomplete.is_visible
+                && (!ed.autocomplete.is_visible || list_offers_emmet(ed))
                 && !ed.find_replace.is_visible
                 && !ed.rename_input.is_visible
                 && ed.snippet_session.as_ref().is_none_or(|s| s.finished)
@@ -2679,7 +2687,10 @@ impl WorkbenchWindow {
         }
         match self.emmet_expansion_at_cursor(true) {
             Some((start_byte, end_byte, expanded)) => {
-                self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+                self.edit_active(|ed| {
+                    ed.autocomplete.hide();
+                    ed.replace_byte_range(start_byte, end_byte, &expanded)
+                });
                 true
             }
             None => false,
@@ -2711,9 +2722,13 @@ impl WorkbenchWindow {
             let pos = primary.active;
             let cursor_off = buf.position_to_offset(pos.line, pos.column);
             let prefix = buf.get_range(line_start, cursor_off);
-            let token_start_rel = prefix
+            let mut token_start_rel = prefix
                 .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
                 .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
+            if !is_css {
+                // After a tag that ends right before it: `<p>ul>li*3` gives `ul>li*3`.
+                token_start_rel = token_start_rel.max(emmet_html_abbreviation_start(&prefix));
+            }
             if on_tab && !is_css && cursor_inside_html_tag(&prefix[..token_start_rel]) {
                 return None;
             }
@@ -4156,6 +4171,107 @@ mod tests {
         assert!(text.starts_with("  <ul>\n"), "got {text:?}");
         assert_eq!(text.matches("<li></li>").count(), 3);
         assert!(text.ends_with("\n  </ul>"), "later lines keep the indentation: {text:?}");
+    }
+
+    /// Hand-test note E5: with the suggest list open on `ul>li*3`, the Emmet entry comes
+    /// first (no `h3` for the `3`) and `Tab` expands the whole abbreviation.
+    #[test]
+    fn tab_with_suggest_list_open_expands_the_whole_emmet_abbreviation() {
+        for (line, wanted) in [
+            ("ul>li*3", "<ul>\n  <li></li>\n  <li></li>\n  <li></li>\n</ul>"),
+            ("<p>div.box", "<p><div class=\"box\"></div>"),
+            ("p#x", "<p id=\"x\"></p>"),
+            ("a[href]", "<a href=\"\"></a>"),
+            (
+                "ul>li.item$*2",
+                "<ul>\n  <li class=\"item1\"></li>\n  <li class=\"item2\"></li>\n</ul>",
+            ),
+        ] {
+            let mut win = make_window();
+            let uri = "file:///index.html";
+            win.open_file(uri, "index.html", line, false);
+            let end = Position::new(0, line.chars().count());
+            win.view
+                .editor_area
+                .active_editor_mut()
+                .unwrap()
+                .set_primary_position(end);
+            win.trigger_builtin_completions_fallback(uri, "html", end, None);
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert!(ed.autocomplete.is_visible, "{line}: list open");
+            let labels: Vec<&str> = ed
+                .autocomplete
+                .filtered_items
+                .iter()
+                .map(|(item, _)| item.label.as_str())
+                .collect();
+            let abbr = &line[rustcode_protocols::lsp::emmet_html_abbreviation_start(line)..];
+            assert_eq!(labels, vec![abbr], "{line}: only the Emmet entry");
+
+            win.view.focused_region = FocusedRegion::Editor;
+            let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+                bounds,
+            );
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert_eq!(ed.text(), wanted, "{line}");
+            assert!(!ed.autocomplete.is_visible);
+        }
+    }
+
+    /// Enter on the Emmet entry replaces the whole abbreviation too.
+    #[test]
+    fn accepting_the_emmet_suggestion_replaces_the_whole_abbreviation() {
+        let mut win = make_window();
+        let uri = "file:///index.html";
+        win.open_file(uri, "index.html", "  ul>li*2", false);
+        let end = Position::new(0, 9);
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        ed.set_primary_position(end);
+        win.trigger_builtin_completions_fallback(uri, "html", end, None);
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        assert!(ed.commit_autocomplete());
+        assert_eq!(ed.text(), "  <ul>\n    <li></li>\n    <li></li>\n  </ul>");
+    }
+
+    /// Hand-test note L1: choosing `display` writes `display: |;` and lists its values.
+    #[test]
+    fn choosing_a_css_property_lists_its_values() {
+        let mut win = make_window();
+        let uri = "file:///style.css";
+        win.open_file(uri, "style.css", "a {\n  disp\n}", false);
+        let end = Position::new(1, 6);
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(end);
+        win.trigger_builtin_completions_fallback(uri, "css", end, None);
+        let selected = win.view.editor_area.active_editor().and_then(|ed| {
+            ed.autocomplete.selected_item().map(|item| item.label.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("display"));
+
+        win.view.focused_region = FocusedRegion::Editor;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!(ed.text(), "a {\n  display: ;\n}");
+        assert_eq!(ed.primary_position(), Position::new(1, 11));
+        assert!(ed.autocomplete.is_visible, "the value list opens at once");
+        let labels: Vec<&str> = ed
+            .autocomplete
+            .filtered_items
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        for value in ["block", "flex", "grid", "none"] {
+            assert!(labels.contains(&value), "{value} in {labels:?}");
+        }
     }
 
     #[test]

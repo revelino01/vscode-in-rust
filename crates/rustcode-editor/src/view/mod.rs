@@ -2852,6 +2852,18 @@ impl EditorView {
         self.signature_help.hide();
     }
 
+    /// Close the suggestion list, parameter hints and hover of this view, as VS Code does when
+    /// the view loses focus, its tab changes or an undo/redo runs.
+    pub fn dismiss_popups(&mut self) {
+        if self.autocomplete.is_visible {
+            self.autocomplete.hide();
+        }
+        self.signature_help.hide();
+        if self.lsp_hover.is_some() {
+            self.clear_lsp_hover();
+        }
+    }
+
     pub fn open_peek_view(
         &mut self,
         kind: PeekKind,
@@ -2931,6 +2943,23 @@ impl EditorView {
         } else {
             self.autocomplete.show(lsp_items, trigger_pos, trigger_char);
         }
+        self.sync_autocomplete_anchor_prefix();
+    }
+
+    /// Hand the suggest widget the text before its anchor, for items that replace more than the
+    /// typed word (a whole Emmet abbreviation such as `ul>li*3`).
+    fn sync_autocomplete_anchor_prefix(&mut self) {
+        let anchor = self.autocomplete.trigger_position;
+        let prefix = self
+            .buffer
+            .read()
+            .get_line_content(anchor.line)
+            .map(|line| {
+                let end = utf16_col_to_byte_offset(&line, anchor.column).min(line.len());
+                line[..end].to_string()
+            })
+            .unwrap_or_default();
+        self.autocomplete.set_anchor_line_prefix(prefix);
     }
 
     pub fn apply_format_edits(&mut self, edits: &[RangeEdit]) -> bool {
@@ -3473,6 +3502,7 @@ impl EditorView {
             if !prefix.is_empty() {
                 self.autocomplete.update_filter(&prefix);
             }
+            self.sync_autocomplete_anchor_prefix();
         }
     }
 
@@ -3511,9 +3541,12 @@ impl EditorView {
             );
         }
 
-        if let Some((_item, live_session)) = committed {
+        if let Some((item, live_session)) = committed {
             if live_session.is_some() {
                 self.snippet_session = live_session;
+            }
+            if let Some(command) = item.command {
+                self.last_action = Some(EditorAction::ExecuteCommand(command));
             }
             let post_sels = self.cursor_state.selections.clone();
             let lang = self.detected_language_id();
@@ -4906,6 +4939,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let past_before = self.undo_stack.past_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.undo_with_line_deltas(&mut buf) {
@@ -5021,6 +5055,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let future_before = self.undo_stack.future_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.redo_with_line_deltas(&mut buf) {
@@ -13888,63 +13923,9 @@ pub fn get_builtin_completions(
                         .with_insert_text("contains(&$0)"),
                 );
             }
-            "javascript" | "typescript" => {
-                for (name, detail, doc) in [
-                    ("length", "number", "The length of the array or string."),
-                    (
-                        "map",
-                        "(callback: (value: T) => U) => U[]",
-                        "Calls a defined callback function on each element of an array.",
-                    ),
-                    (
-                        "filter",
-                        "(predicate: (value: T) => boolean) => T[]",
-                        "Returns the elements of an array that meet the condition.",
-                    ),
-                    (
-                        "forEach",
-                        "(callback: (value: T) => void) => void",
-                        "Performs the specified action for each element in an array.",
-                    ),
-                    (
-                        "push",
-                        "(...items: T[]) => number",
-                        "Appends new elements to the end of an array.",
-                    ),
-                    (
-                        "pop",
-                        "() => T | undefined",
-                        "Removes the last element from an array and returns it.",
-                    ),
-                    (
-                        "indexOf",
-                        "(searchElement: T) => number",
-                        "Returns the index of the first occurrence of a value in an array.",
-                    ),
-                    (
-                        "includes",
-                        "(searchElement: T) => boolean",
-                        "Determines whether an array includes a certain element.",
-                    ),
-                    (
-                        "toString",
-                        "() => string",
-                        "Returns a string representation of an object.",
-                    ),
-                ] {
-                    items.push(
-                        CompletionItem::new(name)
-                            .with_kind(CompletionItemKind::Method)
-                            .with_detail(detail)
-                            .with_doc(doc)
-                            .with_insert_text(if name == "length" {
-                                "length".to_string()
-                            } else {
-                                format!("{}()", name)
-                            }),
-                    );
-                }
-            }
+            // JS/TS members come from the language service, which knows the receiver's type
+            // (an object literal's keys, array or string methods); a fixed list here mixed
+            // array methods into every `obj.` (hand-test note N3).
             "python" => {
                 for (name, detail, doc) in [
                     (

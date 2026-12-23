@@ -7584,14 +7584,28 @@ impl WorkbenchWindow {
                 EditorCompletionKind::Text
             }
         });
+        // A single-line `textEdit` says which text the item replaces (it may start before the
+        // word being typed) and, per LSP, its `newText` wins over `insertText`.
+        let (replace_start, insert_text) = match item.text_edit {
+            Some(edit) if edit.range.start.line == edit.range.end.line => (
+                Some(Position::new(
+                    edit.range.start.line as usize,
+                    edit.range.start.character as usize,
+                )),
+                Some(edit.new_text),
+            ),
+            _ => (None, item.insert_text),
+        };
         CompletionItem {
             label: item.label,
             kind,
             detail: item.detail,
             documentation: item.documentation,
-            insert_text: item.insert_text,
+            insert_text,
             filter_text: item.filter_text,
             sort_text: item.sort_text,
+            replace_start,
+            command: item.command.map(|c| c.command),
         }
     }
 
@@ -7602,7 +7616,7 @@ impl WorkbenchWindow {
         hover: Option<Hover>,
     ) -> bool {
         let mut applied = false;
-        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+        self.view.editor_area.for_active_editor_for_uri_mut(uri, |ed| {
             if let Some(h) = &hover {
                 if h.contents.value.trim().is_empty() {
                     ed.clear_lsp_hover();
@@ -7751,8 +7765,8 @@ impl WorkbenchWindow {
                 .into_iter()
                 .map(Self::convert_lsp_completion_item)
                 .collect();
-            self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                ed.merge_lsp_completions(converted.clone(), pos, trigger_char);
+            self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                ed.merge_lsp_completions(converted, pos, trigger_char);
             });
         }
         count
@@ -8206,8 +8220,8 @@ impl WorkbenchWindow {
             self.notify_not_renameable();
             return;
         }
-        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
-            ed.start_rename(position, seed.clone());
+        self.view.editor_area.for_active_editor_for_uri_mut(uri, |ed| {
+            ed.start_rename(position, seed);
         });
     }
 
@@ -8644,8 +8658,8 @@ impl WorkbenchWindow {
                         .into_iter()
                         .map(Self::convert_lsp_completion_item)
                         .collect();
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.merge_lsp_completions(converted.clone(), position, trigger_char);
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.merge_lsp_completions(converted, position, trigger_char);
                     });
                 }
                 PendingLspResult::Formatting {
@@ -8667,8 +8681,8 @@ impl WorkbenchWindow {
                     help,
                 } => {
                     let converted = help.map(Self::convert_signature_help);
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.set_signature_help(converted.clone(), position);
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.set_signature_help(converted, position);
                     });
                 }
                 PendingLspResult::PeekLocations {
@@ -8682,8 +8696,8 @@ impl WorkbenchWindow {
                         self.navigate_to_definition_locations(&locations);
                     } else {
                         let items = self.build_peek_items(&locations);
-                        self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                            ed.open_peek_view(kind, title.clone(), anchor_line, items.clone());
+                        self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                            ed.open_peek_view(kind, title, anchor_line, items);
                         });
                     }
                 }
@@ -8694,13 +8708,8 @@ impl WorkbenchWindow {
                 } => {
                     let items = self.build_peek_items(&locations);
                     let title = format!("Definitions ({})", locations.len());
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.open_peek_view(
-                            PeekKind::References,
-                            title.clone(),
-                            anchor_line,
-                            items.clone(),
-                        );
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.open_peek_view(PeekKind::References, title, anchor_line, items);
                     });
                 }
                 PendingLspResult::CodeActions { uri, actions } => {
@@ -9147,6 +9156,9 @@ impl WorkbenchWindow {
         if !matches!(event, InputEvent::MouseMove(_)) {
             self.observe_navigation();
         }
+        // Suggestions, parameter hints and hover live in the focused view only (N2).
+        let editor_focused = self.view.focused_region == FocusedRegion::Editor;
+        self.view.editor_area.sync_editor_popup_owner(editor_focused);
         // Only the kind of input: key events would otherwise spell out what was typed.
         let kind = match event {
             InputEvent::KeyDown(_) | InputEvent::ImeCommit(_) => "key input",

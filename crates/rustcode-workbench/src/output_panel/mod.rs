@@ -1655,7 +1655,7 @@ impl View for OutputPanelView {
                 let border_col = if self.filter.invalid_regex.is_some() {
                     theme.editor_error_foreground
                 } else if self.filter.focused {
-                    theme.activity_bar_active_border
+                    theme.focus_border
                 } else {
                     theme.panel_border
                 };

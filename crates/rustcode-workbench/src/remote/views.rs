@@ -381,9 +381,10 @@ impl View for RemoteExplorerView {
                     Point::new(title_x, title_y),
                     Rect::from_xywh(title_x, title_y, title_w, font.line_height.min(header_h)),
                     theme.sidebar_header_fg,
-                    font.font_size * 0.85,
+                    theme.modern.title_size(font.font_size),
                 )
-                .with_font_metrics(font),
+                .with_font_metrics(font)
+                .with_style(theme.modern.enabled, false, false),
             );
         }
 

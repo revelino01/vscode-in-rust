@@ -1561,7 +1561,8 @@ impl TitleBarView {
                 .with_background(bar_bg)
                 .with_border_edges(
                     theme.titlebar_border.unwrap_or(theme.panel_border),
-                    Edges::new(0.0, 0.0, 1.0, 0.0),
+                    // The Modern UI's cards start right below the bar, with no line between.
+                    Edges::new(0.0, 0.0, if theme.modern.enabled { 0.0 } else { 1.0 }, 0.0),
                 ),
         );
 
@@ -1577,14 +1578,22 @@ impl TitleBarView {
             let is_active =
                 self.open_menu_index == Some(idx) || self.hovered_menu_index == Some(idx);
             if is_active {
-                scene.push_finite_quad(Quad::new(*rect).with_background(theme.list_hover_bg));
+                scene.push_finite_quad(
+                    Quad::new(*rect)
+                        .with_background(theme.chrome.menubar_selection_bg)
+                        .with_corner_radius(theme.modern.item_radius()),
+                );
             }
             scene.push_finite_text(
                 GlyphRun::new(
                     self.localized_menu_label(menu),
                     Point::new(rect.min_x() + 7.0, text_y),
                     *rect,
-                    bar_fg,
+                    if is_active {
+                        theme.chrome.menubar_selection_fg
+                    } else {
+                        bar_fg
+                    },
                     font.font_size,
                 )
                 .with_font_metrics(font),
@@ -1641,8 +1650,8 @@ impl TitleBarView {
             );
             scene.push_finite_quad(
                 Quad::new(center)
-                    .with_background(theme.widgets.input_bg)
-                    .with_border(theme.widgets.widget_border, 1.0)
+                    .with_background(theme.chrome.command_center_bg)
+                    .with_border(theme.chrome.command_center_border, 1.0)
                     .with_corner_radius(6.0),
             );
             let name = if state.workspace.is_empty() {
@@ -1660,7 +1669,11 @@ impl TitleBarView {
                 center,
                 font,
                 font.font_size,
-                bar_fg,
+                if self.inactive {
+                    bar_fg
+                } else {
+                    theme.chrome.command_center_fg
+                },
                 false,
                 false,
                 false,

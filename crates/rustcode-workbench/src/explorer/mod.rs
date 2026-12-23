@@ -1881,6 +1881,8 @@ pub struct FileExplorerView {
     pub show_open_editors: bool,
     pub open_editors_collapsed: bool,
     /// Whether keyboard focus is currently placed inside the Open Editors section (`Ctrl+K E`).
+    /// Whether the file tree has keyboard focus, which picks the selection colour.
+    pub is_focused: RwLock<bool>,
     pub open_editors_focused: bool,
     /// Selected row index inside the Open Editors section while `open_editors_focused` is active.
     pub selected_open_editor_index: Option<usize>,
@@ -1939,6 +1941,7 @@ impl FileExplorerView {
             open_editors: RwLock::new(Vec::new()),
             show_open_editors: false,
             open_editors_collapsed: false,
+            is_focused: RwLock::new(false),
             open_editors_focused: false,
             selected_open_editor_index: None,
             show_folders: true,
@@ -3400,7 +3403,7 @@ impl FileExplorerView {
             };
             contrib_snapshots.push((
                 OUTLINE_BUILTIN_VIEW_ID.to_string(),
-                "OUTLINE".to_string(),
+                "Outline".to_string(),
                 self.outline.collapsed,
                 self.outline.selected_id.clone(),
                 flat_outline,
@@ -3491,7 +3494,7 @@ impl FileExplorerView {
                 .or_else(|| self.timeline.selected_hash.clone());
             contrib_snapshots.push((
                 TIMELINE_BUILTIN_VIEW_ID.to_string(),
-                "TIMELINE".to_string(),
+                "Timeline".to_string(),
                 self.timeline.collapsed,
                 selected_tl,
                 flat_items,
@@ -4126,9 +4129,10 @@ impl View for FileExplorerView {
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
-                        font.font_size * 0.85,
+                        theme.modern.title_size(font.font_size),
                     )
-                    .with_font_metrics(font),
+                    .with_font_metrics(font)
+                    .with_style(theme.modern.enabled, false, false),
                 );
             }
 
@@ -4140,27 +4144,15 @@ impl View for FileExplorerView {
 
         // Open Editors section
         if layout.open_header_rect.height() > 0.0 {
-            let chevron = if self.open_editors_collapsed {
-                "chevron-right"
-            } else {
-                "chevron-down"
-            };
-            let header = layout.open_header_rect;
-            let open_editors_title = self
-                .localizer
-                .t("explorer.openEditors", "Open Editors")
-                .to_uppercase();
-            let _ = push_label_glyph_runs(
+            crate::section::push_section_header(
                 scene,
-                &format!("$({chevron}) {open_editors_title}"),
-                Point::new(header.min_x() + 4.0, header.min_y() + 2.0),
-                header,
-                font,
-                font.font_size * 0.9,
-                theme.sidebar_header_fg,
+                layout.open_header_rect,
+                self.open_editors_collapsed,
                 true,
-                false,
-                false,
+                &self.localizer.t("explorer.openEditors", "Open Editors"),
+                None,
+                theme,
+                font,
             );
         }
         for (row_idx, (entry, rect)) in layout.open_rows.iter().enumerate() {
@@ -4173,7 +4165,7 @@ impl View for FileExplorerView {
                     theme.list_hover_bg
                 });
                 if is_focused_row {
-                    q = q.with_border_edges(theme.activity_bar_active_border, Edges::all(1.0));
+                    q = q.with_border_edges(theme.focus_border, Edges::all(1.0));
                 }
                 scene.push_finite_quad(q);
             } else if is_hovered(self.hover_pos, *rect) {
@@ -4215,7 +4207,7 @@ impl View for FileExplorerView {
                 scene.push_finite_quad(
                     Quad::new(fr)
                         .with_background(theme.widgets.input_bg)
-                        .with_border(theme.activity_bar_active_border, 1.0),
+                        .with_border(theme.focus_border, 1.0),
                 );
                 let input_max_x = layout
                     .filter_mode_btn_rect
@@ -4446,8 +4438,16 @@ impl View for FileExplorerView {
             }
             let row_rect = Rect::from_xywh(visible.min_x(), top, visible.width(), ROW_HEIGHT);
             if row.is_selected {
+                // The stronger colour is for a focused list, as everywhere in VS Code.
+                let bg = if *self.is_focused.read() {
+                    theme.list_active_selection_bg
+                } else {
+                    theme.interactive.list_inactive_selection_bg
+                };
                 scene.push_finite_quad(
-                    Quad::new(row_rect).with_background(theme.list_active_selection_bg),
+                    Quad::new(theme.modern.row_rect(row_rect))
+                        .with_background(bg)
+                        .with_corner_radius(theme.modern.item_radius()),
                 );
             } else if self.drag_state.is_none() && is_hovered(self.hover_pos, visible) {
                 push_list_hover(scene, row_rect, theme);
@@ -4460,7 +4460,7 @@ impl View for FileExplorerView {
                 scene.push_finite_quad(
                     Quad::new(row_rect)
                         .with_background(theme.list_hover_bg)
-                        .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0)),
+                        .with_border_edges(theme.focus_border, Edges::all(1.0)),
                 );
             }
 
@@ -4559,9 +4559,14 @@ impl View for FileExplorerView {
                 )
             };
             let label_x = name_x + icon_advance;
-            let decoration = self.decoration_for(&row.path, row.is_dir);
+            let decoration = self
+                .decoration_for(&row.path, row.is_dir)
+                .filter(|_| row.depth > 0 || layout.header_rows == 0);
             let diag = self.diagnostic_counts_for(&row.path, row.is_dir);
-            let label_color = if row.is_broken_symlink || diag.errors > 0 {
+            let label_color = if row.depth == 0 && layout.header_rows > 0 {
+                // The only folder is the section header, which VS Code never tints or badges.
+                theme.chrome.side_section_fg
+            } else if row.is_broken_symlink || diag.errors > 0 {
                 theme.editor_error_foreground
             } else if diag.warnings > 0 {
                 theme.editor_warning_foreground
@@ -4637,7 +4642,7 @@ impl View for FileExplorerView {
             }
             let is_section_header = row.depth == 0;
             let display_name = if is_section_header {
-                row.name.to_uppercase()
+                theme.modern.header_case(&row.name)
             } else {
                 row.name.clone()
             };
@@ -4717,38 +4722,15 @@ impl View for FileExplorerView {
                 continue;
             }
             if sec.header_rect.width() > 0.0 && sec.header_rect.height() > 0.0 {
-                scene.push_finite_quad(
-                    Quad::new(sec.header_rect)
-                        .with_background(theme.tab_inactive_bg)
-                        .with_border_edges(theme.sidebar_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
-                );
-                let chevron = if sec.collapsed {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                };
-                let header_label = format!("$({chevron}) {}", sec.view_name.to_uppercase());
-                let hx = (sec.header_rect.min_x() + 4.0).min(sec.header_rect.max_x());
-                let hy = sec.header_rect.min_y()
-                    + ((sec.header_rect.height() - font.line_height) * 0.5).max(0.0);
-                let hr = Rect::from_xywh(
-                    hx,
-                    sec.header_rect.min_y(),
-                    (sec.header_rect.max_x() - hx - 4.0).max(0.0),
-                    sec.header_rect.height(),
-                )
-                .clamp_to_bounds(sec.header_rect);
-                let _ = push_label_glyph_runs(
+                crate::section::push_section_header(
                     scene,
-                    &header_label,
-                    Point::new(hx, hy),
-                    hr,
+                    sec.header_rect,
+                    sec.collapsed,
+                    false,
+                    &sec.view_name,
+                    None,
+                    theme,
                     font,
-                    font.font_size * 0.85,
-                    theme.sidebar_header_fg,
-                    true,
-                    false,
-                    false,
                 );
             }
 
@@ -4761,7 +4743,9 @@ impl View for FileExplorerView {
                 }
                 if sec.selected_item_id.as_deref() == Some(node.node_id.as_str()) {
                     scene.push_finite_quad(
-                        Quad::new(item_rect).with_background(theme.list_active_selection_bg),
+                        Quad::new(theme.modern.row_rect(item_rect))
+                            .with_background(theme.list_active_selection_bg)
+                            .with_corner_radius(theme.modern.item_radius()),
                     );
                 }
                 let row_layout =
@@ -4872,7 +4856,7 @@ impl View for FileExplorerView {
                     WelcomeLine::Button { label, .. } => {
                         scene.push_finite_quad(
                             Quad::new(wrect)
-                                .with_background(theme.activity_bar_active_border)
+                                .with_background(theme.focus_border)
                                 .with_corner_radius(3.0),
                         );
                         let lw = font.text_width_sized(&label, font.font_size * 0.9);

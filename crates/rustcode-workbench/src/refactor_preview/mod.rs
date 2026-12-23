@@ -1065,7 +1065,7 @@ impl View for RefactorPreviewOverlay {
         scene.push_finite_quad(
             Quad::new(rect)
                 .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.activity_bar_active_border, Edges::all(1.5))
+                .with_border_edges(theme.focus_border, Edges::all(1.5))
                 .with_corner_radius(4.0),
         );
 
@@ -1125,7 +1125,7 @@ impl View for RefactorPreviewOverlay {
             let btn = Rect::from_xywh(warn_rect.max_x() - 96.0, warn_rect.min_y() + 3.0, 90.0, 18.0);
             scene.push_finite_quad(
                 Quad::new(btn)
-                    .with_background(theme.activity_bar_active_border)
+                    .with_background(theme.focus_border)
                     .with_corner_radius(2.0),
             );
             scene.push_finite_text(
@@ -1343,7 +1343,7 @@ impl View for RefactorPreviewOverlay {
         let cancel_rect = Rect::from_xywh(rect.max_x() - 94.0, footer_y, 82.0, 26.0);
         scene.push_finite_quad(
             Quad::new(apply_rect)
-                .with_background(theme.activity_bar_active_border)
+                .with_background(theme.focus_border)
                 .with_corner_radius(3.0),
         );
         scene.push_finite_text(

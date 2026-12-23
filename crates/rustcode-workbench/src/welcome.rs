@@ -811,7 +811,7 @@ impl WelcomeView {
                             })
                             .with_border(
                                 if is_sel {
-                                    theme.activity_bar_active_border
+                                    theme.focus_border
                                 } else {
                                     theme.panel_border
                                 },
@@ -934,7 +934,7 @@ impl WelcomeView {
                 theme.interactive.welcome_tile_bg
             };
             let border = if is_active {
-                theme.activity_bar_active_border
+                theme.focus_border
             } else {
                 theme.panel_border
             };
@@ -1262,13 +1262,13 @@ impl View for WelcomeView {
             scene.push_finite_quad(
                 Quad::new(box_rect)
                     .with_background(if self.show_on_startup {
-                        theme.activity_bar_active_border
+                        theme.focus_border
                     } else {
                         theme.interactive.welcome_tile_bg
                     })
                     .with_border(
                         if self.show_on_startup {
-                            theme.activity_bar_active_border
+                            theme.focus_border
                         } else {
                             theme.panel_border
                         },

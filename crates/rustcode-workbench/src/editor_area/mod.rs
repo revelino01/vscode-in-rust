@@ -2223,9 +2223,9 @@ const TITLE_ACTIONS_W: f32 = 58.0;
 const LOCK_BADGE_W: f32 = 22.0;
 
 /// The split and `...` buttons of a group's tab bar.
-fn title_action_rects(group: Rect) -> (Rect, Rect) {
+fn title_action_rects(group: Rect, row_height: f32) -> (Rect, Rect) {
     let button = |from_right: f32| {
-        Rect::from_xywh(group.max_x() - from_right, group.min_y() + 6.0, 24.0, 23.0)
+        Rect::from_xywh(group.max_x() - from_right, group.min_y() + (row_height - 23.0) * 0.5, 24.0, 23.0)
             .clamp_to_bounds(group)
     };
     (button(56.0), button(28.0))
@@ -2322,6 +2322,10 @@ pub struct EditorAreaView {
     pub preview_enabled: bool,
     /// `workbench.editor.wrapTabs` multi-row tab strip.
     pub wrap_tabs: bool,
+    /// The active colour theme, which editors opened from now on are highlighted with.
+    pub color_theme: ColorTheme,
+    /// Height of one row of tabs: 35 px, or 32 px in the Modern UI.
+    pub tab_row_height: f32,
     /// `workbench.editor.tabSizing` (`Fit` / `Shrink` / `Fixed`).
     pub tab_sizing: TabSizingMode,
     /// Tab width in pixels when `tab_sizing == TabSizingMode::Fixed`.
@@ -2412,6 +2416,8 @@ impl EditorAreaView {
             context_menu_tab: None,
             preview_enabled: true,
             wrap_tabs: false,
+            color_theme: ThemeService::default_dark_theme(),
+            tab_row_height: 35.0,
             tab_sizing: TabSizingMode::Fit,
             fixed_tab_width: 140.0,
             min_shrink_tab_width: 64.0,
@@ -2649,7 +2655,7 @@ impl EditorAreaView {
                     d.path = Some(updated_path.clone());
                     d.language_id = new_lang.to_string();
                 }
-                let theme = ThemeService::default_dark_theme();
+                let theme = self.color_theme.clone();
                 editor.set_language(new_lang, theme, &self.grammar_registry);
                 self.editors.insert(new_uri.clone(), editor);
             }
@@ -2667,7 +2673,7 @@ impl EditorAreaView {
                         d.path = Some(updated_path.clone());
                         d.language_id = new_lang.to_string();
                     }
-                    let theme = ThemeService::default_dark_theme();
+                    let theme = self.color_theme.clone();
                     editor.set_language(new_lang, theme, &self.grammar_registry);
                     self.split_editors.insert((gid, new_uri.clone()), editor);
                 }
@@ -2866,7 +2872,6 @@ impl EditorAreaView {
             .map(|(gid, _)| gid)
     }
 
-    const TAB_ROW_HEIGHT: f32 = 35.0;
     const COMPACT_PINNED_TAB_W: f32 = 38.0;
     const TAB_DESCRIPTION_GAP: f32 = 6.0;
     const TAB_DESCRIPTION_FONT_SCALE: f32 = 0.9;
@@ -3161,7 +3166,7 @@ impl EditorAreaView {
         if !group.is_locked || group.tabs.is_empty() || !group_rect.is_finite_positive() {
             return None;
         }
-        let (split, _) = title_action_rects(group_rect);
+        let (split, _) = title_action_rects(group_rect, self.tab_row_height);
         Some(
             Rect::from_xywh(
                 split.min_x() - LOCK_BADGE_W,
@@ -3197,7 +3202,7 @@ impl EditorAreaView {
         }
         let track = Rect::from_xywh(
             group_rect.min_x(),
-            group_rect.min_y() + Self::TAB_ROW_HEIGHT - Self::TAB_SCROLLBAR_H,
+            group_rect.min_y() + self.tab_row_height - Self::TAB_SCROLLBAR_H,
             avail_w,
             Self::TAB_SCROLLBAR_H,
         );
@@ -3323,13 +3328,13 @@ impl EditorAreaView {
         font: &FontMetrics,
     ) -> f32 {
         if !self.wrap_tabs || !group_width.is_finite() || group_width <= 0.0 {
-            return Self::TAB_ROW_HEIGHT;
+            return self.tab_row_height;
         }
         let Some(group) = self.model.group_by_id(group_id) else {
-            return Self::TAB_ROW_HEIGHT;
+            return self.tab_row_height;
         };
         if group.tabs.is_empty() {
-            return Self::TAB_ROW_HEIGHT;
+            return self.tab_row_height;
         }
         let descriptions = self.compute_group_tab_descriptions(group);
         let row0_limit = (group_width - self.title_actions_width_for_group(group)).max(60.0);
@@ -3347,7 +3352,7 @@ impl EditorAreaView {
                 row_x += tab_w;
             }
         }
-        ((row + 1) as f32) * Self::TAB_ROW_HEIGHT
+        ((row + 1) as f32) * self.tab_row_height
     }
 
     pub fn tab_rects_for_group(
@@ -3356,7 +3361,7 @@ impl EditorAreaView {
         group_rect: Rect,
         font: &FontMetrics,
     ) -> Vec<(usize, Rect, f32)> {
-        let row_h = Self::TAB_ROW_HEIGHT;
+        let row_h = self.tab_row_height;
         let Some(group) = self.model.group_by_id(group_id) else {
             return Vec::new();
         };
@@ -3436,7 +3441,7 @@ impl EditorAreaView {
         if group.tabs.is_empty() {
             return None;
         }
-        let (split, more) = title_action_rects(group_rect);
+        let (split, more) = title_action_rects(group_rect, self.tab_row_height);
         if split.contains(pos) || more.contains(pos) {
             return None;
         }
@@ -3791,7 +3796,7 @@ impl EditorAreaView {
             if !rect.contains(pos) {
                 continue;
             }
-            if pos.y < rect.min_y() + 35.0 {
+            if pos.y < rect.min_y() + self.tab_row_height {
                 let tabs_len = self.model.group_by_id(gid).map_or(0, |g| g.tabs.len());
                 if tabs_len == 0 {
                     return Some(TabDropZone::MoveToGroup(gid));
@@ -4664,7 +4669,7 @@ impl EditorAreaView {
                 .with_minimap(self.minimap_enabled)
                 .with_word_wrap(self.word_wrap_mode)
                 .with_word_wrap_column(self.word_wrap_column);
-            let theme = ThemeService::default_dark_theme();
+            let theme = self.color_theme.clone();
             v.set_language(&lang_id, theme, &self.grammar_registry);
             if let Some(cfg) = self.language_configs.get(&lang_id).cloned() {
                 v.set_language_config(Some(cfg));
@@ -4853,10 +4858,10 @@ impl EditorAreaView {
             .as_deref()
             .and_then(|id| self.language_configs.get(id).cloned());
 
+        let color_theme = self.color_theme.clone();
         if let Some(editor) = self.editor_for_group_mut(actual_gid, &closed.uri) {
             if let Some(ref lang_id) = lang_opt {
-                let theme = ThemeService::default_dark_theme();
-                editor.set_language(lang_id, theme, &grammar_registry);
+                editor.set_language(lang_id, color_theme, &grammar_registry);
                 if let Some(doc) = &editor.document {
                     doc.write().language_id = lang_id.clone();
                 }
@@ -4984,6 +4989,7 @@ impl EditorAreaView {
     /// Propagate an updated resolved [`ColorTheme`] across all editors, notebooks,
     /// Markdown previews, and extension detail views.
     pub fn set_theme_on_all_views(&mut self, theme: &ColorTheme) {
+        self.color_theme = theme.clone();
         self.for_each_editor_mut(|_, editor| {
             editor.set_theme(theme.clone());
         });
@@ -5015,7 +5021,7 @@ impl EditorAreaView {
                     .with_minimap(self.minimap_enabled)
                     .with_word_wrap(self.word_wrap_mode)
                     .with_word_wrap_column(self.word_wrap_column);
-                let theme = ThemeService::default_dark_theme();
+                let theme = self.color_theme.clone();
                 v.set_language(&lang_id, theme, &self.grammar_registry);
                 v
             } else {
@@ -6015,7 +6021,7 @@ impl EditorAreaView {
                 .with_minimap(self.minimap_enabled)
                 .with_word_wrap(self.word_wrap_mode)
                 .with_word_wrap_column(self.word_wrap_column);
-            let theme = ThemeService::default_dark_theme();
+            let theme = self.color_theme.clone();
             editor.set_language(grammar.language_id(), theme, &self.grammar_registry);
             if let Some(cfg) = self.language_configs.get(grammar.language_id()).cloned() {
                 editor.set_language_config(Some(cfg));
@@ -6042,7 +6048,7 @@ impl EditorAreaView {
                     .with_minimap(self.minimap_enabled)
                     .with_word_wrap(self.word_wrap_mode)
                     .with_word_wrap_column(self.word_wrap_column);
-                let theme = ThemeService::default_dark_theme();
+                let theme = self.color_theme.clone();
                 v.set_language(&lang_id, theme, &self.grammar_registry);
                 v
             } else {
@@ -6578,13 +6584,18 @@ impl EditorAreaView {
 
             let tab_bar_rect =
                 Rect::from_xywh(group_rect.min_x(), group_rect.min_y(), group_rect.width(), tab_bar_h);
+            let modern = theme.modern;
+            let (strip_bg, strip_border) = if modern.enabled && modern.pill_tabs {
+                (theme.editor_background, theme.editor_background)
+            } else if modern.enabled {
+                (modern.tab_strip_bg, modern.card_border)
+            } else {
+                (theme.chrome.tabs_header_bg, theme.chrome.tabs_header_border)
+            };
             scene.push_finite_quad(
                 Quad::new(tab_bar_rect)
-                    .with_background(theme.chrome.tabs_header_bg)
-                    .with_border_edges(
-                        theme.chrome.tabs_header_border,
-                        Edges::new(0.0, 0.0, 1.0, 0.0),
-                    ),
+                    .with_background(strip_bg)
+                    .with_border_edges(strip_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
             );
 
             let multi_selected = group.selected_tabs.len() > 1;
@@ -6635,7 +6646,7 @@ impl EditorAreaView {
                     );
                 } else if is_multi_sel {
                     tab_quad = tab_quad.with_border_edges(
-                        theme.activity_bar_active_border,
+                        theme.focus_border,
                         Edges::new(1.0, 1.0, 1.0, 1.0),
                     );
                 } else {
@@ -6644,7 +6655,18 @@ impl EditorAreaView {
                         Edges::new(0.0, 1.0, 1.0, 0.0),
                     );
                 }
-                scene.push_quad(tab_quad);
+                if modern.enabled {
+                    crate::workbench_view::push_part_tab(
+                        scene,
+                        tab_rect,
+                        is_active,
+                        is_hovered || is_multi_sel,
+                        theme.tab_active_bg,
+                        theme,
+                    );
+                } else {
+                    scene.push_quad(tab_quad);
+                }
 
                 let fg_color = if is_active || is_multi_sel {
                     theme.tab_active_fg
@@ -6873,7 +6895,7 @@ impl EditorAreaView {
             }
 
             if !group.tabs.is_empty() {
-                let (split, more) = title_action_rects(group_rect);
+                let (split, more) = title_action_rects(group_rect, self.tab_row_height);
                 let action_bg_x = if group.is_locked {
                     split.min_x() - 24.0
                 } else {
@@ -6884,9 +6906,9 @@ impl EditorAreaView {
                         action_bg_x,
                         group_rect.min_y(),
                         (group_rect.max_x() - action_bg_x).max(0.0),
-                        Self::TAB_ROW_HEIGHT - 1.0,
+                        self.tab_row_height - 1.0,
                     ))
-                    .with_background(theme.chrome.tabs_header_bg),
+                    .with_background(strip_bg),
                 );
                 if let Some(lock_rect) = self.lock_badge_rect_for_group(group_id, group_rect) {
                     let _ = push_label_glyph_runs(
@@ -6896,7 +6918,7 @@ impl EditorAreaView {
                         lock_rect,
                         font,
                         font.font_size,
-                        theme.activity_bar_active_border,
+                        theme.focus_border,
                         false,
                         false,
                         false,
@@ -6963,7 +6985,7 @@ impl EditorAreaView {
                                 if let Some((_, tr, _)) = rects.get(target_index) {
                                     scene.push_finite_quad(
                                         Quad::new(Rect::from_xywh(tr.min_x(), tr.min_y(), 3.0, tr.height()))
-                                            .with_background(theme.activity_bar_active_border),
+                                            .with_background(theme.focus_border),
                                     );
                                 }
                             }
@@ -6973,7 +6995,7 @@ impl EditorAreaView {
                                 scene.push_finite_quad(
                                     Quad::new(grect)
                                         .with_background(Rgba::new(0.0, 0.48, 0.8, 0.16))
-                                        .with_border_edges(theme.activity_bar_active_border, Edges::all(2.0)),
+                                        .with_border_edges(theme.focus_border, Edges::all(2.0)),
                                 );
                             }
                         }
@@ -6998,7 +7020,7 @@ impl EditorAreaView {
                                 scene.push_finite_quad(
                                     Quad::new(preview)
                                         .with_background(Rgba::new(0.0, 0.48, 0.8, 0.22))
-                                        .with_border_edges(theme.activity_bar_active_border, Edges::all(2.0)),
+                                        .with_border_edges(theme.focus_border, Edges::all(2.0)),
                                 );
                             }
                         }
@@ -7162,7 +7184,7 @@ impl View for EditorAreaView {
                         .group_by_id(group_id)
                         .is_some_and(|group| !group.tabs.is_empty());
                     if has_tabs && mouse.button == MouseButton::Left {
-                        let (split, more) = title_action_rects(group_rect);
+                        let (split, more) = title_action_rects(group_rect, self.tab_row_height);
                         if split.contains(mouse.position) {
                             self.last_action = Some(EditorAreaAction::TitleCommand(
                                 "workbench.action.splitEditor".to_string(),

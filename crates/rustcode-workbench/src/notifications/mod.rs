@@ -1373,15 +1373,13 @@ impl NotificationsOverlay {
                 18.0,
                 18.0,
             );
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "✕".to_string(),
-                    Point::new(dis_r.min_x() + 3.0, dis_r.min_y() + 1.0),
-                    dis_r,
-                    theme.tab_inactive_fg,
-                    font.font_size * 0.85,
-                )
-                .with_font_metrics(font),
+            crate::hover::push_centered_codicon(
+                scene,
+                "$(close)",
+                dis_r,
+                16.0,
+                theme.tab_inactive_fg,
+                font,
             );
             if let Some(clipped) = dis_r.intersect(&body_rect) {
                 hits.push((clipped, NotificationHitTarget::Dismiss { id: notif.id.clone() }));
@@ -1662,7 +1660,7 @@ fn draw_progress_bar(
                 );
                 scene.push_finite_quad(
                     Quad::new(fill)
-                        .with_background(theme.activity_bar_active_border)
+                        .with_background(theme.interactive.progress_bar_bg)
                         .with_corner_radius(2.0),
                 );
             }
@@ -1674,7 +1672,7 @@ fn draw_progress_bar(
             let seg = Rect::from_xywh(track.min_x() + offset, track.min_y(), seg_w, track.height());
             scene.push_finite_quad(
                 Quad::new(seg)
-                    .with_background(theme.activity_bar_active_border)
+                    .with_background(theme.interactive.progress_bar_bg)
                     .with_corner_radius(2.0),
             );
         }
@@ -1855,17 +1853,13 @@ impl View for NotificationsOverlay {
 
             // Dismiss [✕] button
             if card.dismiss_rect.width() > 0.0 && card.dismiss_rect.height() > 0.0 {
-                let tx = (card.dismiss_rect.min_x() + 4.0).min(card.dismiss_rect.max_x());
-                let ty = (card.dismiss_rect.min_y() + 2.0).min(card.dismiss_rect.max_y());
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "✕".to_string(),
-                        Point::new(tx, ty),
-                        card.dismiss_rect,
-                        theme.tab_inactive_fg,
-                        font.font_size * 0.9,
-                    )
-                    .with_font_metrics(font),
+                crate::hover::push_centered_codicon(
+                    scene,
+                    "$(close)",
+                    card.dismiss_rect,
+                    16.0,
+                    theme.tab_inactive_fg,
+                    font,
                 );
             }
 
@@ -1879,7 +1873,7 @@ impl View for NotificationsOverlay {
                     side,
                 );
                 let border = if focused {
-                    theme.activity_bar_active_border
+                    theme.focus_border
                 } else {
                     theme.widgets.widget_border
                 };
@@ -1917,7 +1911,7 @@ impl View for NotificationsOverlay {
                     continue;
                 }
                 let (border, border_w) = if focused == Some(index) {
-                    (theme.activity_bar_active_border, 2.0)
+                    (theme.focus_border, 2.0)
                 } else {
                     (theme.chrome.button_border, 1.0)
                 };
@@ -3284,7 +3278,7 @@ impl View for PromptOverlay {
                         font,
                         font.font_size,
                         theme.command_palette_fg,
-                        theme.activity_bar_active_border,
+                        theme.interactive.list_highlight_fg,
                     );
                 }
                 theme.push_scrollbar(
@@ -4188,7 +4182,7 @@ mod tests {
         assert!(scene
             .glyph_runs()
             .iter()
-            .any(|r| r.bold && r.color == theme.activity_bar_active_border));
+            .any(|r| r.bold && r.color == theme.interactive.list_highlight_fg));
 
         // Pressing Enter submits the fuzzy-matched item
         overlay.handle_event(
@@ -4349,7 +4343,9 @@ mod tests {
                 SceneNode::PopClip => {
                     assert!(active_clips.pop().is_some(), "unbalanced PopClip");
                 }
-                SceneNode::GlyphRun(run) if run.text != "✕" => {
+                SceneNode::GlyphRun(run)
+                    if run.text != rustcode_platform::render::codicon("close").unwrap().to_string() =>
+                {
                     saw_message_run = true;
                     let clip = active_clips
                         .last()

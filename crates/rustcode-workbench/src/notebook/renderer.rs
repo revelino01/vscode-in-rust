@@ -1014,7 +1014,7 @@ pub fn render_cell_outputs(
     let accent = if has_err {
         theme.editor_error_foreground
     } else {
-        theme.activity_bar_active_border
+        theme.focus_border
     };
     scene.push_finite_quad(
         Quad::new(out_rect)

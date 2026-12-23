@@ -595,7 +595,7 @@ impl View for SimpleBrowserView {
                 .with_background(theme.editor_background)
                 .with_border(
                     if self.url_focused {
-                        theme.activity_bar_active_border
+                        theme.focus_border
                     } else {
                         theme.panel_border
                     },

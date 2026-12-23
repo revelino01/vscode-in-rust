@@ -1893,7 +1893,7 @@ impl View for NotebookEditorView {
                     };
                     scene.push_finite_quad(
                         Quad::new(Rect::from_xywh(card_x, bar_y, card_w, 3.0))
-                            .with_background(theme.activity_bar_active_border),
+                            .with_background(theme.focus_border),
                     );
                 }
             }
@@ -1903,7 +1903,7 @@ impl View for NotebookEditorView {
                 let is_active = self.active_cell_index == Some(idx);
                 let is_editing_this = is_active && self.editing_cell;
                 let border_color = if is_active {
-                    theme.activity_bar_active_border
+                    theme.focus_border
                 } else {
                     theme.chrome.notebook_cell_border
                 };

@@ -32,6 +32,7 @@ use crate::hover::{
 };
 use parking_lot::RwLock;
 use rustcode_ext_host::scm::ExtSourceControlState;
+use crate::editor_area::truncate_plain_text_to_width;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, render_ime_preedit, CursorShape, Edges,
@@ -2058,12 +2059,15 @@ impl ScmView {
                 provider.groups.iter().map(|g| g.resource_states.len()).sum()
             });
             let prov_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
-            let prov_title = if badge_count > 0 {
-                format!("{} ({})", provider.label.to_uppercase(), badge_count)
-            } else {
-                provider.label.to_uppercase()
-            };
-            render_section_header(scene, prov_hdr, false, &prov_title, theme, font);
+            render_section_header(
+                scene,
+                prov_hdr,
+                false,
+                &provider.label,
+                Some(badge_count),
+                theme,
+                font,
+            );
             y += section_h + 2.0;
 
             if provider.input_box.visible && y + 24.0 <= bounds.max_y() {
@@ -2164,15 +2168,12 @@ impl ScmView {
                     break;
                 }
                 let g_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
-                render_section_header(
+                render_group_row(
                     scene,
                     g_hdr,
                     false,
-                    &format!(
-                        "{} ({})",
-                        group.label.to_uppercase(),
-                        group.resource_states.len()
-                    ),
+                    &group.label,
+                    group.resource_states.len(),
                     theme,
                     font,
                 );
@@ -2249,16 +2250,8 @@ impl View for ScmView {
         let header_h = 28.0;
 
         let is_active = self.is_repo_active();
-        let title_text = if is_active {
-            match self.branch_name() {
-                Some(branch) => self
-                    .localizer
-                    .localize("scm.titleBranch", "Source Control: {0}", &[branch]),
-                None => self.localizer.t("scm.title", "Source Control"),
-            }
-        } else {
-            self.localizer.t("scm.title", "Source Control")
-        };
+        // The branch is in the status bar and the graph; the title stays plain, as in VS Code.
+        let title_text = self.localizer.t("scm.title", "Source Control");
 
         let title_right_reserve = if is_active { 120.0 } else { 16.0 };
         let title_w = (bounds.width() - 12.0 - title_right_reserve).max(0.0);
@@ -2275,9 +2268,10 @@ impl View for ScmView {
                         font.line_height.min(header_h),
                     ),
                     theme.sidebar_header_fg,
-                    font.font_size * 0.85,
+                    theme.modern.title_size(font.font_size),
                 )
-                .with_font_metrics(font),
+                .with_font_metrics(font)
+                .with_style(theme.modern.enabled, false, false),
             );
         }
 
@@ -2531,10 +2525,15 @@ impl View for ScmView {
             }
             scene.pop_clip();
         }
-        cur_y += input_h + 2.0;
+        cur_y += input_h + 6.0;
 
-        // Character counter / ruler bar below commit input
-        {
+        // The subject counter shows up only when the subject gets too long.
+        let subject_is_long = {
+            let input_guard = self.input_state.read();
+            CommitInputState::subject_char_count(&self.commit_message)
+                > input_guard.subject_warn_limit
+        };
+        if subject_is_long {
             let input_guard = self.input_state.read();
             let counter_str = input_guard.counter_label(&self.commit_message);
             let remaining = input_guard.subject_chars_remaining(&self.commit_message);
@@ -2560,7 +2559,9 @@ impl View for ScmView {
                 .with_font_metrics(font),
             );
         }
-        cur_y += 15.0;
+        if subject_is_long {
+            cur_y += 15.0;
+        }
 
         // 4. Commit button, with an arrow for the other kinds of commit, as in VS Code.
         let commit_btn_h = 28.0;
@@ -2785,13 +2786,14 @@ impl View for ScmView {
                 let hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, hdr, ScmClickTarget::ToggleReposSection);
                 render_section_header(
-                    scene,
-                    hdr,
-                    self.multi_repo.collapsed,
-                    &format!("REPOSITORIES ({})", self.multi_repo.repos.len()),
-                    theme,
-                    font,
-                );
+                scene,
+                hdr,
+                self.multi_repo.collapsed,
+                "Repositories",
+                Some(self.multi_repo.repos.len()),
+                theme,
+                font,
+            );
                 y += section_h;
                 if !self.multi_repo.collapsed {
                     for (idx, rentry) in self.multi_repo.repos.iter().enumerate() {
@@ -2830,14 +2832,15 @@ impl View for ScmView {
             if !merge_indices.is_empty() {
                 let hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, hdr_rect, ScmClickTarget::ToggleMergeChanges);
-                render_section_header(
-                    scene,
-                    hdr_rect,
-                    self.merge_collapsed,
-                    &format!("MERGE CHANGES ({})", merge_indices.len()),
-                    theme,
-                    font,
-                );
+                render_group_row(
+                scene,
+                hdr_rect,
+                self.merge_collapsed,
+                "Merge Changes",
+                merge_indices.len(),
+                theme,
+                font,
+            );
                 y += section_h;
 
                 if !self.merge_collapsed {
@@ -2862,19 +2865,24 @@ impl View for ScmView {
             }
 
             // 5b. STAGED CHANGES
+            // VS Code leaves the group out while nothing is staged.
+            let show_staged = !self.repo.staged.is_empty();
+            if show_staged {
             let staged_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
             push_tree_target(&mut targets, staged_hdr_rect, ScmClickTarget::ToggleStaged);
-            render_section_header(
+            render_group_row(
                 scene,
                 staged_hdr_rect,
                 self.staged_collapsed,
-                &format!("STAGED CHANGES ({})", self.repo.staged.len()),
+                "Staged Changes",
+                self.repo.staged.len(),
                 theme,
                 font,
             );
             y += section_h;
+            }
 
-            if !self.staged_collapsed {
+            if show_staged && !self.staged_collapsed {
                 match self.view_mode {
                     ScmViewMode::List => {
                         for (idx, entry) in self.repo.staged.iter().enumerate() {
@@ -2968,16 +2976,19 @@ impl View for ScmView {
                     }
                 }
             }
-            y += 6.0;
+            if show_staged {
+                y += 6.0;
+            }
 
             // 6. CHANGES
             let changes_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
             push_tree_target(&mut targets, changes_hdr_rect, ScmClickTarget::ToggleChanges);
-            render_section_header(
+            render_group_row(
                 scene,
                 changes_hdr_rect,
                 self.changes_collapsed,
-                &format!("CHANGES ({})", regular_indices.len()),
+                "Changes",
+                regular_indices.len(),
                 theme,
                 font,
             );
@@ -3125,14 +3136,15 @@ impl View for ScmView {
             if self.untracked_mode == UntrackedChangesMode::Separate {
                 let untracked_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, untracked_hdr_rect, ScmClickTarget::ToggleUntracked);
-                render_section_header(
-                    scene,
-                    untracked_hdr_rect,
-                    self.untracked_collapsed,
-                    &format!("UNTRACKED ({})", self.repo.untracked.len()),
-                    theme,
-                    font,
-                );
+                render_group_row(
+                scene,
+                untracked_hdr_rect,
+                self.untracked_collapsed,
+                "Untracked Changes",
+                self.repo.untracked.len(),
+                theme,
+                font,
+            );
                 y += section_h;
 
                 if !self.untracked_collapsed {
@@ -3178,11 +3190,21 @@ impl View for ScmView {
                 y += 6.0;
                 let graph_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, graph_hdr, ScmClickTarget::ToggleGraphSection);
-                let title = format!(
-                    "GRAPH  ↓{} ↑{}",
-                    self.ahead_behind.behind, self.ahead_behind.ahead
+                let (ahead, behind) = (self.ahead_behind.ahead, self.ahead_behind.behind);
+                let title = if ahead + behind > 0 {
+                    format!("Graph  ↓{behind} ↑{ahead}")
+                } else {
+                    "Graph".to_string()
+                };
+                render_section_header(
+                    scene,
+                    graph_hdr,
+                    self.graph_collapsed,
+                    &title,
+                    None,
+                    theme,
+                    font,
                 );
-                render_section_header(scene, graph_hdr, self.graph_collapsed, &title, theme, font);
                 y += section_h;
 
                 if !self.graph_collapsed {
@@ -3192,7 +3214,9 @@ impl View for ScmView {
                             if self.selected_commit_hash.as_deref() == Some(grow.commit.hash.as_str())
                             {
                                 scene.push_quad(
-                                    Quad::new(rrect).with_background(theme.editor_selection),
+                                    Quad::new(theme.modern.row_rect(rrect))
+                                        .with_background(theme.interactive.list_inactive_selection_bg)
+                                        .with_corner_radius(theme.modern.item_radius()),
                                 );
                             }
                             push_tree_target(&mut targets, rrect, ScmClickTarget::GraphCommitRow(idx));
@@ -3213,6 +3237,14 @@ impl View for ScmView {
                                     .with_background(graph_rail_color(grow.color_index))
                                     .with_corner_radius(3.5),
                             );
+                            if grow.badges.iter().any(|b| b.kind == GraphRefKind::Head) {
+                                // HEAD is a ring.
+                                scene.push_quad(
+                                    Quad::new(Rect::from_xywh(dot_x + 1.5, y + 9.0, 4.0, 4.0))
+                                        .with_background(theme.sidebar_bg)
+                                        .with_corner_radius(2.0),
+                                );
+                            }
 
                             let max_lanes = grow
                                 .active_lanes
@@ -3221,50 +3253,89 @@ impl View for ScmView {
                                 .max()
                                 .unwrap_or(1)
                                 .min(5);
-                            let mut text_x = rail_base_x + max_lanes as f32 * lane_w + 6.0;
+                            let text_x = rail_base_x + max_lanes as f32 * lane_w + 6.0;
 
-                            // Ref badges (HEAD, branches, tags)
+                            // Ref pills (branches, tags) at the right edge, as in VS Code.
+                            let mut right = bounds.max_x() - 8.0;
                             for badge in grow.badges.iter().take(2) {
-                                let bsize = font.font_size * 0.7;
-                                let bw = font.text_width_sized(&badge.label, bsize) + 6.0;
-                                if text_x + bw < bounds.max_x() - 40.0 {
-                                    let bcolor = match badge.kind {
-                                        GraphRefKind::Head => Rgba::new(0.18, 0.50, 0.32, 0.85),
-                                        GraphRefKind::LocalBranch => Rgba::new(0.20, 0.42, 0.70, 0.85),
-                                        GraphRefKind::RemoteBranch => Rgba::new(0.42, 0.30, 0.62, 0.85),
-                                        GraphRefKind::Tag => Rgba::new(0.62, 0.44, 0.16, 0.85),
-                                    };
-                                    let brect = Rect::from_xywh(text_x, y + 3.0, bw, 15.0);
-                                    scene.push_quad(
-                                        Quad::new(brect)
-                                            .with_background(bcolor)
-                                            .with_corner_radius(2.0),
-                                    );
-                                    scene.push_text(
-                                        GlyphRun::new(
-                                            badge.label.clone(),
-                                            Point::new(text_x + 3.0, y + 4.0),
-                                            brect,
-                                            theme.editor_foreground,
-                                            bsize,
-                                        )
-                                        .with_font_metrics(font),
-                                    );
-                                    text_x += bw + 4.0;
+                                let name = badge
+                                    .label
+                                    .strip_prefix("HEAD → ")
+                                    .unwrap_or(&badge.label);
+                                let icon = match badge.kind {
+                                    GraphRefKind::Head => "$(target)",
+                                    GraphRefKind::LocalBranch => "$(git-branch)",
+                                    GraphRefKind::RemoteBranch => "$(cloud)",
+                                    GraphRefKind::Tag => "$(tag)",
+                                };
+                                let label = format!("{icon} {}", name.trim_start_matches("🏷 "));
+                                let size = font.font_size * 0.85;
+                                let pill_w = measure_label_width(&label, font, size) + 12.0;
+                                if right - pill_w < text_x + 48.0 {
+                                    break;
                                 }
+                                let pill = Rect::from_xywh(right - pill_w, y + 2.0, pill_w, 18.0);
+                                let bg = graph_rail_color(grow.color_index);
+                                let luma = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+                                let fg = if luma > 0.5 { Rgba::black() } else { Rgba::white() };
+                                scene.push_finite_quad(
+                                    Quad::new(pill).with_background(bg).with_corner_radius(9.0),
+                                );
+                                let pill_font = font.clone().with_line_height(18.0);
+                                let _ = push_label_glyph_runs(
+                                    scene,
+                                    &label,
+                                    Point::new(pill.min_x() + 6.0, pill.min_y()),
+                                    pill,
+                                    &pill_font,
+                                    size,
+                                    fg,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                                right -= pill_w + 4.0;
                             }
 
-                            let avail_w = (bounds.max_x() - text_x - 8.0).max(0.0);
-                            if avail_w > 12.0 {
-                                let summary =
-                                    format!("{} {}", grow.commit.short_hash, grow.commit.subject);
-                                scene.push_text(
+                            // Subject, then the author in the description colour.
+                            let ty = y + ((row_h - font.line_height) * 0.5).max(0.0);
+                            let subject = truncate_plain_text_to_width(
+                                &grow.commit.subject,
+                                (right - text_x - 6.0).max(0.0),
+                                font,
+                                font.font_size,
+                            );
+                            let subject_w = font.text_width_sized(&subject, font.font_size);
+                            // The current commit stands out, as its hollow dot does.
+                            let is_head = grow.badges.iter().any(|b| b.kind == GraphRefKind::Head);
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    subject,
+                                    Point::new(text_x, ty),
+                                    Rect::from_xywh(text_x, ty, subject_w, font.line_height),
+                                    theme.sidebar_fg,
+                                    font.font_size,
+                                )
+                                .with_font_metrics(font)
+                                .with_style(is_head, false, false),
+                            );
+                            let author_x = text_x + subject_w + 8.0;
+                            let author_size = font.font_size * 0.9;
+                            let author = truncate_plain_text_to_width(
+                                &grow.commit.author,
+                                (right - author_x - 6.0).max(0.0),
+                                font,
+                                author_size,
+                            );
+                            if !author.is_empty() {
+                                let w = font.text_width_sized(&author, author_size);
+                                scene.push_finite_text(
                                     GlyphRun::new(
-                                        summary,
-                                        Point::new(text_x, y + 3.0),
-                                        Rect::from_xywh(text_x, y + 3.0, avail_w, row_h),
-                                        theme.editor_foreground,
-                                        font.font_size * 0.8,
+                                        author,
+                                        Point::new(author_x, ty),
+                                        Rect::from_xywh(author_x, ty, w, font.line_height),
+                                        theme.chrome.description_fg,
+                                        author_size,
                                     )
                                     .with_font_metrics(font),
                                 );
@@ -3281,13 +3352,14 @@ impl View for ScmView {
                 let sub_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, sub_hdr, ScmClickTarget::ToggleSubmodulesSection);
                 render_section_header(
-                    scene,
-                    sub_hdr,
-                    self.submodules_collapsed,
-                    &format!("SUBMODULES ({})", self.submodules.len()),
-                    theme,
-                    font,
-                );
+                scene,
+                sub_hdr,
+                self.submodules_collapsed,
+                "Submodules",
+                Some(self.submodules.len()),
+                theme,
+                font,
+            );
                 y += section_h;
                 if !self.submodules_collapsed {
                     for sm in &self.submodules {
@@ -3319,13 +3391,14 @@ impl View for ScmView {
                 let wt_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
                 push_tree_target(&mut targets, wt_hdr, ScmClickTarget::ToggleWorktreesSection);
                 render_section_header(
-                    scene,
-                    wt_hdr,
-                    self.worktrees_collapsed,
-                    &format!("WORKTREES ({})", self.worktrees.len()),
-                    theme,
-                    font,
-                );
+                scene,
+                wt_hdr,
+                self.worktrees_collapsed,
+                "Worktrees",
+                Some(self.worktrees.len()),
+                theme,
+                font,
+            );
                 y += section_h;
                 if !self.worktrees_collapsed {
                     for wt in &self.worktrees {
@@ -4057,7 +4130,9 @@ impl ScmView {
         } else {
             self.repo.staged.len()
         };
-        h += section_h + staged_rows as f32 * row_h + 6.0;
+        if !self.repo.staged.is_empty() {
+            h += section_h + staged_rows as f32 * row_h + 6.0;
+        }
 
         let changes_rows = if self.changes_collapsed {
             0
@@ -4192,8 +4267,9 @@ impl ScmView {
         };
 
         let file_size = font.font_size;
-        let file_w = font.text_width_sized(&file_name, file_size);
         let avail_file_w = (max_text_right - text_x).max(0.0);
+        let file_name = truncate_plain_text_to_width(&file_name, avail_file_w, font, file_size);
+        let file_w = font.text_width_sized(&file_name, file_size);
 
         if avail_file_w > 0.0 {
             scene.push_text(
@@ -4219,10 +4295,11 @@ impl ScmView {
             let avail_dir_w = (max_text_right - dir_x).max(0.0);
             if avail_dir_w > 8.0 {
                 let dir_size = font.font_size * 0.9;
-                let dir_w = font.text_width_sized(dir_path, dir_size);
+                let dir_text = truncate_plain_text_to_width(dir_path, avail_dir_w, font, dir_size);
+                let dir_w = font.text_width_sized(&dir_text, dir_size);
                 scene.push_text(
                     GlyphRun::new(
-                        dir_path.to_string(),
+                        dir_text,
                         Point::new(dir_x, text_y),
                         Rect::from_xywh(
                             dir_x,
@@ -4289,7 +4366,9 @@ impl ScmView {
         if self.row_is_selected(row) {
             *self.selected_row_rect.write() = Some(row_rect);
             scene.push_finite_quad(
-                Quad::new(row_rect).with_background(theme.interactive.list_inactive_selection_bg),
+                Quad::new(theme.modern.row_rect(row_rect))
+                    .with_background(theme.interactive.list_inactive_selection_bg)
+                    .with_corner_radius(theme.modern.item_radius()),
             );
         } else if is_hovered(self.hover_pos, row_rect) {
             push_list_hover(scene, row_rect, theme);
@@ -4958,43 +5037,59 @@ fn push_centered_icon(
     );
 }
 
+/// Top-level section of the view (Graph, Repositories, ...).
 fn render_section_header(
     scene: &mut Scene,
     rect: Rect,
     collapsed: bool,
     title: &str,
+    count: Option<usize>,
     theme: &WorkbenchThemeStyles,
     font: &FontMetrics,
 ) {
-    scene.push_quad(
-        Quad::new(rect)
-            .with_background(theme.chrome.side_section_bg)
-            .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
-    );
+    crate::section::push_section_header(scene, rect, collapsed, false, title, count, theme, font);
+}
+
+/// A resource group ("Staged Changes", "Changes"): a plain tree row with a count badge.
+fn render_group_row(
+    scene: &mut Scene,
+    rect: Rect,
+    collapsed: bool,
+    title: &str,
+    count: usize,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+) {
     let chevron = if collapsed {
         "$(chevron-right)"
     } else {
         "$(chevron-down)"
     };
-    let full = format!("{chevron} {title}");
-    let size = (font.font_size * 0.82).max(10.0);
     let text_y = rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0);
     let _ = push_label_glyph_runs(
         scene,
-        &full,
+        &format!("{chevron} {title}"),
         Point::new(rect.min_x() + 8.0, text_y),
         Rect::from_xywh(
             rect.min_x() + 8.0,
             rect.min_y(),
-            (rect.width() - 16.0).max(0.0),
+            (rect.width() - 48.0).max(0.0),
             rect.height(),
         ),
         font,
-        size,
-        theme.sidebar_header_fg,
-        true,
+        font.font_size,
+        theme.sidebar_fg,
         false,
         false,
+        false,
+    );
+    crate::section::push_count_badge(
+        scene,
+        count,
+        rect.max_x() - 8.0,
+        rect.min_y() + rect.height() * 0.5,
+        theme,
+        font,
     );
 }
 
@@ -5121,8 +5216,8 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("CHANGES (2)"));
-        assert!(!scene.contains_text("UNTRACKED"));
+        assert!(scene.contains_text("Changes"));
+        assert!(!scene.contains_text("Untracked"));
 
         // Discarding the untracked row from Changes deletes the file after the prompt.
         assert_eq!(
@@ -5161,8 +5256,8 @@ mod tests {
         assert!(scene.contains_text("Source Control"));
         assert!(scene.contains_text("Open Folder"));
         assert!(!scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(!scene.contains_text("STAGED CHANGES"));
-        assert!(!scene.contains_text("UNTRACKED"));
+        assert!(!scene.contains_text("Staged Changes"));
+        assert!(!scene.contains_text("Untracked"));
         assert!(scm.target_rect(ScmClickTarget::CommitButton).is_none());
     }
 
@@ -5181,8 +5276,8 @@ mod tests {
 
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("Source Control: main"));
-        assert!(scene.contains_text("STAGED CHANGES (1)"));
+        assert!(scene.contains_text("Source Control"));
+        assert!(scene.contains_text("Staged Changes"));
 
         // Focus and type multiline message using Enter for newline and Ctrl+Enter to commit
         scm.commit_input_focused = true;
@@ -5461,7 +5556,7 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("REPOSITORIES (2)"));
+        assert!(scene.contains_text("REPOSITORIES"));
         assert!(scene.contains_text("src (1)"));
 
         // 3. Commit graph lanes & badges

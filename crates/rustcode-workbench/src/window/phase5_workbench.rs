@@ -318,7 +318,10 @@ impl WorkbenchWindow {
             .unwrap_or(true);
         let zen_restore = self.config.get::<bool>("zenMode.restore").unwrap_or(true);
 
+        let modern = self.theme_styles().modern;
         self.view.layout.mutate(|l| {
+            l.modern_ui = modern.enabled;
+            l.modern_compact = modern.compact;
             l.set_sidebar_location(sidebar_loc);
             if !l.zen_mode {
                 l.set_activity_bar_location(activity_loc);
@@ -335,6 +338,9 @@ impl WorkbenchWindow {
         });
 
         let eff_ab_loc = self.view.layout.activity_bar_location;
+        self.view.activity_bar.modern = modern.enabled;
+        self.view.status_bar.modern = modern.enabled;
+        self.view.editor_area.tab_row_height = if modern.enabled { 32.0 } else { 35.0 };
         self.view.activity_bar.set_location(eff_ab_loc);
         self.view.activity_bar.set_sidebar_location(sidebar_loc);
 

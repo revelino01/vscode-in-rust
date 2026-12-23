@@ -1041,7 +1041,7 @@ impl View for MemoryHexView {
             if save_rect.is_finite_positive() {
                 scene.push_finite_quad(
                     Quad::new(save_rect)
-                        .with_background(theme.activity_bar_active_border)
+                        .with_background(theme.focus_border)
                         .with_corner_radius(3.0),
                 );
                 scene.push_finite_text(

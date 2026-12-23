@@ -19,7 +19,22 @@ pub const TOOLBAR_HOVER_RADIUS: f32 = 5.0;
 /// Paint the `list.hoverBackground` row highlight.
 pub fn push_list_hover(scene: &mut Scene, rect: Rect, theme: &WorkbenchThemeStyles) {
     if rect.is_finite_positive() {
-        scene.push_finite_quad(Quad::new(rect).with_background(theme.list_hover_bg));
+        scene.push_finite_quad(
+            Quad::new(theme.modern.row_rect(rect))
+                .with_background(theme.list_hover_bg)
+                .with_corner_radius(theme.modern.item_radius()),
+        );
+    }
+}
+
+/// Paint the background of the selected list row.
+pub fn push_list_selection(scene: &mut Scene, rect: Rect, theme: &WorkbenchThemeStyles) {
+    if rect.is_finite_positive() {
+        scene.push_finite_quad(
+            Quad::new(theme.modern.row_rect(rect))
+                .with_background(theme.list_active_selection_bg)
+                .with_corner_radius(theme.modern.item_radius()),
+        );
     }
 }
 
@@ -48,7 +63,22 @@ pub fn toolbar_hover_rect(slot: Rect) -> Rect {
 /// Paint the `statusBarItem.hoverBackground` highlight behind a status bar item.
 pub fn push_status_item_hover(scene: &mut Scene, rect: Rect, theme: &WorkbenchThemeStyles) {
     if rect.is_finite_positive() {
-        scene.push_finite_quad(Quad::new(rect).with_background(theme.statusbar_item_hover_bg));
+        // The Modern UI rounds the highlight and keeps it 22 px high inside its taller bar.
+        let inset = if theme.modern.enabled {
+            ((rect.height() - 22.0) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        scene.push_finite_quad(
+            Quad::new(Rect::from_xywh(
+                rect.min_x(),
+                rect.min_y() + inset,
+                rect.width(),
+                rect.height() - inset * 2.0,
+            ))
+            .with_background(theme.statusbar_item_hover_bg)
+            .with_corner_radius(theme.modern.item_radius()),
+        );
     }
 }
 

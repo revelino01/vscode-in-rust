@@ -1387,6 +1387,15 @@ impl ExtensionsSidebarView {
         items
     }
 
+    /// Marketplace results show for a search. Without one VS Code lists the popular extensions,
+    /// and only until the first extension is installed.
+    fn show_marketplace_section(&self, parsed: &ParsedExtensionQuery) -> bool {
+        if self.show_running_extensions || parsed.only_installed || parsed.only_recommended {
+            return false;
+        }
+        !self.search_query.trim().is_empty() || self.installed.is_empty()
+    }
+
     fn show_recommended_section(&self, parsed: &ParsedExtensionQuery) -> bool {
         if self.show_running_extensions {
             return false;
@@ -2080,7 +2089,7 @@ impl ExtensionsSidebarView {
         let parsed = self.parsed_query();
         let show_installed = !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
         let show_recommended = self.show_recommended_section(&parsed);
-        let show_marketplace = !parsed.only_installed && !parsed.only_recommended;
+        let show_marketplace = self.show_marketplace_section(&parsed);
 
         let installed_count = self.filtered_installed().len();
         let recommended_count = if show_recommended {
@@ -2173,8 +2182,7 @@ impl ExtensionsSidebarView {
         let show_installed =
             !self.show_running_extensions && !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
         let show_recommended = self.show_recommended_section(&parsed);
-        let show_marketplace =
-            !self.show_running_extensions && !parsed.only_installed && !parsed.only_recommended;
+        let show_marketplace = self.show_marketplace_section(&parsed);
 
         let installed_items = self.filtered_installed();
         let recommended_items = if show_recommended {
@@ -2446,65 +2454,16 @@ impl ExtensionsSidebarView {
         title: &str,
         count: usize,
     ) {
-        scene.push_finite_quad(
-            Quad::new(rect)
-                .with_background(theme.chrome.side_section_bg)
-                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
-        );
-        let chevron = if collapsed {
-            "$(chevron-right)"
-        } else {
-            "$(chevron-down)"
-        };
-        let label = format!("{} {} ({})", chevron, title, count);
-        let sz = (font.font_size * 0.82).max(10.0);
-        let pill_reserve = if count > 0 { 32.0 } else { 8.0 };
-        let text_y = rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0);
-        let _ = push_label_glyph_runs(
+        crate::section::push_section_header(
             scene,
-            &label,
-            Point::new(rect.min_x() + 8.0, text_y),
-            Rect::from_xywh(
-                rect.min_x() + 8.0,
-                rect.min_y() + 2.0,
-                (rect.width() - pill_reserve - 8.0).max(20.0),
-                rect.height() - 4.0,
-            ),
+            rect,
+            collapsed,
+            false,
+            title,
+            Some(count),
+            theme,
             font,
-            sz,
-            theme.sidebar_header_fg,
-            true,
-            false,
-            false,
         );
-
-        // Right-aligned VS Code count pill badge
-        if count > 0 {
-            let cnt_str = count.to_string();
-            let badge_sz = (font.font_size * 0.74).max(9.0);
-            let bw = (font.text_width_sized(&cnt_str, badge_sz) + 10.0).max(18.0);
-            let bh = 16.0;
-            let badge_rect = Rect::from_xywh(
-                rect.max_x() - bw - 8.0,
-                rect.min_y() + (rect.height() - bh) * 0.5,
-                bw,
-                bh,
-            );
-            scene.push_finite_quad(
-                Quad::new(badge_rect)
-                    .with_background(theme.activity_bar_badge_bg)
-                    .with_corner_radius(8.0),
-            );
-            Self::push_centered_pill_text(
-                scene,
-                cnt_str,
-                badge_rect,
-                theme.activity_bar_badge_fg,
-                font,
-                badge_sz,
-                false,
-            );
-        }
     }
 }
 
@@ -2621,9 +2580,10 @@ impl View for ExtensionsSidebarView {
                     font.line_height.min(28.0),
                 ),
                 theme.sidebar_header_fg,
-                font.font_size * 0.85,
+                theme.modern.title_size(font.font_size),
             )
-            .with_font_metrics(font),
+            .with_font_metrics(font)
+            .with_style(theme.modern.enabled, false, false),
         );
 
         let hdr_icon_sz = (font.font_size * 0.95).max(11.0);
@@ -2669,7 +2629,7 @@ impl View for ExtensionsSidebarView {
         let input_h = 26.0;
         let input_rect = layout.search_rect;
         let input_border = if self.search_focused {
-            theme.activity_bar_active_border
+            theme.focus_border
         } else {
             theme.widgets.input_border
         };
@@ -2769,8 +2729,7 @@ impl View for ExtensionsSidebarView {
         let show_installed =
             !self.show_running_extensions && !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
         let show_recommended = self.show_recommended_section(&parsed);
-        let show_marketplace =
-            !self.show_running_extensions && !parsed.only_installed && !parsed.only_recommended;
+        let show_marketplace = self.show_marketplace_section(&parsed);
         let installed_items = self.filtered_installed();
         let recommended_items = if show_recommended {
             self.filtered_recommended()
@@ -2800,15 +2759,13 @@ impl View for ExtensionsSidebarView {
                 .with_style(true, false, false),
             );
             let close_rect = Rect::from_xywh(bounds.max_x() - 24.0, ry - 1.0, 18.0, 18.0);
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "×".to_string(),
-                    Point::new(close_rect.min_x() + 5.0, ry),
-                    close_rect,
-                    theme.sidebar_header_fg,
-                    title_sz,
-                )
-                .with_font_metrics(font),
+            crate::hover::push_centered_codicon(
+                scene,
+                "$(close)",
+                close_rect,
+                16.0,
+                theme.sidebar_header_fg,
+                font,
             );
             Self::push_clipped_target(
                 &mut targets,
@@ -3002,7 +2959,7 @@ impl View for ExtensionsSidebarView {
                 scene.push_finite_quad(
                     Quad::new(banner_rect)
                         .with_background(theme.panel_bg)
-                        .with_border(theme.activity_bar_active_border, 1.0)
+                        .with_border(theme.focus_border, 1.0)
                         .with_corner_radius(3.0),
                 );
                 let b_sz = (font.font_size * 0.74).max(9.0);
@@ -3074,7 +3031,7 @@ impl View for ExtensionsSidebarView {
                     font,
                     inst_header_rect,
                     self.installed_collapsed,
-                    "INSTALLED",
+                    "Installed",
                     installed_items.len(),
                 );
                 Self::push_clipped_target(
@@ -3117,10 +3074,7 @@ impl View for ExtensionsSidebarView {
                                 .as_deref()
                                 .is_some_and(|s| s.eq_ignore_ascii_case(&item.id));
                             if is_selected {
-                                scene.push_quad(
-                                    Quad::new(row_rect)
-                                        .with_background(theme.list_active_selection_bg),
-                                );
+                                crate::hover::push_list_selection(scene, row_rect, theme);
                             }
                             Self::push_clipped_target(
                                 &mut targets,
@@ -3372,7 +3326,7 @@ impl View for ExtensionsSidebarView {
                     font,
                     rec_header_rect,
                     self.recommended_collapsed,
-                    "RECOMMENDED",
+                    "Recommended",
                     recommended_items.len(),
                 );
                 Self::push_clipped_target(
@@ -3513,9 +3467,11 @@ impl View for ExtensionsSidebarView {
         if show_marketplace {
             let mkt_header_rect = layout.marketplace_header_rect;
             let section_title = if parsed.only_recommended {
-                "RECOMMENDED"
+                "Recommended"
+            } else if self.search_query.trim().is_empty() {
+                "Popular"
             } else {
-                "MARKETPLACE"
+                "Marketplace"
             };
             if mkt_header_rect.max_y() > body_rect.min_y()
                 && mkt_header_rect.min_y() < body_rect.max_y()
@@ -3576,10 +3532,7 @@ impl View for ExtensionsSidebarView {
                                 .as_deref()
                                 .is_some_and(|s| s.eq_ignore_ascii_case(&item.id));
                             if is_selected {
-                                scene.push_quad(
-                                    Quad::new(row_rect)
-                                        .with_background(theme.list_active_selection_bg),
-                                );
+                                crate::hover::push_list_selection(scene, row_rect, theme);
                             }
                             Self::push_clipped_target(
                                 &mut targets,
@@ -4595,8 +4548,8 @@ mod tests {
 
         assert!(scene.contains_text("Extensions"));
         assert!(scene.contains_text("Search Extensions in Marketplace"));
-        assert!(scene.contains_text("INSTALLED (0)"));
-        assert!(scene.contains_text("MARKETPLACE ("));
+        assert!(scene.contains_text("INSTALLED"));
+        assert!(scene.contains_text("POPULAR"));
         assert!(scene.contains_text("rust-analyzer"));
 
         // Click search input and type "python"
@@ -4891,7 +4844,7 @@ mod tests {
 
         let mut scene_inst = Scene::new();
         view.render(bounds, &theme, &font, &mut scene_inst);
-        assert!(scene_inst.contains_text("INSTALLED (1)"));
+        assert!(scene_inst.contains_text("INSTALLED"));
         assert!(scene_inst.contains_text("Installed"));
         assert!(scene_inst.contains_text("Disable"));
 
@@ -5095,7 +5048,7 @@ mod tests {
 
         let mut scene = Scene::new();
         view.render(valid_bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("MARKETPLACE"));
+        assert!(scene.contains_text("POPULAR"));
         for node in scene.nodes() {
             if let SceneNode::Quad(q) = node {
                 assert!(q.bounds.is_finite());

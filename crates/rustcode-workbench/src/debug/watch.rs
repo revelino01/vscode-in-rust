@@ -51,6 +51,11 @@ pub struct WatchSectionState {
 }
 
 impl WatchSectionState {
+    /// Whether there is a watch expression, or one is being added.
+    pub fn has_content(&self) -> bool {
+        !self.expressions.is_empty() || self.add_input_active
+    }
+
     pub fn new() -> Self {
         Self {
             next_id: 1,

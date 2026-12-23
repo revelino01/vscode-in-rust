@@ -351,7 +351,7 @@ pub fn render_find_bar(
     scene.push_finite_quad(
         Quad::new(input_rect)
             .with_background(theme.terminal.background)
-            .with_border(theme.activity_bar_active_border, 1.0)
+            .with_border(theme.focus_border, 1.0)
             .with_corner_radius(2.0),
     );
     let display_q = if find.query.is_empty() {
@@ -405,13 +405,13 @@ pub fn render_find_bar(
         scene.push_finite_quad(
             Quad::new(r)
                 .with_background(if active {
-                    theme.activity_bar_active_border.with_alpha(0.35)
+                    theme.focus_border.with_alpha(0.35)
                 } else {
                     theme.tab_inactive_bg
                 })
                 .with_border(
                     if active {
-                        theme.activity_bar_active_border
+                        theme.focus_border
                     } else {
                         theme.panel_border
                     },
@@ -457,7 +457,7 @@ pub fn render_quick_fix_menu(
     scene.push_finite_quad(
         Quad::new(popup)
             .with_background(theme.sidebar_bg)
-            .with_border(theme.activity_bar_active_border, 1.0)
+            .with_border(theme.focus_border, 1.0)
             .with_corner_radius(4.0),
     );
     scene.push_finite_text(
@@ -839,7 +839,7 @@ pub fn render_tabs_sidebar(
                 scene.push_finite_quad(
                     Quad::new(edit_r)
                         .with_background(theme.terminal.background)
-                        .with_border(theme.activity_bar_active_border, 1.0)
+                        .with_border(theme.focus_border, 1.0)
                         .with_corner_radius(2.0),
                 );
                 scene.push_finite_text(

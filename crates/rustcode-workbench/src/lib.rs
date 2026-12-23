@@ -31,6 +31,7 @@ pub mod quickinput;
 pub mod refactor_preview;
 pub mod remote;
 pub mod scm;
+pub mod section;
 pub mod search;
 pub mod navigation;
 pub mod settings_ui;

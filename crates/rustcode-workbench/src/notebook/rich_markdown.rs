@@ -1166,7 +1166,7 @@ pub fn render_notebook_markdown(
                     Quad::new(box_rect)
                         .with_background(theme.panel_bg)
                         .with_border_edges(
-                            theme.activity_bar_active_border,
+                            theme.focus_border,
                             Edges::new(0.0, 0.0, 0.0, 2.0),
                         )
                         .with_corner_radius(3.0),

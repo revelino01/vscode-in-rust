@@ -557,7 +557,7 @@ impl StatusBarPicker {
         scene.push_finite_quad(
             Quad::new(header_rect)
                 .with_background(theme.widgets.input_bg)
-                .with_border(theme.activity_bar_active_border, 1.0),
+                .with_border(theme.focus_border, 1.0),
         );
         let header_text = if self.filter_query.is_empty() {
             self.title.clone()

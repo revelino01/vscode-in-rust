@@ -504,6 +504,8 @@ pub struct StatusBarView {
     pub is_focused: bool,
     /// Index of the keyboard-focused item within visual left-to-right `ordered_visible_items()`.
     pub focused_item_index: Option<usize>,
+    /// Items keep the Modern UI's padding (`workbench.experimental.modernUI`).
+    pub modern: bool,
     /// Pointer position while it rests over the status bar.
     pub hover_pos: Option<Point>,
     last_font: RwLock<FontMetrics>,
@@ -527,6 +529,7 @@ impl StatusBarView {
             extra_languages: Vec::new(),
             is_focused: false,
             focused_item_index: None,
+            modern: false,
             hover_pos: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
@@ -700,9 +703,10 @@ impl StatusBarView {
     pub fn item_rects(&self, bounds: Rect, font: &FontMetrics) -> Vec<(StatusBarItem, Rect)> {
         let mut result = Vec::new();
         let item_font_size = (font.font_size * 0.9).max(1.0);
+        let edge = if self.modern { 18.0 } else { 8.0 };
 
         // Left items
-        let mut cur_x = bounds.min_x() + 8.0;
+        let mut cur_x = bounds.min_x() + edge;
         for item in self.model.left_items() {
             let mut localized = item.clone();
             localized.text = self.localized_item_text(item);
@@ -715,7 +719,7 @@ impl StatusBarView {
         // Right items: higher priority goes further LEFT in both alignments (VS Code parity),
         // so we lay out lowest priority at the far right edge and step leftward, then reverse
         // to preserve visual left-to-right order in the returned list.
-        let mut right_x = bounds.max_x() - 8.0;
+        let mut right_x = bounds.max_x() - edge;
         let mut right_rects = Vec::new();
         for item in self.model.right_items().into_iter().rev() {
             let mut localized = item.clone();
@@ -892,8 +896,10 @@ impl View for StatusBarView {
         *self.last_font.write() = font.clone();
 
         // Status bar background quad + `statusBar.border` (or `contrastBorder`) top edge
+        // The Modern UI puts the bar on the shell without a line above it.
+        let modern = theme.modern;
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
-        if let Some(border) = theme.statusbar_border {
+        if let Some(border) = theme.statusbar_border.filter(|_| !modern.enabled) {
             scene.push_quad(
                 Quad::new(bounds).with_border_edges(border, Edges::new(1.0, 0.0, 0.0, 0.0)),
             );
@@ -915,7 +921,9 @@ impl View for StatusBarView {
             let mut color = theme.statusbar_fg;
             if item.id == "workbench.status.remoteIndicator" {
                 scene.push_finite_quad(
-                    Quad::new(rect).with_background(theme.chrome.status_remote_bg),
+                    Quad::new(rect)
+                        .with_background(theme.chrome.status_remote_bg)
+                        .with_corner_radius(modern.item_radius()),
                 );
                 color = theme.chrome.status_remote_fg;
             }
@@ -1034,7 +1042,8 @@ mod tests {
         let font = FontMetrics::default_monospace();
         let bounds = Rect::from_xywh(0.0, 578.0, 800.0, 22.0);
 
-        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        let modern =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark Modern").unwrap());
         let mut scene = Scene::new();
         StatusBarView::new(StatusBar::new()).render(bounds, &modern, &font, &mut scene);
         assert_eq!(

@@ -493,12 +493,20 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             Value::from("selection"),
         ),
         SettingsItem::new(
+            "editor.showFoldingControls",
+            "Editor",
+            "Show Folding Controls",
+            "Controls when the folding controls on the gutter are shown.",
+            SettingsValueType::Enum(vec!["always".into(), "never".into(), "mouseover".into()]),
+            Value::from("mouseover"),
+        ),
+        SettingsItem::new(
             "workbench.colorTheme",
             "Workbench",
             "Color Theme",
             "Specifies the color theme used in the workbench.",
             SettingsValueType::String,
-            Value::from("Default Dark Modern"),
+            Value::from("Dark 2026"),
         ),
         SettingsItem::new(
             "workbench.iconTheme",
@@ -523,6 +531,38 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Controls the location of the primary side bar.",
             SettingsValueType::Enum(vec!["left".into(), "right".into()]),
             Value::from("left"),
+        ),
+        SettingsItem::new(
+            "workbench.experimental.modernUI",
+            "Workbench",
+            "Experimental: Modern UI",
+            "Controls whether the side bars, editor area and panel are shown as floating cards with rounded corners and gaps, with a refreshed set of workbench styles.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "workbench.experimental.modernUIUppercaseViewHeaders",
+            "Workbench",
+            "Experimental: Modern UI Uppercase View Headers",
+            "Controls whether view headers use uppercase text when the Modern UI is enabled.",
+            SettingsValueType::Bool,
+            Value::from(false),
+        ),
+        SettingsItem::new(
+            "workbench.experimental.modernUIEditorTabStyle",
+            "Workbench",
+            "Experimental: Modern UI Editor Tab Style",
+            "Controls whether tabs are connected to the editor or shown as separate rounded pills when the Modern UI is enabled.",
+            SettingsValueType::Enum(vec!["connected".into(), "pill".into()]),
+            Value::from("connected"),
+        ),
+        SettingsItem::new(
+            "window.density.layout",
+            "Window",
+            "Density: Layout",
+            "Controls the spacing between workbench parts when the Modern UI is enabled. Compact removes the gaps.",
+            SettingsValueType::Enum(vec!["default".into(), "compact".into()]),
+            Value::from("default"),
         ),
         SettingsItem::new(
             "workbench.statusBar.visible",
@@ -657,7 +697,11 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Exclude",
             "Configure glob patterns for excluding files and folders in searches.",
             SettingsValueType::Object,
-            serde_json::json!({ "**/node_modules": true, "**/target": true }),
+            serde_json::json!({
+                "**/node_modules": true,
+                "**/bower_components": true,
+                "**/*.code-search": true
+            }),
         ),
         // Phase 11 M3: accessibility & high contrast
         SettingsItem::new(
@@ -744,7 +788,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Preferred Dark Color Theme",
             "Specifies the color theme used when OS dark appearance is active.",
             SettingsValueType::String,
-            Value::from("Default Dark Modern"),
+            Value::from("Dark 2026"),
         ),
         SettingsItem::new(
             "workbench.preferredLightColorTheme",
@@ -752,7 +796,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Preferred Light Color Theme",
             "Specifies the color theme used when OS light appearance is active.",
             SettingsValueType::String,
-            Value::from("Default Light Modern"),
+            Value::from("Light 2026"),
         ),
         SettingsItem::new(
             "workbench.startupEditor",
@@ -824,7 +868,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
                 "**/.git": true,
                 "**/.svn": true,
                 "**/.hg": true,
-                "**/CVS": true,
+                "**/.jj": true,
                 "**/.DS_Store": true,
                 "**/Thumbs.db": true
             }),
@@ -2716,7 +2760,7 @@ impl View for SettingsUiView {
         );
         let search_focused = self.focus == SettingsFocus::Search;
         let search_border = if search_focused {
-            theme.activity_bar_active_border
+            theme.focus_border
         } else {
             theme.command_palette_border
         };
@@ -3028,7 +3072,7 @@ impl View for SettingsUiView {
                                     .with_background(theme.chrome.dropdown_bg)
                                     .with_border(
                                         if is_open {
-                                            theme.activity_bar_active_border
+                                            theme.focus_border
                                         } else {
                                             theme.chrome.dropdown_border
                                         },
@@ -3112,7 +3156,7 @@ impl View for SettingsUiView {
                                     .with_background(theme.widgets.input_bg)
                                     .with_border(
                                         if is_focused {
-                                            theme.activity_bar_active_border
+                                            theme.focus_border
                                         } else {
                                             theme.chrome.settings_input_border
                                         },
@@ -3171,7 +3215,7 @@ impl View for SettingsUiView {
                                         .with_background(theme.widgets.input_bg)
                                         .with_border(
                                             if is_arr_focused {
-                                                theme.activity_bar_active_border
+                                                theme.focus_border
                                             } else {
                                                 theme.chrome.settings_input_border
                                             },
@@ -3179,6 +3223,7 @@ impl View for SettingsUiView {
                                         )
                                         .with_corner_radius(2.0),
                                 );
+                                scene.push_clip(entry_r);
                                 scene.push_text(
                                     GlyphRun::new(
                                         val_text,
@@ -3189,6 +3234,7 @@ impl View for SettingsUiView {
                                     )
                                     .with_font_metrics(font),
                                 );
+                                scene.pop_clip();
                                 if let Some(clipped) = entry_r.intersect(&list_rect) {
                                     targets.push(SettingsHitTarget::ArrayItemInput {
                                         key: item.key.clone(),
@@ -3280,7 +3326,7 @@ impl View for SettingsUiView {
                             let input_w = (row_rect.width() - 28.0).clamp(0.0, 320.0);
                             let input_rect = Rect::from_xywh(content_x, ctrl_y, input_w, ctrl_h);
                             let border = if is_focused {
-                                theme.activity_bar_active_border
+                                theme.focus_border
                             } else {
                                 theme.command_palette_border
                             };
@@ -3297,16 +3343,31 @@ impl View for SettingsUiView {
                                     )
                                     .with_corner_radius(3.0),
                             );
+                            // Long values stay inside the box; while typing the end is in view.
+                            let value_size = font.font_size * 0.9;
+                            let value_clip = Rect::from_xywh(
+                                input_rect.min_x() + 5.0,
+                                input_rect.min_y(),
+                                (input_rect.width() - 10.0).max(0.0),
+                                input_rect.height(),
+                            );
+                            let value_w = font.text_width_sized(&display_val, value_size);
+                            let shift = if is_focused {
+                                (value_w + 4.0 - value_clip.width()).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            scene.push_clip(value_clip);
                             scene.push_text(GlyphRun::new(
                                 display_val.clone(),
-                                Point::new(input_rect.min_x() + 6.0, ctrl_y + 4.0),
+                                Point::new(input_rect.min_x() + 6.0 - shift, ctrl_y + 4.0),
                                 input_rect,
                                 theme.command_palette_fg,
-                                font.font_size * 0.9,
+                                value_size,
                             ).with_font_metrics(font));
+                            scene.pop_clip();
                             if is_focused {
-                                let cursor_x =
-                                    input_rect.min_x() + 6.0 + font.text_width(&display_val);
+                                let cursor_x = input_rect.min_x() + 6.0 - shift + value_w;
                                 scene.push_quad(
                                     Quad::new(Rect::from_xywh(
                                         cursor_x,
@@ -3398,7 +3459,7 @@ impl View for SettingsUiView {
                                                 .with_background(theme.widgets.input_bg)
                                                 .with_border(
                                                     if is_ev_focused {
-                                                        theme.activity_bar_active_border
+                                                        theme.focus_border
                                                     } else {
                                                         theme.chrome.settings_input_border
                                                     },
@@ -3567,7 +3628,7 @@ impl View for SettingsUiView {
             scene.push_quad(
                 Quad::new(popup)
                     .with_background(theme.chrome.dropdown_bg)
-                    .with_border(theme.activity_bar_active_border, 1.0),
+                    .with_border(theme.focus_border, 1.0),
             );
             for (i, opt) in opts.iter().enumerate() {
                 let r = Rect::from_xywh(
@@ -3580,7 +3641,7 @@ impl View for SettingsUiView {
                     scene.push_quad(
                         Quad::new(r)
                             .with_background(theme.list_active_selection_bg)
-                            .with_border(theme.activity_bar_active_border, 1.0),
+                            .with_border(theme.focus_border, 1.0),
                     );
                 }
                 scene.push_text(
@@ -4358,7 +4419,7 @@ mod tests {
             .into_iter()
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editor_items.len(), 27);
+        assert_eq!(editor_items.len(), 28);
         assert!(editor_items.contains(&"editor.fontSize"));
         assert!(editor_items.contains(&"files.autoSave"));
 
@@ -4377,7 +4438,7 @@ mod tests {
 
         // Clear search while category remains selected
         view.handle_action(SettingsUiAction::Search(String::new()));
-        assert_eq!(view.state.get_filtered().len(), 27);
+        assert_eq!(view.state.get_filtered().len(), 28);
 
         // Nested categories
         view.handle_action(SettingsUiAction::SelectCategory("editor.font".into()));
@@ -4869,7 +4930,8 @@ mod tests {
             serde_json::json!({
                 "**/dist": true,
                 "**/node_modules": true,
-                "**/target": true
+                "**/bower_components": true,
+                "**/*.code-search": true
             })
         );
         assert_eq!(
@@ -4925,7 +4987,8 @@ mod tests {
         let expected = serde_json::json!({
             "**/dist": true,
             "**/node_modules": true,
-            "**/target": true
+            "**/bower_components": true,
+                "**/*.code-search": true
         });
         assert_eq!(config.get_value("search.exclude"), Some(expected.clone()));
         assert_eq!(
@@ -4958,7 +5021,11 @@ mod tests {
 
         // Resetting restores the defaults cleanly
         reopened.handle_action(SettingsUiAction::ResetToDefault("search.exclude".into()));
-        let defaults = serde_json::json!({ "**/node_modules": true, "**/target": true });
+        let defaults = serde_json::json!({
+                "**/node_modules": true,
+                "**/bower_components": true,
+                "**/*.code-search": true
+            });
         assert_eq!(config.get_value("search.exclude"), Some(defaults.clone()));
         assert_eq!(config.inspect("search.exclude", None).global_value, None);
         assert_eq!(

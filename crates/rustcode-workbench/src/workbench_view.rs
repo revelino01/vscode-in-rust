@@ -298,6 +298,7 @@ impl WorkbenchView {
                 // terminal's grid is sized for its full height even before the first draw.
                 let terminal = TerminalPanelView::new();
                 terminal.set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                    26.0,
                     f32::NEG_INFINITY,
                     f32::INFINITY,
                     None,
@@ -511,7 +512,7 @@ impl WorkbenchView {
             FocusedRegion::Panel
                 if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
             {
-                let content_rect = Self::panel_content_rect(regions.panel);
+                let content_rect = self.panel_content_rect(regions.panel);
                 self.terminal_panel
                     .ime_cursor_area(content_rect, &eff_terminal)
             }
@@ -1108,7 +1109,7 @@ impl WorkbenchView {
         }
         if self.layout.secondary_sidebar_visible && regions.secondary_sidebar.contains(pos) {
             let (tab_outline, tab_hierarchy, close_rect, content_rect) =
-                Self::secondary_sidebar_rects(regions.secondary_sidebar);
+                self.secondary_sidebar_rects(regions.secondary_sidebar);
             if tab_outline.contains(pos)
                 || tab_hierarchy.contains(pos)
                 || close_rect.contains(pos)
@@ -1125,12 +1126,12 @@ impl WorkbenchView {
                 .iter()
                 .any(|(_, r)| r.contains(pos))
                 || (self.layout.active_panel_tab == "terminal"
-                    && pos.y < regions.panel.min_y() + 26.0
+                    && pos.y < regions.panel.min_y() + self.part_header_height()
                     && self.terminal_panel.toolbar_hover_target(pos).is_some())
             {
                 return CursorShape::Pointer;
             }
-            let content_rect = Self::panel_content_rect(regions.panel);
+            let content_rect = self.panel_content_rect(regions.panel);
             if content_rect.contains(pos) {
                 return match self.layout.active_panel_tab.as_str() {
                     "terminal" => self.terminal_panel.cursor_shape_at(pos, content_rect),
@@ -1162,20 +1163,30 @@ impl WorkbenchView {
     /// The part of the panel title bar between the view tabs (ending at `min_x`) and the panel's
     /// own Maximize/Close actions (starting at `max_x`), where the terminal toolbar goes.
     pub fn panel_terminal_title_slot(
+        height: f32,
         min_x: f32,
         max_x: f32,
         hover: Option<Point>,
     ) -> crate::terminal_panel::TerminalTitleBarSlot {
         crate::terminal_panel::TerminalTitleBarSlot {
-            height: 26.0,
+            height,
             min_x,
             max_x,
             hover,
         }
     }
 
-    pub fn panel_content_rect(panel_rect: Rect) -> Rect {
-        let tab_h = 26.0f32;
+    /// Height of the row of view tabs on top of the panel and the secondary side bar.
+    pub fn part_header_height(&self) -> f32 {
+        if self.layout.modern_ui {
+            32.0
+        } else {
+            26.0
+        }
+    }
+
+    pub fn panel_content_rect(&self, panel_rect: Rect) -> Rect {
+        let tab_h = self.part_header_height();
         Rect::from_xywh(
             panel_rect.min_x(),
             panel_rect.min_y() + tab_h,
@@ -1188,6 +1199,16 @@ impl WorkbenchView {
         self.layout.toggle_panel();
         if !self.layout.panel_visible && self.focused_region == FocusedRegion::Panel {
             self.focused_region = FocusedRegion::Editor;
+        }
+        let shows_terminal = self.layout.panel_visible
+            && ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab) == "terminal";
+        if shows_terminal {
+            // Opening the terminal view starts a shell, as in VS Code.
+            let cwd = self.workspace.folders().first().map(|f| f.path.clone());
+            self.terminal_panel.ensure_default_terminal(cwd);
+        }
+        if self.layout.panel_visible {
+            self.focused_region = FocusedRegion::Panel;
         }
         self.last_action = Some(WorkbenchAction::PanelToggled(self.layout.panel_visible));
     }
@@ -1768,6 +1789,12 @@ impl WorkbenchView {
     fn process_testing_action(&mut self) {
         if let Some(act) = self.testing_view.last_action.take() {
             match act {
+                TestingAction::FindTestExtensions => {
+                    self.layout.set_sidebar_view("workbench.view.extensions");
+                    self.extensions_view
+                        .apply_search_query("@category:\"testing\"");
+                    self.focused_region = FocusedRegion::Sidebar;
+                }
                 TestingAction::OpenUri(uri) => {
                     if let Some(path) = decode_test_uri_to_path(&uri) {
                         let target_uri = self
@@ -1906,13 +1933,9 @@ impl WorkbenchView {
             .views_in(ViewLocation::Panel)
             .into_iter()
             .map(|e| {
-                let label = if e.view_id == "problems" {
-                    format!("Problems {}", self.problems_panel.total_count())
-                } else {
-                    // Title case, like current VS Code (`Terminal`, not `TERMINAL`).
-                    e.title.clone()
-                };
-                (e.view_id.clone(), label)
+                // Title case, like current VS Code (`Terminal`, not `TERMINAL`). The problem count
+                // is a badge next to the label, shown only when there are problems.
+                (e.view_id.clone(), e.title.clone())
             })
             .collect();
 
@@ -1935,20 +1958,74 @@ impl WorkbenchView {
 
         let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
         if !active_norm.is_empty() && !placed.iter().any(|(id, _)| id == active_norm) {
-            let label = if active_norm == "problems" {
-                format!("Problems {}", self.problems_panel.total_count())
-            } else {
-                self.layout
-                    .view_placements
-                    .entries()
-                    .iter()
-                    .find(|e| e.view_id == active_norm)
-                    .map(|e| e.title.clone())
-                    .unwrap_or_else(|| active_norm.to_string())
-            };
+            let label = self
+                .layout
+                .view_placements
+                .entries()
+                .iter()
+                .find(|e| e.view_id == active_norm)
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| active_norm.to_string());
             placed.push((active_norm.to_string(), label));
         }
         placed
+    }
+
+    /// Draw the 1 px rounded outline of each visible part and cover what its content painted
+    /// outside the rounded corners with the shell colour.
+    fn render_modern_cards(
+        &self,
+        regions: &WorkbenchRegions,
+        theme: &WorkbenchThemeStyles,
+        scene: &mut Scene,
+    ) {
+        let modern = theme.modern;
+        let bar_is_rail = self.layout.activity_bar_location
+            == crate::layout::ActivityBarLocation::Default;
+        let rail = if self.layout.activity_bar_visible && bar_is_rail {
+            regions.activity_bar
+        } else {
+            Rect::zero()
+        };
+        // The compact activity bar sits inside the side bar card.
+        let sidebar = if self.layout.sidebar_visible {
+            union_rects(regions.sidebar, if bar_is_rail { rail } else { regions.activity_bar })
+        } else {
+            rail
+        };
+        let mut cards = vec![(sidebar, modern.card_border)];
+        if rail.is_finite_positive() && self.layout.sidebar_visible {
+            // The rail and the side bar are one card with a line between them.
+            let x = match self.layout.sidebar_location {
+                crate::layout::SideBarLocation::Left => rail.max_x() - 1.0,
+                crate::layout::SideBarLocation::Right => rail.min_x(),
+            };
+            scene.push_finite_quad(
+                Quad::new(Rect::from_xywh(x, rail.min_y(), 1.0, rail.height()))
+                    .with_background(modern.card_border),
+            );
+        }
+        cards.push((regions.editor_area, modern.editor_border));
+        if self.layout.panel_visible {
+            cards.push((regions.panel, modern.card_border));
+        }
+        if self.layout.secondary_sidebar_visible {
+            cards.push((regions.secondary_sidebar, modern.card_border));
+        }
+        let radius = modern.card_radius();
+        for (card, border) in cards {
+            if !card.is_finite_positive() {
+                continue;
+            }
+            if radius > 0.0 {
+                push_corner_mask(scene, card, radius, modern.shell_bg);
+            }
+            scene.push_finite_quad(
+                Quad::new(card)
+                    .with_border(border, 1.0)
+                    .with_corner_radius(radius),
+            );
+        }
     }
 
     /// Render any built-in or extension-contributed view into `rect`, enabling flexible
@@ -2002,7 +2079,7 @@ impl WorkbenchView {
                         .with_font_metrics(ui_font),
                     );
                 } else {
-                    for (idx, (sym_name, sym_line)) in symbols.iter().enumerate() {
+                    for (idx, (sym_name, _)) in symbols.iter().enumerate() {
                         let ry = rect.min_y() + 4.0 + (idx as f32) * 22.0;
                         if ry + 20.0 > rect.max_y() {
                             break;
@@ -2015,7 +2092,7 @@ impl WorkbenchView {
                         );
                         scene.push_finite_text(
                             GlyphRun::new(
-                                format!("{} :{}", sym_name, sym_line + 1),
+                                sym_name.clone(),
                                 Point::new(row_rect.min_x() + 6.0, ry + 3.0),
                                 row_rect,
                                 theme.sidebar_fg,
@@ -2387,8 +2464,8 @@ impl WorkbenchView {
         }
     }
 
-    fn secondary_sidebar_rects(sec_rect: Rect) -> (Rect, Rect, Rect, Rect) {
-        let hdr_h = 26.0f32.min(sec_rect.height());
+    fn secondary_sidebar_rects(&self, sec_rect: Rect) -> (Rect, Rect, Rect, Rect) {
+        let hdr_h = self.part_header_height().min(sec_rect.height());
         let tab_outline = Rect::from_xywh(sec_rect.min_x() + 6.0, sec_rect.min_y(), 66.0, hdr_h);
         let tab_hierarchy = Rect::from_xywh(sec_rect.min_x() + 74.0, sec_rect.min_y(), 78.0, hdr_h);
         let close_rect = Rect::from_xywh(
@@ -2632,7 +2709,7 @@ impl WorkbenchView {
     ) -> bool {
         const TITLE_ACTIONS_W: f32 = 58.0;
         const LOCK_BADGE_W: f32 = 22.0;
-        const TAB_ROW_HEIGHT: f32 = 35.0;
+        let tab_row_height = self.editor_area.tab_row_height;
         let Some(group) = self.editor_area.model.group_by_id(group_id) else {
             return false;
         };
@@ -2655,7 +2732,7 @@ impl WorkbenchView {
         if !self.editor_area.wrap_tabs {
             return pos.x >= strip_max_x;
         }
-        pos.y < group_rect.min_y() + TAB_ROW_HEIGHT && pos.x >= strip_max_x
+        pos.y < group_rect.min_y() + tab_row_height && pos.x >= strip_max_x
     }
 
     /// Hit-test the visible editor tab under `pos` across all rendered editor groups using the
@@ -2909,7 +2986,7 @@ impl WorkbenchView {
         let Some(group) = self.editor_area.model.group_by_id(group_id) else {
             return;
         };
-        let tab_bar_h = 35.0;
+        let tab_bar_h = self.editor_area.tab_row_height;
         let tab_bar_rect = Rect::from_xywh(
             group_rect.min_x(),
             group_rect.min_y(),
@@ -3226,14 +3303,13 @@ impl WorkbenchView {
                 regions.activity_bar,
             )
             .with_focused(act_focused);
-            let slot_h = 48.0;
+            let slots = self.activity_bar.item_rects(regions.activity_bar);
             for (idx, item) in self.activity_bar.model.items.iter().enumerate() {
-                let slot_rect = Rect::from_xywh(
-                    regions.activity_bar.min_x(),
-                    regions.activity_bar.min_y() + idx as f32 * slot_h,
-                    regions.activity_bar.width(),
-                    slot_h,
-                );
+                // Items without a slot of their own are in the bar's "Additional Views" menu.
+                let slot_rect = slots
+                    .iter()
+                    .find(|(slot_idx, _)| *slot_idx == idx)
+                    .map_or(regions.activity_bar, |(_, rect)| *rect);
                 let mut btn = AccessibleNode::new(
                     format!("activityBar.{}", item.id),
                     AccessibleRole::Button,
@@ -3618,7 +3694,8 @@ impl WorkbenchView {
             )
             .with_focused(panel_focused && !debug_input_focused && !terminal_input_focused);
 
-            let tab_h = 26.0;
+            let tab_h = self.part_header_height();
+            let drawn_tabs = self.panel_tab_bounds.read().clone();
             let mut panel_tabs = AccessibleNode::new(
                 "workbench.panel.tabs",
                 AccessibleRole::TabList,
@@ -3640,11 +3717,16 @@ impl WorkbenchView {
                         format!("panel.tab.{}", id),
                         AccessibleRole::Tab,
                         *label,
-                        Rect::from_xywh(
-                            regions.panel.min_x() + idx as f32 * 100.0,
-                            regions.panel.min_y(),
-                            100.0,
-                            tab_h,
+                        drawn_tabs.iter().find(|(tab, _)| tab == id).map_or_else(
+                            || {
+                                Rect::from_xywh(
+                                    regions.panel.min_x() + idx as f32 * 100.0,
+                                    regions.panel.min_y(),
+                                    100.0,
+                                    tab_h,
+                                )
+                            },
+                            |(_, rect)| *rect,
                         ),
                     )
                     .with_selected(self.layout.active_panel_tab == *id),
@@ -3652,7 +3734,7 @@ impl WorkbenchView {
             }
             panel_node.add_child(panel_tabs);
 
-            let panel_content_rect = Self::panel_content_rect(regions.panel);
+            let panel_content_rect = self.panel_content_rect(regions.panel);
             if self.layout.active_panel_tab == "problems" {
                 let mut tree = AccessibleNode::new(
                     "workbench.panel.problems",
@@ -3895,8 +3977,15 @@ impl View for WorkbenchView {
         let regions = self.compute_regions(bounds);
 
         // 1. Overall base background & GPU clear color
-        scene.set_clear_color(theme.editor_background);
-        scene.push_quad(Quad::new(bounds).with_background(theme.editor_background));
+        // In the Modern UI the shell shows around the part cards.
+        let modern = theme.modern;
+        let base_bg = if modern.enabled {
+            modern.shell_bg
+        } else {
+            theme.editor_background
+        };
+        scene.set_clear_color(base_bg);
+        scene.push_quad(Quad::new(bounds).with_background(base_bg));
 
         // 1b. Title bar
         if self.layout.title_bar_visible {
@@ -4037,6 +4126,7 @@ impl View for WorkbenchView {
 
         // 3. Primary sidebar (flexible ViewPlacementRegistry host)
         *self.explorer.open_editors.write() = self.editor_area.open_editor_entries();
+        *self.explorer.is_focused.write() = self.is_files_explorer_focused();
         if self.layout.sidebar_visible && regions.sidebar.is_finite_positive() {
             let view_id = self.layout.active_sidebar_view.clone();
             if ViewPlacementRegistry::normalize_view_id(&view_id) == "terminal" {
@@ -4204,7 +4294,7 @@ impl View for WorkbenchView {
         if self.pending_settings_open.load(Ordering::SeqCst)
             && !self.editor_area.settings_views.contains_key("rustcode://settings")
         {
-            let tab_bar_h = 35.0;
+            let tab_bar_h = self.editor_area.tab_row_height;
             let tab_rect = Rect::from_xywh(
                 eff_editor_rect.min_x(),
                 eff_editor_rect.min_y(),
@@ -4250,34 +4340,50 @@ impl View for WorkbenchView {
 
         // 5. Panel (flexible ViewPlacementRegistry host; supports Bottom/Top/Left/Right & Maximize)
         if self.layout.panel_visible && regions.panel.is_finite_positive() {
-            let tab_h = 26.0f32;
+            let tab_h = self.part_header_height();
             let tab_bar_rect = Rect::from_xywh(
                 regions.panel.min_x(),
                 regions.panel.min_y(),
                 regions.panel.width(),
                 tab_h,
             );
-            scene.push_quad(
-                Quad::new(tab_bar_rect)
-                    .with_background(theme.panel_bg)
-                    .with_border_edges(theme.panel_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
-            );
+            if modern.enabled {
+                push_part_tab_strip(scene, tab_bar_rect, theme.panel_bg, theme);
+            } else {
+                scene.push_quad(
+                    Quad::new(tab_bar_rect)
+                        .with_background(theme.panel_bg)
+                        .with_border_edges(theme.panel_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
+                );
+            }
 
             let mut tab_bounds = Vec::new();
-            let mut cur_x = regions.panel.min_x() + 8.0;
+            let mut cur_x = regions.panel.min_x() + if modern.enabled { 0.0 } else { 8.0 };
             let active_panel_norm =
                 ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
 
             let tabs = self.panel_tabs();
-            let tab_font_size = ui_font.font_size * 0.85;
+            let (tab_font_size, tab_pad, tab_gap) = if modern.enabled {
+                (ui_font.font_size, 16.0, 0.0)
+            } else {
+                (ui_font.font_size * 0.85, 8.0, 4.0)
+            };
+            let tab_text_y = regions.panel.min_y() + ((tab_h - ui_font.line_height) * 0.5).max(0.0);
             for (tab_id, label) in tabs {
                 let is_active = active_panel_norm == tab_id;
                 let text_w = measure_label_width(&label, ui_font, tab_font_size);
-                let tab_w = text_w + 16.0;
+                let badge = (tab_id == "problems")
+                    .then(|| self.problems_panel.total_count())
+                    .filter(|count| *count > 0);
+                let badge_w = badge.map_or(0.0, |count| 6.0 + crate::section::badge_width(count, ui_font));
+                let tab_w = text_w + badge_w + tab_pad * 2.0;
                 let tab_rect = Rect::from_xywh(cur_x, regions.panel.min_y(), tab_w, tab_h);
                 tab_bounds.push((tab_id.clone(), tab_rect));
 
-                if is_active {
+                if modern.enabled {
+                    let hovered = crate::hover::is_hovered(self.pointer_hover.pos, tab_rect);
+                    push_part_tab(scene, tab_rect, is_active, hovered, theme.panel_bg, theme);
+                } else if is_active {
                     scene.push_quad(
                         Quad::new(tab_rect)
                             .with_background(theme.tab_active_bg)
@@ -4297,13 +4403,8 @@ impl View for WorkbenchView {
                 push_label_glyph_runs(
                     scene,
                     &label,
-                    Point::new(cur_x + 8.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(
-                        cur_x + 8.0,
-                        regions.panel.min_y() + 5.0,
-                        text_w,
-                        ui_font.line_height,
-                    ),
+                    Point::new(cur_x + tab_pad, tab_text_y),
+                    Rect::from_xywh(cur_x + tab_pad, tab_text_y, text_w, ui_font.line_height),
                     ui_font,
                     tab_font_size,
                     text_color,
@@ -4312,7 +4413,18 @@ impl View for WorkbenchView {
                     false,
                 );
 
-                cur_x += tab_w + 4.0;
+                if let Some(count) = badge {
+                    crate::section::push_count_badge(
+                        scene,
+                        count,
+                        tab_rect.max_x() - tab_pad,
+                        tab_rect.min_y() + tab_rect.height() * 0.5,
+                        theme,
+                        ui_font,
+                    );
+                }
+
+                cur_x += tab_w + tab_gap;
             }
             let tabs_end_x = cur_x + 4.0;
 
@@ -4332,9 +4444,9 @@ impl View for WorkbenchView {
             );
             tab_bounds.push(("close".to_string(), close_rect));
             let max_icon = if self.layout.panel_maximized {
-                "$(chevron-down)"
+                "$(screen-normal)"
             } else {
-                "$(chevron-up)"
+                "$(screen-full)"
             };
             for (rect, icon) in [(max_rect, max_icon), (close_rect, "$(close)")] {
                 let hover_rect = crate::hover::toolbar_hover_rect(rect);
@@ -4354,12 +4466,13 @@ impl View for WorkbenchView {
             *self.panel_tab_bounds.write() = tab_bounds;
 
             // Content below tab bar
-            let content_rect = Self::panel_content_rect(regions.panel);
+            let content_rect = self.panel_content_rect(regions.panel);
             let active_tab = self.layout.active_panel_tab.clone();
             if active_panel_norm == "terminal" {
                 // VS Code puts the terminal actions in the panel title bar, right of the tabs.
                 self.terminal_panel
                     .set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                        tab_h,
                         tabs_end_x,
                         max_rect.min_x(),
                         self.pointer_hover.pos,
@@ -4387,6 +4500,7 @@ impl View for WorkbenchView {
             }
             if let Some(merged) = self.merged_status_bar() {
                 let mut view = StatusBarView::new(merged);
+                view.modern = self.status_bar.modern;
                 view.localizer = self.localizer.clone();
                 view.is_focused = self.focused_region == FocusedRegion::StatusBar;
                 view.focused_item_index = self.status_bar.focused_item_index;
@@ -4410,7 +4524,7 @@ impl View for WorkbenchView {
                     .with_background(theme.sidebar_bg)
                     .with_border_edges(theme.sidebar_border, border_edges),
             );
-            let hdr_h = 26.0f32.min(sr.height());
+            let hdr_h = self.part_header_height().min(sr.height());
             let close_rect = Rect::from_xywh(
                 (sr.max_x() - 24.0).max(sr.min_x()),
                 sr.min_y(),
@@ -4427,19 +4541,28 @@ impl View for WorkbenchView {
             let active_sec_norm = ViewPlacementRegistry::normalize_view_id(
                 &self.layout.active_secondary_sidebar_view,
             );
-            let tab_font_size = ui_font.font_size * 0.85;
-            let mut cur_x = sr.min_x() + 6.0;
+            let tab_font_size = ui_font.font_size * if modern.enabled { 1.0 } else { 0.85 };
+            if modern.enabled {
+                let strip = Rect::from_xywh(sr.min_x(), sr.min_y(), sr.width(), hdr_h);
+                push_part_tab_strip(scene, strip, theme.sidebar_bg, theme);
+            }
+            let tab_text_y = sr.min_y() + ((hdr_h - ui_font.line_height) * 0.5).max(0.0);
+            let tab_pad = if modern.enabled { 16.0 } else { 5.0 };
+            let mut cur_x = sr.min_x() + if modern.enabled { 0.0 } else { 6.0 };
             let mut recorded_tabs = Vec::new();
             for (view_id, label) in &sec_tabs {
                 let text_w = measure_label_width(label, ui_font, tab_font_size);
-                let tab_w = (text_w + 10.0).min((close_rect.min_x() - cur_x).max(0.0));
+                let tab_w = (text_w + tab_pad * 2.0).min((close_rect.min_x() - cur_x).max(0.0));
                 if tab_w < 12.0 {
                     break;
                 }
                 let tab_rect = Rect::from_xywh(cur_x, sr.min_y(), tab_w, hdr_h);
                 recorded_tabs.push((view_id.clone(), tab_rect));
                 let is_active = active_sec_norm == view_id.as_str();
-                if is_active {
+                if modern.enabled {
+                    let hovered = crate::hover::is_hovered(self.pointer_hover.pos, tab_rect);
+                    push_part_tab(scene, tab_rect, is_active, hovered, theme.sidebar_bg, theme);
+                } else if is_active {
                     scene.push_finite_quad(
                         Quad::new(tab_rect).with_border_edges(
                             theme.chrome.panel_title_active_border,
@@ -4450,7 +4573,7 @@ impl View for WorkbenchView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         label.clone(),
-                        Point::new(tab_rect.min_x() + 4.0, tab_rect.min_y() + 5.0),
+                        Point::new(tab_rect.min_x() + tab_pad - 1.0, tab_text_y),
                         tab_rect,
                         if is_active {
                             theme.tab_active_fg
@@ -4461,20 +4584,22 @@ impl View for WorkbenchView {
                     )
                     .with_font_metrics(ui_font),
                 );
-                cur_x += tab_w + 4.0;
+                cur_x += tab_w + if modern.enabled { 0.0 } else { 4.0 };
             }
             recorded_tabs.push(("close".to_string(), close_rect));
             *self.secondary_tab_bounds.write() = recorded_tabs;
 
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "x".to_string(),
-                    Point::new(close_rect.min_x() + 6.0, close_rect.min_y() + 5.0),
-                    close_rect,
-                    theme.sidebar_header_fg,
-                    tab_font_size,
-                )
-                .with_font_metrics(ui_font),
+            if crate::hover::is_hovered(self.pointer_hover.pos, close_rect) {
+                let hover_rect = crate::hover::toolbar_hover_rect(close_rect);
+                crate::hover::push_toolbar_hover(scene, hover_rect, theme);
+            }
+            crate::hover::push_centered_codicon(
+                scene,
+                "$(close)",
+                close_rect,
+                16.0,
+                theme.interactive.icon_foreground,
+                ui_font,
             );
             let active_sec = self.layout.active_secondary_sidebar_view.clone();
             if ViewPlacementRegistry::normalize_view_id(&active_sec) == "terminal" {
@@ -4489,6 +4614,16 @@ impl View for WorkbenchView {
                 scene,
                 false,
             );
+        }
+
+        // 6b-2. Modern UI: round the part cards and mark the resizable gaps between them.
+        if modern.enabled && !self.layout.zen_mode {
+            self.render_modern_cards(&regions, theme, scene);
+            if !modern.compact {
+                for (_, sash) in self.compute_sashes_for_bounds(bounds) {
+                    push_sash_grip(scene, sash, theme);
+                }
+            }
         }
 
         // 6c. Workbench sashes: invisible 4 px drag areas over the parts' 1 px borders, shown
@@ -4551,7 +4686,7 @@ impl View for WorkbenchView {
             scene.push_finite_quad(
                 Quad::new(bounds)
                     .with_background(Rgba::new(0.0, 0.48, 0.8, 0.10))
-                    .with_border_edges(theme.activity_bar_active_border, Edges::all(2.0)),
+                    .with_border_edges(theme.focus_border, Edges::all(2.0)),
             );
             let label = if count == 1 {
                 "Drop file or folder to open".to_string()
@@ -4569,7 +4704,7 @@ impl View for WorkbenchView {
             scene.push_finite_quad(
                 Quad::new(pill_rect)
                     .with_background(theme.command_palette_bg)
-                    .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
+                    .with_border_edges(theme.focus_border, Edges::all(1.0))
                     .with_corner_radius(4.0),
             );
             scene.push_finite_text(
@@ -4602,7 +4737,7 @@ impl View for WorkbenchView {
                 scene.push_finite_quad(
                     Quad::new(target)
                         .with_background(Rgba::new(0.0, 0.48, 0.8, 0.14))
-                        .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0)),
+                        .with_border_edges(theme.focus_border, Edges::all(1.0)),
                 );
             }
             let name = drag
@@ -4619,7 +4754,7 @@ impl View for WorkbenchView {
             scene.push_finite_quad(
                 Quad::new(label)
                     .with_background(theme.command_palette_bg)
-                    .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
+                    .with_border_edges(theme.focus_border, Edges::all(1.0))
                     .with_corner_radius(3.0),
             );
             scene.push_finite_text(
@@ -5040,7 +5175,7 @@ impl View for WorkbenchView {
                     } else if self.layout.panel_visible && regions.panel.contains(mouse.position) {
                         self.focused_region = FocusedRegion::Panel;
                         self.secondary_sidebar_focused = false;
-                        let tab_h = 26.0f32;
+                        let tab_h = self.part_header_height();
                         let tab_bar_rect = Rect::from_xywh(
                             regions.panel.min_x(),
                             regions.panel.min_y(),
@@ -5059,7 +5194,7 @@ impl View for WorkbenchView {
                             );
                             match norm {
                                 "explorer" => {
-                                    let content_rect = Self::panel_content_rect(regions.panel);
+                                    let content_rect = self.panel_content_rect(regions.panel);
                                     self.open_explorer_context_menu_at(
                                         content_rect,
                                         mouse.position,
@@ -5165,7 +5300,7 @@ impl View for WorkbenchView {
                     self.focused_region = FocusedRegion::Panel;
                     self.secondary_sidebar_focused = false;
                     self.sync_chrome_focus();
-                    let tab_h = 26.0f32;
+                    let tab_h = self.part_header_height();
                     let tab_bar_rect = Rect::from_xywh(
                         regions.panel.min_x(),
                         regions.panel.min_y(),
@@ -5211,7 +5346,7 @@ impl View for WorkbenchView {
                         // The rest of the title bar holds the terminal's toolbar.
                         let active_tab = self.layout.active_panel_tab.clone();
                         if ViewPlacementRegistry::normalize_view_id(&active_tab) == "terminal" {
-                            let content_rect = Self::panel_content_rect(regions.panel);
+                            let content_rect = self.panel_content_rect(regions.panel);
                             return self.handle_placed_view_event(
                                 &active_tab,
                                 event,
@@ -5221,7 +5356,7 @@ impl View for WorkbenchView {
                         }
                         EventResult::Consumed
                     } else {
-                        let content_rect = Self::panel_content_rect(regions.panel);
+                        let content_rect = self.panel_content_rect(regions.panel);
                         let active_tab = self.layout.active_panel_tab.clone();
                         self.handle_placed_view_event(&active_tab, event, content_rect, false)
                     }
@@ -5232,7 +5367,7 @@ impl View for WorkbenchView {
                     self.secondary_sidebar_focused = true;
                     self.sync_chrome_focus();
                     let sr = regions.secondary_sidebar;
-                    let hdr_h = 26.0f32.min(sr.height());
+                    let hdr_h = self.part_header_height().min(sr.height());
                     let header_rect = Rect::from_xywh(sr.min_x(), sr.min_y(), sr.width(), hdr_h);
                     let content_rect = Rect::from_xywh(
                         sr.min_x(),
@@ -5271,7 +5406,7 @@ impl View for WorkbenchView {
                             }
                         } else {
                             let (tab_outline, tab_hierarchy, close_rect, _) =
-                                Self::secondary_sidebar_rects(sr);
+                                self.secondary_sidebar_rects(sr);
                             if close_rect.contains(mouse.position) {
                                 self.layout.mutate(|l| l.secondary_sidebar_visible = false);
                                 self.secondary_sidebar_focused = false;
@@ -5433,7 +5568,7 @@ impl View for WorkbenchView {
                     FocusedRegion::Sidebar => {
                         if self.secondary_sidebar_focused && self.layout.secondary_sidebar_visible {
                             let (_, _, _, content_rect) =
-                                Self::secondary_sidebar_rects(regions.secondary_sidebar);
+                                self.secondary_sidebar_rects(regions.secondary_sidebar);
                             let view_id = self.layout.active_secondary_sidebar_view.clone();
                             self.handle_placed_view_event(&view_id, event, content_rect, false)
                         } else {
@@ -5445,7 +5580,7 @@ impl View for WorkbenchView {
                         if !self.layout.panel_visible {
                             return EventResult::Ignored;
                         }
-                        let content_rect = Self::panel_content_rect(regions.panel);
+                        let content_rect = self.panel_content_rect(regions.panel);
                         let active_tab = self.layout.active_panel_tab.clone();
                         self.handle_placed_view_event(&active_tab, event, content_rect, false)
                     }
@@ -5489,14 +5624,14 @@ impl View for WorkbenchView {
                     && regions.secondary_sidebar.contains(scroll.position)
                 {
                     let (_, _, _, content_rect) =
-                        Self::secondary_sidebar_rects(regions.secondary_sidebar);
+                        self.secondary_sidebar_rects(regions.secondary_sidebar);
                     if !content_rect.contains(scroll.position) {
                         return EventResult::Ignored;
                     }
                     let view_id = self.layout.active_secondary_sidebar_view.clone();
                     self.handle_placed_view_event(&view_id, event, content_rect, false)
                 } else if self.layout.panel_visible && regions.panel.contains(scroll.position) {
-                    let content_rect = Self::panel_content_rect(regions.panel);
+                    let content_rect = self.panel_content_rect(regions.panel);
                     if !content_rect.contains(scroll.position) {
                         return EventResult::Ignored;
                     }
@@ -5666,7 +5801,7 @@ impl View for WorkbenchView {
                     FocusedRegion::Panel
                         if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
                     {
-                        let content_rect = Self::panel_content_rect(regions.panel);
+                        let content_rect = self.panel_content_rect(regions.panel);
                         self.terminal_panel.handle_event(event, content_rect)
                     }
                     FocusedRegion::Sidebar
@@ -5713,7 +5848,7 @@ impl View for WorkbenchView {
                 FocusedRegion::Panel
                     if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
                 {
-                    let content_rect = Self::panel_content_rect(regions.panel);
+                    let content_rect = self.panel_content_rect(regions.panel);
                     self.terminal_panel.handle_event(event, content_rect)
                 }
                 FocusedRegion::Sidebar
@@ -5728,6 +5863,121 @@ impl View for WorkbenchView {
                 _ => EventResult::Ignored,
             },
         }
+    }
+}
+
+/// Smallest rectangle around both, ignoring empty ones.
+fn union_rects(a: Rect, b: Rect) -> Rect {
+    match (a.is_finite_positive(), b.is_finite_positive()) {
+        (true, true) => {
+            let x = a.min_x().min(b.min_x());
+            let y = a.min_y().min(b.min_y());
+            Rect::from_xywh(
+                x,
+                y,
+                a.max_x().max(b.max_x()) - x,
+                a.max_y().max(b.max_y()) - y,
+            )
+        }
+        (true, false) => a,
+        _ => b,
+    }
+}
+
+/// Paint `color` over the four corners of `card` outside a rounded rectangle of `radius`, so
+/// square content looks clipped to it. Each corner is a clipped piece of one ring whose inner
+/// edge follows the rounded rectangle.
+fn push_corner_mask(scene: &mut Scene, card: Rect, radius: f32, color: Rgba) {
+    let ring_w = radius;
+    let ring = Rect::from_xywh(
+        card.min_x() - ring_w,
+        card.min_y() - ring_w,
+        card.width() + ring_w * 2.0,
+        card.height() + ring_w * 2.0,
+    );
+    for (x, y) in [
+        (card.min_x(), card.min_y()),
+        (card.max_x() - radius, card.min_y()),
+        (card.min_x(), card.max_y() - radius),
+        (card.max_x() - radius, card.max_y() - radius),
+    ] {
+        scene.push_clip(Rect::from_xywh(x, y, radius, radius));
+        scene.push_finite_quad(
+            Quad::new(ring)
+                .with_border(color, ring_w)
+                .with_corner_radius(radius + ring_w),
+        );
+        scene.pop_clip();
+    }
+}
+
+/// The strip behind the Modern UI's panel and side bar tabs, with the line the tabs sit on.
+fn push_part_tab_strip(scene: &mut Scene, strip: Rect, surface: Rgba, theme: &WorkbenchThemeStyles) {
+    let bg = if theme.modern.pill_tabs {
+        surface
+    } else {
+        theme.modern.tab_strip_bg
+    };
+    let line = if theme.modern.pill_tabs { 0.0 } else { 1.0 };
+    scene.push_finite_quad(
+        Quad::new(strip)
+            .with_background(bg)
+            .with_border_edges(theme.modern.card_border, Edges::new(0.0, 0.0, line, 0.0)),
+    );
+}
+
+/// One Modern UI tab: the active one opens onto `surface` below it, or is a pill.
+pub(crate) fn push_part_tab(
+    scene: &mut Scene,
+    tab: Rect,
+    active: bool,
+    hovered: bool,
+    surface: Rgba,
+    theme: &WorkbenchThemeStyles,
+) {
+    let modern = theme.modern;
+    let radius = rustcode_platform::render::ModernUi::ITEM_RADIUS;
+    if active && !modern.pill_tabs {
+        scene.push_finite_quad(
+            Quad::new(tab)
+                .with_background(surface)
+                .with_border_edges(modern.card_border, Edges::new(0.0, 1.0, 0.0, 1.0)),
+        );
+        scene.push_finite_quad(
+            Quad::new(Rect::from_xywh(tab.min_x(), tab.min_y(), tab.width(), 1.0))
+                .with_background(modern.card_border),
+        );
+    } else if active || hovered {
+        let pill_h = 24.0f32.min(tab.height());
+        scene.push_finite_quad(
+            Quad::new(Rect::from_xywh(
+                tab.min_x() + 2.0,
+                tab.min_y() + (tab.height() - pill_h) * 0.5,
+                (tab.width() - 4.0).max(0.0),
+                pill_h,
+            ))
+            .with_background(if active {
+                modern.item_active_bg
+            } else {
+                modern.item_hover_bg
+            })
+            .with_corner_radius(radius),
+        );
+    }
+}
+
+/// Three dots in the middle of a gap between two cards.
+fn push_sash_grip(scene: &mut Scene, sash: Rect, theme: &WorkbenchThemeStyles) {
+    let vertical = sash.height() > sash.width();
+    let cx = sash.min_x() + sash.width() * 0.5;
+    let cy = sash.min_y() + sash.height() * 0.5;
+    for step in [-5.0f32, 0.0, 5.0] {
+        let (x, y) = if vertical { (cx, cy + step) } else { (cx + step, cy) };
+        scene.push_finite_quad(
+            Quad::new(Rect::from_xywh(x - 1.0, y - 1.0, 2.0, 2.0))
+                .with_background(theme.modern.sash_grip)
+                .with_corner_radius(1.0),
+        );
     }
 }
 
@@ -5858,7 +6108,7 @@ mod tests {
 
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("Problems 1"));
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "1"), "count badge on the tab");
         assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
@@ -6269,6 +6519,9 @@ mod tests {
         let font = FontMetrics::default_monospace();
 
         wb.render(bounds, &theme, &font, &mut Scene::new());
+        // With extensions installed, the marketplace section is there for searches only.
+        assert!(wb.extensions_view.compute_layout(regions.sidebar).marketplace_rows.is_empty());
+        wb.extensions_view.search_query = "e".to_string();
         let layout = wb.extensions_view.compute_layout(regions.sidebar);
         let tree = wb.accessibility_tree(bounds, &font);
 
@@ -6537,7 +6790,7 @@ mod tests {
             regions.panel.width(),
             26.0,
         );
-        let content = WorkbenchView::panel_content_rect(regions.panel);
+        let content = view.panel_content_rect(regions.panel);
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);

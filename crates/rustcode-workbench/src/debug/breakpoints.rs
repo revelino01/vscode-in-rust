@@ -187,6 +187,15 @@ impl Default for BreakpointsSectionState {
 }
 
 impl BreakpointsSectionState {
+    /// Whether there is a breakpoint, or one is being edited.
+    pub fn has_content(&self) -> bool {
+        !self.source_breakpoints.is_empty()
+            || !self.function_breakpoints.is_empty()
+            || !self.data_breakpoints.is_empty()
+            || self.condition_editor.is_some()
+            || self.adding_function_bp
+    }
+
     pub fn new() -> Self {
         Self {
             source_breakpoints: Vec::new(),

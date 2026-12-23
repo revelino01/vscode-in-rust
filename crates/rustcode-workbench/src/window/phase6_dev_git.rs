@@ -914,8 +914,8 @@ impl WorkbenchWindow {
                 .into_iter()
                 .map(Self::convert_lsp_completion_item)
                 .collect();
-            self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
-                ed.merge_lsp_completions(converted.clone(), pos, trigger_char);
+            self.view.editor_area.for_active_editor_for_uri_mut(uri, |ed| {
+                ed.merge_lsp_completions(converted, pos, trigger_char);
             });
         }
     }

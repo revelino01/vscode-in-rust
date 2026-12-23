@@ -2810,6 +2810,18 @@ impl EditorView {
         self.signature_help.hide();
     }
 
+    /// Close the suggestion list, parameter hints and hover of this view, as VS Code does when
+    /// the view loses focus, its tab changes or an undo/redo runs.
+    pub fn dismiss_popups(&mut self) {
+        if self.autocomplete.is_visible {
+            self.autocomplete.hide();
+        }
+        self.signature_help.hide();
+        if self.lsp_hover.is_some() {
+            self.clear_lsp_hover();
+        }
+    }
+
     pub fn open_peek_view(
         &mut self,
         kind: PeekKind,
@@ -4862,6 +4874,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let past_before = self.undo_stack.past_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.undo_with_line_deltas(&mut buf) {
@@ -4977,6 +4990,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let future_before = self.undo_stack.future_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.redo_with_line_deltas(&mut buf) {

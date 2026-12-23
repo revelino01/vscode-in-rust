@@ -1334,6 +1334,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
             .map(|p| p.selected_index),
     );
     let breadcrumbs_hover_before = breadcrumbs_hover_snapshot(&win.window);
+    let chrome_hover_before = win.window.view.hover_revision();
 
     let move_ev = InputEvent::MouseMove(MouseMoveEvent { position: pos });
     let res = win.window.dispatch_event(&move_ev, win.bounds);
@@ -1372,6 +1373,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
     let explorer_hover_changed = explorer_hover_before != explorer_hover_after;
     let status_bar_hover_changed = status_bar_hover_before != status_bar_hover_after;
     let breadcrumbs_hover_changed = breadcrumbs_hover_before != breadcrumbs_hover_after;
+    let chrome_hover_changed = chrome_hover_before != win.window.view.hover_revision();
     let dragging = win.window.view.active_sash.is_some()
         || win
             .window
@@ -1408,6 +1410,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
         || explorer_hover_changed
         || status_bar_hover_changed
         || breadcrumbs_hover_changed
+        || chrome_hover_changed
         || dragging
         || (res == EventResult::Consumed && !tb_intercepted)
     {
@@ -4331,6 +4334,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if win.window.view.search_view.clear_hover() {
                     hover_cleared = true;
                 }
+                if win.window.view.clear_pointer_hover() {
+                    hover_cleared = true;
+                }
                 if win.window.view.explorer.tree_hovered {
                     win.window.view.explorer.tree_hovered = false;
                     hover_cleared = true;
@@ -4741,6 +4747,19 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if can_present {
                     win.damage.mark_damaged();
                 }
+            }
+        }
+
+        // 4b. Show chrome tooltips whose hover delay has passed, and wake for the next one.
+        for win in self.windows.values_mut() {
+            if win.window.view.poll_tooltip(now) {
+                win.damage.mark_damaged();
+            }
+            if let Some(due) = win.window.view.tooltip_deadline() {
+                earliest_caret_blink = Some(match earliest_caret_blink {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
             }
         }
 

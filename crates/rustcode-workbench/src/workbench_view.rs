@@ -219,6 +219,8 @@ pub struct WorkbenchView {
     last_editor_font: RwLock<FontMetrics>,
     /// Number of OS files currently hovered over the window (for drag-and-drop highlight).
     pub os_drop_overlay: Option<usize>,
+    /// Pointer hover over the chrome (lit item and its delayed tooltip).
+    pub pointer_hover: crate::hover::PointerHover,
     /// When `true`, `WorkbenchWindow` handles search execution asynchronously instead of
     /// `WorkbenchView` running synchronous searches directly inside `handle_event`.
     pub defer_search_execution: bool,
@@ -336,6 +338,7 @@ impl WorkbenchView {
             terminal_font_metrics: None,
             last_editor_font: RwLock::new(FontMetrics::default_monospace()),
             os_drop_overlay: None,
+            pointer_hover: crate::hover::PointerHover::default(),
             defer_search_execution: false,
         }
     }
@@ -604,7 +607,12 @@ impl WorkbenchView {
         }
     }
 
-    fn merged_status_bar(&self) -> Option<StatusBar> {
+    /// The UI font the chrome was last drawn with, for hit testing between frames.
+    pub(crate) fn last_ui_font(&self) -> FontMetrics {
+        self.effective_ui_font_metrics(&self.last_editor_font.read())
+    }
+
+    pub(crate) fn merged_status_bar(&self) -> Option<StatusBar> {
         let ext_guard = self.pending_ext_status_bar.read();
         let ext_items = ext_guard.as_ref()?;
         let mut bar = self.status_bar.model.clone();
@@ -4264,24 +4272,6 @@ impl View for WorkbenchView {
                 tab_h,
             );
             tab_bounds.push(("maximize".to_string(), max_rect));
-            let max_glyph = if self.layout.panel_maximized { "v" } else { "^" };
-            scene.push_text(
-                GlyphRun::new(
-                    max_glyph.to_string(),
-                    Point::new(max_rect.min_x() + 7.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(
-                        max_rect.min_x() + 6.0,
-                        regions.panel.min_y() + 5.0,
-                        16.0,
-                        ui_font.line_height,
-                    ),
-                    theme.sidebar_header_fg,
-                    tab_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
-
-            // Close button on right edge
             let close_rect = Rect::from_xywh(
                 (regions.panel.max_x() - 28.0).max(regions.panel.min_x()),
                 regions.panel.min_y(),
@@ -4289,21 +4279,25 @@ impl View for WorkbenchView {
                 tab_h,
             );
             tab_bounds.push(("close".to_string(), close_rect));
-            scene.push_text(
-                GlyphRun::new(
-                    "✕".to_string(),
-                    Point::new(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(
-                        close_rect.min_x() + 6.0,
-                        regions.panel.min_y() + 5.0,
-                        16.0,
-                        ui_font.line_height,
-                    ),
-                    theme.sidebar_header_fg,
-                    tab_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
+            let max_icon = if self.layout.panel_maximized {
+                "$(chevron-down)"
+            } else {
+                "$(chevron-up)"
+            };
+            for (rect, icon) in [(max_rect, max_icon), (close_rect, "$(close)")] {
+                let hover_rect = crate::hover::toolbar_hover_rect(rect);
+                if crate::hover::is_hovered(self.pointer_hover.pos, rect) {
+                    crate::hover::push_toolbar_hover(scene, hover_rect, theme);
+                }
+                crate::hover::push_centered_codicon(
+                    scene,
+                    icon,
+                    rect,
+                    16.0,
+                    theme.interactive.icon_foreground,
+                    ui_font,
+                );
+            }
 
             *self.panel_tab_bounds.write() = tab_bounds;
 
@@ -4335,6 +4329,7 @@ impl View for WorkbenchView {
                 view.localizer = self.localizer.clone();
                 view.is_focused = self.focused_region == FocusedRegion::StatusBar;
                 view.focused_item_index = self.status_bar.focused_item_index;
+                view.hover_pos = self.status_bar.hover_pos;
                 view.render(regions.status_bar, &status_theme, ui_font, scene);
             } else {
                 self.status_bar
@@ -4463,6 +4458,9 @@ impl View for WorkbenchView {
                 theme.push_contrast_outline(scene, r, true);
             }
         }
+
+        // 6e. Tooltip of the hovered chrome item
+        self.pointer_hover.tooltip.render(bounds, theme, ui_font, scene);
 
         // 7. Command Palette modal overlay
         if self.is_command_palette_open {
@@ -4603,6 +4601,13 @@ impl View for WorkbenchView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        match event {
+            InputEvent::MouseMove(mm) => self.update_pointer_hover(mm.position, bounds),
+            InputEvent::MouseDown(_) | InputEvent::ScrollWheel(_) | InputEvent::KeyDown(_) => {
+                self.dismiss_tooltip()
+            }
+            _ => {}
+        }
         let regions = self.compute_regions(bounds);
 
         // Modal prompt overlay intercept (showQuickPick / showInputBox)

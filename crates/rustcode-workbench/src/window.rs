@@ -2914,6 +2914,7 @@ impl WorkbenchWindow {
         let icons: FileIcons = IconThemeRenderer::from_theme_service(&self.theme, 1.0);
         self.view.explorer.file_icons = icons.clone();
         self.view.search_view.file_icons = icons.clone();
+        self.view.scm_view.file_icons = icons.clone();
         self.view.editor_area.file_icons = icons.clone();
         self.view.editor_area.breadcrumbs.file_icons = icons.clone();
         for bar in self.view.editor_area.group_breadcrumbs.values_mut() {

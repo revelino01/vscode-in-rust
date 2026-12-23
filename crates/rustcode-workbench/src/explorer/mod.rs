@@ -15,6 +15,10 @@ pub use outline::{
     symbol_kind_codicon, OutlineRow, OutlineSectionState, OutlineSortOrder, OutlineSymbolNode,
 };
 
+use crate::hover::{
+    is_hovered, push_list_hover, push_toolbar_hover, toolbar_hover_rect, HoverTarget,
+    TooltipPlacement,
+};
 use crate::text_input::{TextInputRenderStyle, TextInputState};
 use parking_lot::RwLock;
 use rustcode_base::context_key::ContextKeyService;
@@ -1850,6 +1854,8 @@ pub struct FileExplorerView {
     pub render_indent_guides: IndentGuidesMode,
     /// Whether the pointer is currently hovering the file tree (used by `IndentGuidesMode::OnHover`).
     pub tree_hovered: bool,
+    /// Pointer position while it rests over the Explorer (row and toolbar hover).
+    pub hover_pos: Option<Point>,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
     /// `workbench.tree.enableStickyScroll`: keep parent folders at the top while scrolling.
@@ -1915,6 +1921,7 @@ impl FileExplorerView {
             auto_reveal: AutoRevealMode::True,
             render_indent_guides: IndentGuidesMode::Always,
             tree_hovered: false,
+            hover_pos: None,
             compact_folders: false,
             sticky_scroll: true,
             sticky_scroll_max: 7,
@@ -2973,6 +2980,49 @@ impl FileExplorerView {
         CursorShape::Default
     }
 
+    /// The row or toolbar button under `pos`, with its tooltip (a row shows its full path).
+    pub fn hover_target_at(&self, pos: Point, bounds: Rect) -> Option<HoverTarget> {
+        if !bounds.contains(pos) || self.drag_state.is_some() {
+            return None;
+        }
+        let font = self.last_font.read().clone();
+        let layout = self.compute_layout(bounds, &font);
+        let below = TooltipPlacement::Below;
+        for (rect, key, tip) in [
+            (layout.menu_rect, "menu", "Views and More Actions..."),
+            (layout.new_file_rect, "new-file", "New File..."),
+            (layout.new_folder_rect, "new-folder", "New Folder..."),
+            (layout.refresh_rect, "refresh", "Refresh Explorer"),
+            (layout.collapse_rect, "collapse", "Collapse Folders in Explorer"),
+        ] {
+            if rect.is_finite_positive() && rect.contains(pos) {
+                return Some(
+                    HoverTarget::new(format!("explorer:tool:{key}"), toolbar_hover_rect(rect))
+                        .with_tooltip(tip, below),
+                );
+            }
+        }
+        if let Some((entry, rect)) = layout.open_rows.iter().find(|(_, r)| r.contains(pos)) {
+            let mut target = HoverTarget::new(format!("explorer:open:{}", entry.uri), *rect);
+            let path = rustcode_platform::file_uri_to_path(&entry.uri);
+            if path.is_absolute() {
+                target = target.with_tooltip(path.display().to_string(), below);
+            }
+            return Some(target);
+        }
+        if !layout.file_tree_rect.contains(pos) {
+            return None;
+        }
+        layout
+            .file_rows
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(row, rect)| {
+                HoverTarget::new(format!("explorer:row:{}", row.path.display()), *rect)
+                    .with_tooltip(row.path.display().to_string(), below)
+            })
+    }
+
     fn compute_layout(&self, bounds: Rect, _font: &FontMetrics) -> ExplorerLayout {
         let safe_bounds = if bounds.is_finite_positive() {
             bounds
@@ -3794,6 +3844,9 @@ impl View for FileExplorerView {
                 );
             }
 
+            if is_hovered(self.hover_pos, layout.menu_rect) {
+                push_toolbar_hover(scene, toolbar_hover_rect(layout.menu_rect), theme);
+            }
             draw_icon(scene, "ellipsis", layout.menu_rect, theme, font);
         }
 
@@ -3835,6 +3888,8 @@ impl View for FileExplorerView {
                     q = q.with_border_edges(theme.activity_bar_active_border, Edges::all(1.0));
                 }
                 scene.push_finite_quad(q);
+            } else if is_hovered(self.hover_pos, *rect) {
+                push_list_hover(scene, *rect, theme);
             }
             let mark = if entry.dirty {
                 "circle-filled"
@@ -4198,6 +4253,8 @@ impl View for FileExplorerView {
                 scene.push_finite_quad(
                     Quad::new(row_rect).with_background(theme.list_active_selection_bg),
                 );
+            } else if self.drag_state.is_none() && is_hovered(self.hover_pos, visible) {
+                push_list_hover(scene, row_rect, theme);
             }
             if self
                 .hovered_drop_dir
@@ -4439,6 +4496,9 @@ impl View for FileExplorerView {
             (layout.refresh_rect, "refresh"),
             (layout.collapse_rect, "collapse-all"),
         ] {
+            if is_hovered(self.hover_pos, rect) {
+                push_toolbar_hover(scene, toolbar_hover_rect(rect), theme);
+            }
             draw_icon(scene, name, rect, theme, font);
         }
 
@@ -6968,6 +7028,52 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_row_and_toolbar_hover_use_vscode_hover_colours_and_path_tooltip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.py");
+        std::fs::write(&file, "print(1)").unwrap();
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(root.clone())];
+        model.expanded_paths.insert(root.clone());
+        let mut view = FileExplorerView::new(model);
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        let layout = view.compute_layout(bounds, &font);
+        let (_, row_rect) = layout
+            .file_rows
+            .iter()
+            .find(|(r, _)| r.path == file)
+            .cloned()
+            .expect("file row");
+        let pos = Point::new(row_rect.min_x() + 30.0, row_rect.min_y() + 4.0);
+        let target = view.hover_target_at(pos, bounds).expect("row target");
+        assert_eq!(target.tooltip.as_deref(), Some(file.display().to_string().as_str()));
+
+        view.hover_pos = Some(pos);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.quads().iter().any(|q| q.bounds.min_y() == row_rect.min_y()
+            && q.background == Some(theme.list_hover_bg)));
+
+        let tool = layout.refresh_rect;
+        let on_tool = Point::new(tool.min_x() + 5.0, tool.min_y() + 5.0);
+        let tip = view.hover_target_at(on_tool, bounds).and_then(|t| t.tooltip);
+        assert_eq!(tip.as_deref(), Some("Refresh Explorer"));
+        view.hover_pos = Some(on_tool);
+        let mut tool_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut tool_scene);
+        assert!(tool_scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.interactive.toolbar_hover_bg)));
     }
 
     #[test]

@@ -1987,6 +1987,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Iteration 2 note N9: typing in the read-only hex viewer must not leave an unsaved dot,
+    /// before or after save, nor a hot-exit backup that comes back after a restart.
+    #[test]
+    fn test_read_only_binary_viewer_never_becomes_dirty() {
+        use rustcode_platform::backups::{BackupEntry, BackupService};
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent, MockRenderSurface};
+
+        let dir = make_phase4_temp_dir("binary_typing");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin_file = ws.join("binary.bin");
+        let raw_bytes: Vec<u8> = vec![0x7F, b'E', b'L', b'F', 0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00];
+        std::fs::write(&bin_file, &raw_bytes).unwrap();
+        let bin_uri = rustcode_platform::path_to_file_uri(&bin_file);
+        let backups_root = dir.join("Backups");
+
+        let service = Arc::new(BackupService::new(backups_root.clone(), Some(&ws)));
+        let mut win = WorkbenchWindow::default().with_backup_service(Arc::clone(&service));
+        win.open_workspace(&ws);
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        assert!(win.open_path(&bin_file, false));
+        win.render(&mut surface);
+        let tab_dirty = |win: &WorkbenchWindow| {
+            win.view.editor_area.model.current_group_ref().active_tab().unwrap().is_dirty
+        };
+
+        let none = Modifiers::none();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        for (code, mods) in [
+            (KeyCode::Char('a'), none),
+            (KeyCode::Enter, none),
+            (KeyCode::Tab, none),
+            (KeyCode::Backspace, none),
+            (KeyCode::Delete, none),
+            (KeyCode::Char('v'), ctrl),
+        ] {
+            win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(code.clone(), mods)), bounds);
+            win.render(&mut surface);
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert_eq!(
+                ed.visible_inline_message(),
+                Some(rustcode_editor::view::READ_ONLY_EDIT_MESSAGE),
+                "{code:?}"
+            );
+        }
+        win.dispatch_event(&InputEvent::ImeCommit("q".into()), bounds);
+        win.render(&mut surface);
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert!(!ed.is_dirty());
+        assert!(!tab_dirty(&win));
+
+        // Whatever path marks the document changed, it never shows as unsaved.
+        if let Some(doc) = &ed.document {
+            let mut d = doc.write();
+            d.mark_edited();
+            assert!(!d.is_dirty);
+            d.is_dirty = true;
+        }
+        win.view.editor_area.sync_dirty_states();
+        win.sync_document_lifecycle();
+        assert!(!win.view.editor_area.active_editor().unwrap().is_dirty());
+        assert!(!tab_dirty(&win));
+        assert_eq!(win.flush_backups(), 0);
+        let _ = win.save_active_file();
+        assert_eq!(std::fs::read(&bin_file).unwrap(), raw_bytes);
+        assert!(!tab_dirty(&win));
+
+        // A backup left from before (hand test: the dot came back after a restart) is dropped.
+        service.stage_dirty(BackupEntry {
+            uri: bin_uri.clone(),
+            title: "binary.bin".into(),
+            file_path: Some(bin_file.clone()),
+            is_untitled: false,
+            encoding: "utf8".into(),
+            eol: "\n".into(),
+            version: 9,
+            content: "00000000  7f 45 4c 46 typed".into(),
+            updated_at_epoch_secs: 0,
+        });
+        service.flush_all();
+        assert!(service.has_workspace_backups());
+        let service2 = Arc::new(BackupService::new(backups_root, Some(&ws)));
+        let mut win2 = WorkbenchWindow::default().with_backup_service(Arc::clone(&service2));
+        win2.open_workspace(&ws);
+        assert_eq!(win2.restore_workspace_backups(), 0);
+        assert!(win2.view.editor_area.any_editor_for_uri(&bin_uri).is_none());
+        assert!(!service2.has_workspace_backups());
+        assert_eq!(std::fs::read(&bin_file).unwrap(), raw_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_phase4_binary_hex_viewer_readonly_preserves_disk_bytes() {
         let dir = make_phase4_temp_dir("binary_hex");

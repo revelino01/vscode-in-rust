@@ -1479,8 +1479,12 @@ impl TextDocument {
             self.next_alt_version_id = state_id.wrapping_add(1).max(1);
         }
         let was_dirty = self.is_dirty;
-        self.is_dirty =
-            self.alternative_version_id != self.saved_alternative_version_id || self.eol != self.saved_eol;
+        // A read-only document (the hex view of a binary file) never has unsaved changes
+        // (hand-test note N9).
+        self.is_dirty = !self.is_read_only
+            && !self.is_binary
+            && (self.alternative_version_id != self.saved_alternative_version_id
+                || self.eol != self.saved_eol);
 
         if was_dirty != self.is_dirty {
             self.on_did_change_dirty.fire(self.is_dirty);

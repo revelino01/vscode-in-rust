@@ -3134,10 +3134,13 @@ impl EditorView {
         );
     }
 
+    /// Unsaved changes. A read-only document (the hex view of a binary file) never has any
+    /// (hand-test note N9).
     pub fn is_dirty(&self) -> bool {
-        self.document
-            .as_ref()
-            .is_some_and(|d| d.read().is_dirty)
+        self.document.as_ref().is_some_and(|d| {
+            let d = d.read();
+            d.is_dirty && !d.is_read_only && !d.is_binary
+        })
     }
 
     /// Apply configured save-time whitespace / newline hygiene hooks before saving.
@@ -5974,6 +5977,7 @@ impl EditorView {
 
     pub fn paste(&mut self) -> bool {
         if self.is_read_only {
+            self.show_inline_message(READ_ONLY_EDIT_MESSAGE);
             return false;
         }
         self.preferred_visual_col = None;
@@ -11432,6 +11436,10 @@ impl View for EditorView {
             self.inline_message = None;
         }
         let result = self.handle_editor_event(event, bounds);
+        if self.is_read_only && is_edit_attempt(event) {
+            // As VS Code's message for typing into a read-only editor.
+            self.show_inline_message(READ_ONLY_EDIT_MESSAGE);
+        }
         if matches!(event, InputEvent::KeyDown(_) | InputEvent::ImeCommit(_))
             && (self.cursor_state.selections != selections_before
                 || self.buffer.read().revision() != revision_before)
@@ -11447,6 +11455,31 @@ impl View for EditorView {
             self.push_selection_history(selections_before);
         }
         result
+    }
+}
+
+/// Shown at the cursor when typing or pasting into a read-only editor, as in VS Code.
+pub const READ_ONLY_EDIT_MESSAGE: &str = "Cannot edit in read-only editor";
+
+/// A key or IME commit that would change the text in an editable editor: typing, Enter, Tab,
+/// Backspace, Delete, or paste / cut.
+fn is_edit_attempt(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::ImeCommit(text) => !text.is_empty(),
+        InputEvent::KeyDown(key) => {
+            let m = key.modifiers;
+            match key.key {
+                KeyCode::Char(c) if m.ctrl || m.meta => {
+                    !m.alt && !m.shift && matches!(c.to_ascii_lowercase(), 'v' | 'x')
+                }
+                KeyCode::Char(_) => !m.alt,
+                KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => {
+                    !m.ctrl && !m.alt && !m.meta
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 

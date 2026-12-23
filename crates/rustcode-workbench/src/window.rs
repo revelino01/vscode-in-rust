@@ -1626,7 +1626,7 @@ impl WorkbenchWindow {
         if entries.is_empty() {
             return 0;
         }
-        let count = entries.len();
+        let mut count = entries.len();
         for mut entry in entries {
             let title = if !entry.title.is_empty() {
                 entry.title.clone()
@@ -1645,6 +1645,20 @@ impl WorkbenchWindow {
                     .unwrap_or("Untitled")
                     .to_string()
             };
+
+            // A binary file opens in the read-only hex view and can't have unsaved changes; a
+            // backup of it (hand-test note N9) is dropped, not restored as editable text.
+            let opens_read_only = !entry.is_untitled
+                && entry.file_path.as_deref().is_some_and(|p| {
+                    p.is_file()
+                        && TextDocument::open_or_binary_sync(&self.file_system, p, None, false)
+                            .is_ok_and(|d| d.is_binary || d.is_read_only)
+                });
+            if opens_read_only {
+                self.backup_service.remove_backup(&entry.uri);
+                count -= 1;
+                continue;
+            }
 
             // A buffer that holds unsaved changes already is newer than its backup.
             let area = &self.view.editor_area;

@@ -560,6 +560,9 @@ pub struct EditorView {
     pub render_indent_guides: bool,
     pub highlight_active_indent_guide: bool,
     pub occurrences_highlight: bool,
+    /// Whole lines (first, last; 0-based) drawn with `editor.rangeHighlightBackground`, like
+    /// the line Go to Line previews before it is picked.
+    pub range_highlight: Option<(usize, usize)>,
     pub lightbulb_enabled: bool,
     pub git_diff_lines: BTreeMap<usize, GitGutterChangeKind>,
     pub quick_fix_actions: Vec<EditorCodeActionIndicator>,
@@ -718,6 +721,7 @@ impl EditorView {
             render_indent_guides: true,
             highlight_active_indent_guide: true,
             occurrences_highlight: true,
+            range_highlight: None,
             lightbulb_enabled: true,
             git_diff_lines: BTreeMap::new(),
             quick_fix_actions: Vec::new(),
@@ -8710,6 +8714,23 @@ impl View for EditorView {
                         );
                         scene.push_finite_quad(
                             Quad::new(hl_rect).with_background(theme.editor_current_line),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5a'. Range highlight (Go to Line preview), drawn whether or not the editor has focus.
+        if let Some((first, last)) = self.range_highlight {
+            for seg in &segments {
+                if seg.buffer_line >= first && seg.buffer_line <= last {
+                    let line_y = row_y_for_seg(seg);
+                    if line_y.is_finite() && (line_y + font.line_height).is_finite() {
+                        let hl_rect =
+                            Rect::from_xywh(code_min_x, line_y, code_area_w, font.line_height);
+                        scene.push_finite_quad(
+                            Quad::new(hl_rect)
+                                .with_background(theme.editor_extra.range_highlight_bg),
                         );
                     }
                 }
@@ -20990,6 +21011,36 @@ mod long_line_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Iteration 2 note E10: the line Go to Line previews is drawn highlighted, also while
+    /// the editor does not have focus.
+    #[test]
+    fn range_highlight_draws_whole_lines() {
+        let text: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        let mut view = EditorView::from_str(&text);
+        view.is_focused = false;
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let styles = WorkbenchThemeStyles::from_theme(&theme);
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let bg = styles.editor_extra.range_highlight_bg;
+        let count = |view: &mut EditorView| {
+            let mut scene = Scene::new();
+            view.render(bounds, &styles, &font, &mut scene);
+            scene
+                .quads()
+                .iter()
+                .filter(|q| q.background == Some(bg))
+                .map(|q| q.bounds)
+                .collect::<Vec<_>>()
+        };
+        assert!(count(&mut view).is_empty());
+        view.range_highlight = Some((3, 4));
+        let quads = count(&mut view);
+        assert_eq!(quads.len(), 2);
+        assert!((quads[0].min_y() - 3.0 * font.line_height).abs() < 0.5);
+        assert!(quads[0].width() > 600.0);
     }
 
     #[test]

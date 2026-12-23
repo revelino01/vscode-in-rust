@@ -14298,6 +14298,60 @@ mod tests {
         assert_eq!(pos.column, text.len() - 1);
     }
 
+    /// Iteration 2 note E10: Go to Line shows the typed line before Enter, highlighted, and
+    /// Escape puts the view back.
+    #[test]
+    fn test_goto_line_previews_and_highlights_the_typed_line() {
+        let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        window.open_file("file:///goto.txt", "goto.txt", &text, false);
+        window.render(&mut surface);
+        let key = |window: &mut WorkbenchWindow, code: KeyCode| {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(code, Modifiers::none())),
+                bounds,
+            );
+        };
+        fn editor(window: &WorkbenchWindow) -> &rustcode_editor::view::EditorView {
+            window.view.editor_area.active_editor().unwrap()
+        }
+        assert_eq!(editor(&window).scroll_top, 0.0);
+
+        window.open_goto_line();
+        assert!(window.view.is_command_palette_open);
+        for c in "280".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, Some((279, 279)));
+        assert!(ed.scroll_top > 200.0, "line 280 revealed: {}", ed.scroll_top);
+        // The cursor does not move until the line is picked.
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+        // The highlight is drawn while the palette has focus.
+        window.render(&mut surface);
+        key(&mut window, KeyCode::Backspace);
+        assert_eq!(editor(&window).range_highlight, Some((27, 27)));
+
+        key(&mut window, KeyCode::Escape);
+        assert!(!window.view.is_command_palette_open);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.scroll_top, 0.0);
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+
+        // Enter goes to the line and takes the highlight away.
+        window.open_goto_line();
+        for c in "28".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        key(&mut window, KeyCode::Enter);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.primary_position().line, 27);
+    }
+
     /// Hand-test note F2: Markdown preview is reachable from the palette and opens.
     #[test]
     fn test_markdown_preview_command_is_registered_and_opens() {

@@ -6708,16 +6708,7 @@ impl EditorAreaView {
                 );
             }
 
-            if multi_group {
-                let border_color = if is_active_group {
-                    theme.activity_bar_active_border
-                } else {
-                    theme.tab_border
-                };
-                scene.push_finite_quad(
-                    Quad::new(group_rect).with_border_edges(border_color, Edges::all(1.0)),
-                );
-            }
+            // No outline around the active group (VS Code draws none; the active tab shows it).
 
             if let Some((left_btn, right_btn)) =
                 self.tab_scroll_button_rects(group_id, group_rect, font)
@@ -8592,6 +8583,28 @@ mod tests {
             .to_vec();
         assert_eq!(ranges1.len(), 2);
         assert_eq!(ranges0, ranges1);
+    }
+
+    /// Hand-test note P4: split groups get no outline; the active tab marks the active group.
+    #[test]
+    fn active_split_group_has_no_outline() {
+        let mut area_view = EditorAreaView::new(EditorArea::new());
+        area_view.open_file("file:///demo/a.rs", "a.rs", "fn a() {}\n", false);
+        area_view.split_active_group(SplitDirection::Horizontal);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        area_view.render(bounds, &theme, &font, &mut scene);
+        for (_, rect) in area_view.model.compute_group_rects(bounds) {
+            assert!(
+                !scene
+                    .quads()
+                    .iter()
+                    .any(|q| q.bounds == rect && q.border_color.is_some()),
+                "group {rect:?} is outlined"
+            );
+        }
     }
 
     #[test]

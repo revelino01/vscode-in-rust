@@ -501,6 +501,9 @@ pub struct EditorView {
     /// `editor.detectIndentation` result for this document, guessed once: `Some(None)` means
     /// the text gave no clear answer (use the settings).
     pub detected_indentation: Option<Option<(bool, usize)>>,
+    /// The indentation was picked by hand (status bar, Convert Indentation): settings
+    /// syncs leave it alone.
+    pub indentation_chosen_by_hand: bool,
     pub auto_closing_brackets: bool,
     pub context_menu: EditorContextMenu,
     pub custom_comment_config: Option<CommentConfig>,
@@ -662,6 +665,7 @@ impl EditorView {
             tab_size: 4,
             insert_spaces: true,
             detected_indentation: None,
+            indentation_chosen_by_hand: false,
             auto_closing_brackets: true,
             context_menu: EditorContextMenu::new(),
             custom_comment_config: None,
@@ -2220,6 +2224,44 @@ impl EditorView {
 
     pub fn set_insert_spaces(&mut self, insert_spaces: bool) {
         self.insert_spaces = insert_spaces;
+    }
+
+    /// Apply `editor.tabSize` and `editor.insertSpaces` from the settings, overlaid, when
+    /// `detect` (`editor.detectIndentation`) is on, by what the document's own text shows,
+    /// as VS Code does when it opens a file. The guess is made once per document. An
+    /// indentation picked by hand is kept.
+    pub fn apply_indentation_settings(&mut self, tab_size: usize, insert_spaces: bool, detect: bool) {
+        if self.indentation_chosen_by_hand {
+            return;
+        }
+        let (mut tab_size, mut insert_spaces) = (tab_size, insert_spaces);
+        if detect {
+            let buffer = &self.buffer;
+            let guess = *self
+                .detected_indentation
+                .get_or_insert_with(|| guess_indentation(&buffer.read()));
+            match guess {
+                Some((true, size)) => {
+                    insert_spaces = true;
+                    tab_size = size;
+                }
+                Some((false, _)) => insert_spaces = false,
+                None => {}
+            }
+        }
+        self.set_tab_size(tab_size);
+        self.set_insert_spaces(insert_spaces);
+    }
+
+    /// Set the indentation as the user picked it; later settings syncs keep it.
+    pub fn set_indentation_by_hand(&mut self, insert_spaces: Option<bool>, tab_size: Option<usize>) {
+        self.indentation_chosen_by_hand = true;
+        if let Some(spaces) = insert_spaces {
+            self.set_insert_spaces(spaces);
+        }
+        if let Some(size) = tab_size {
+            self.set_tab_size(size);
+        }
     }
 
     pub fn set_auto_closing_brackets(&mut self, enabled: bool) {
@@ -14133,6 +14175,22 @@ mod tests {
         assert_eq!(guess_indentation(&pt(four)), Some((true, 4)));
         assert_eq!(guess_indentation(&pt("a\n\tb\n\tc\n")), Some((false, 0)));
         assert_eq!(guess_indentation(&pt("one\ntwo\n")), None);
+    }
+
+    #[test]
+    fn detected_indentation_wins_over_settings_and_hand_picks_win_over_both() {
+        let mut view = EditorView::from_str("a {\n  color: red;\n}\n");
+        view.apply_indentation_settings(4, true, true);
+        assert_eq!((view.insert_spaces, view.tab_size), (true, 2));
+        assert_eq!(view.indent_unit(), "  ");
+        view.apply_indentation_settings(4, true, false);
+        assert_eq!((view.insert_spaces, view.tab_size), (true, 4));
+        let mut plain = EditorView::from_str("one\ntwo\n");
+        plain.apply_indentation_settings(3, false, true);
+        assert_eq!((plain.insert_spaces, plain.tab_size), (false, 3));
+        view.set_indentation_by_hand(Some(false), Some(8));
+        view.apply_indentation_settings(4, true, true);
+        assert_eq!((view.insert_spaces, view.tab_size), (false, 8));
     }
 
     /// Hand-test notes E6 / L1: typing `<p>` in HTML adds `</p>` after the cursor.

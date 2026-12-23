@@ -458,14 +458,18 @@ impl WorkbenchWindow {
             let lang = lang_id.as_deref();
 
             // Re-apply core language-overridable settings (tabSize, insertSpaces, wordWrap, etc.)
-            if let Some(tab_size) = config.get_for_language::<usize>("editor.tabSize", res, lang) {
-                editor.set_tab_size(tab_size.clamp(1, 16));
-            }
-            if let Some(insert_spaces) =
-                config.get_for_language::<bool>("editor.insertSpaces", res, lang)
-            {
-                editor.set_insert_spaces(insert_spaces);
-            }
+            // ...with `editor.detectIndentation` laid over them, as on open.
+            let tab_size = config
+                .get_for_language::<usize>("editor.tabSize", res, lang)
+                .unwrap_or(4)
+                .clamp(1, 16);
+            let insert_spaces = config
+                .get_for_language::<bool>("editor.insertSpaces", res, lang)
+                .unwrap_or(true);
+            let detect = config
+                .get_for_language::<bool>("editor.detectIndentation", res, lang)
+                .unwrap_or(true);
+            editor.apply_indentation_settings(tab_size, insert_spaces, detect);
             if let Some(wrap_str) = config.get_for_language::<String>("editor.wordWrap", res, lang)
             {
                 editor.set_word_wrap(WordWrapMode::from_config_str(&wrap_str));
@@ -846,12 +850,7 @@ impl WorkbenchWindow {
         let Some(ed) = self.view.editor_area.active_editor_mut() else {
             return false;
         };
-        if let Some(spaces) = insert_spaces {
-            ed.set_insert_spaces(spaces);
-        }
-        if let Some(size) = tab_size {
-            ed.set_tab_size(size.clamp(1, 16));
-        }
+        ed.set_indentation_by_hand(insert_spaces, tab_size.map(|size| size.clamp(1, 16)));
         self.sync_live_status_bar_items();
         true
     }
@@ -2479,5 +2478,69 @@ mod tests {
                 .as_deref(),
             Some("editorTextFocus && editorHasSelection")
         );
+    }
+
+    #[test]
+    fn opened_files_use_their_own_indentation_unless_detection_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("style.css");
+        std::fs::write(&css, "body {\n  margin: 0;\n}\n\na {\n  color: red;\n}\n").unwrap();
+        let html = dir.path().join("index.html");
+        std::fs::write(
+            &html,
+            "<html>\n  <body>\n    <p>hi</p>\n  </body>\n</html>\n",
+        )
+        .unwrap();
+
+        let mut win = WorkbenchWindow::default();
+        assert!(win.open_path(&css, false));
+        win.sync_configuration();
+        win.sync_phase4_editor_settings();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 2));
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_INDENTATION_ID)
+                .map(|i| i.text.clone())
+                .as_deref(),
+            Some("Spaces: 2")
+        );
+        // A new line inside a block gets two spaces, and so does Tab.
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        ed.set_primary_position(Position::new(0, 6));
+        use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent, Rect, View};
+        ed.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Enter,
+                rustcode_platform::keybindings::Modifiers::none(),
+            )),
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0),
+        );
+        assert_eq!(ed.buffer.read().get_line_content(1).as_deref(), Some("  "));
+        assert_eq!(ed.primary_position(), Position::new(1, 2));
+
+        assert!(win.open_path(&html, false));
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 2));
+
+        // `editor.detectIndentation: false` uses the settings as they are.
+        win.config
+            .load_user_settings(r#"{ "editor.detectIndentation": false }"#)
+            .unwrap();
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 4));
+
+        // An indentation picked by hand survives a settings sync.
+        win.config
+            .load_user_settings(r#"{ "editor.detectIndentation": true }"#)
+            .unwrap();
+        win.set_active_editor_indentation(Some(false), Some(8));
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (false, 8));
     }
 }

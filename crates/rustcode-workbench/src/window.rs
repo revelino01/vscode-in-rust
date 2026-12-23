@@ -3080,32 +3080,22 @@ impl WorkbenchWindow {
                 .unwrap_or(default_wrap_col)
                 .max(1);
             editor.set_word_wrap_column(wrap_col);
-            let mut tab_size = config
-                .get_for_resource::<usize>("editor.tabSize", doc_path.as_deref())
+            let lang_id = editor
+                .document
+                .as_ref()
+                .map(|d| d.read().language_id.clone());
+            let lang = lang_id.as_deref();
+            let tab_size = config
+                .get_for_language::<usize>("editor.tabSize", doc_path.as_deref(), lang)
                 .unwrap_or(default_tab_size)
                 .clamp(1, 16);
-            let mut insert_spaces = config
-                .get_for_resource::<bool>("editor.insertSpaces", doc_path.as_deref())
+            let insert_spaces = config
+                .get_for_language::<bool>("editor.insertSpaces", doc_path.as_deref(), lang)
                 .unwrap_or(default_insert_spaces);
-            if config
-                .get_for_resource::<bool>("editor.detectIndentation", doc_path.as_deref())
-                .unwrap_or(true)
-            {
-                if editor.detected_indentation.is_none() {
-                    editor.detected_indentation =
-                        Some(rustcode_editor::view::guess_indentation(&editor.buffer.read()));
-                }
-                match editor.detected_indentation {
-                    Some(Some((true, size))) => {
-                        insert_spaces = true;
-                        tab_size = size.clamp(1, 16);
-                    }
-                    Some(Some((false, _))) => insert_spaces = false,
-                    _ => {}
-                }
-            }
-            editor.set_tab_size(tab_size);
-            editor.set_insert_spaces(insert_spaces);
+            let detect = config
+                .get_for_language::<bool>("editor.detectIndentation", doc_path.as_deref(), lang)
+                .unwrap_or(true);
+            editor.apply_indentation_settings(tab_size, insert_spaces, detect);
             let sticky = config
                 .get_for_resource::<bool>("editor.stickyScroll.enabled", doc_path.as_deref())
                 .unwrap_or(default_sticky_scroll);

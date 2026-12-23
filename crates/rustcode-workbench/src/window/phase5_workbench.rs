@@ -1108,7 +1108,7 @@ impl WorkbenchWindow {
         if converted != text {
             replace_editor_buffer_text(ed, &converted);
         }
-        ed.set_insert_spaces(to_spaces);
+        ed.set_indentation_by_hand(Some(to_spaces), None);
         self.view.editor_area.sync_dirty_states();
         self.sync_document_lifecycle();
         self.sync_live_status_bar_items();
@@ -1118,28 +1118,12 @@ impl WorkbenchWindow {
         let Some(ed) = self.view.editor_area.active_editor_mut() else {
             return;
         };
-        let text = ed.text();
-        let mut tab_lines = 0usize;
-        let mut space_lines = 0usize;
-        let mut min_spaces = usize::MAX;
-        for line in text.lines().take(500) {
-            if line.starts_with('\t') {
-                tab_lines += 1;
-            } else if line.starts_with(' ') {
-                let count = line.bytes().take_while(|&b| b == b' ').count();
-                if count > 0 {
-                    space_lines += 1;
-                    min_spaces = min_spaces.min(count);
-                }
-            }
-        }
-        if tab_lines > space_lines {
-            ed.set_insert_spaces(false);
-        } else if space_lines > 0 {
-            ed.set_insert_spaces(true);
-            if min_spaces <= 8 {
-                ed.set_tab_size(min_spaces);
-            }
+        let guess = rustcode_editor::view::guess_indentation(&ed.buffer.read());
+        ed.detected_indentation = Some(guess);
+        match guess {
+            Some((true, size)) => ed.set_indentation_by_hand(Some(true), Some(size)),
+            Some((false, _)) => ed.set_indentation_by_hand(Some(false), None),
+            None => {}
         }
         self.sync_live_status_bar_items();
     }

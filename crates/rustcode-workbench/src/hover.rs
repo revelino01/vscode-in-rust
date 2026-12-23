@@ -3,7 +3,7 @@
 
 use crate::layout::ViewPlacementRegistry;
 use crate::statusbar::StatusBarView;
-use crate::workbench_view::WorkbenchView;
+use crate::workbench_view::{WorkbenchSash, WorkbenchView};
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, FontMetrics, Point, Quad, Rect, Rgba, Scene,
     Shadow, WorkbenchThemeStyles,
@@ -291,6 +291,8 @@ fn tooltip_fg(theme: &WorkbenchThemeStyles) -> Rgba {
 #[derive(Debug, Clone, Default)]
 pub struct PointerHover {
     pub pos: Option<Point>,
+    /// Workbench sash under the pointer: it shows `sash.hoverBorder` while hovered.
+    pub sash: Option<WorkbenchSash>,
     key: Option<String>,
     revision: u64,
     pub tooltip: TooltipState,
@@ -321,13 +323,43 @@ impl WorkbenchView {
         self.status_bar.hover_pos = None;
         self.explorer.hover_pos = None;
         self.scm_view.hover_pos = None;
+        self.pointer_hover.sash = None;
+        self.editor_area.hovered_sash = None;
+        let regions = self.compute_regions(bounds);
+        let editor_pos = (bounds.contains(pos) && !self.chrome_hover_blocked()).then_some(pos);
+        if self
+            .editor_area
+            .update_editor_pointer(editor_pos, regions.editor_area)
+        {
+            self.pointer_hover.revision = self.pointer_hover.revision.wrapping_add(1);
+        }
         if self.chrome_hover_blocked() || !bounds.contains(pos) {
             self.pointer_hover.set(Some(pos), None, now);
             return;
         }
-        let regions = self.compute_regions(bounds);
         let mut target = None;
-        if self.layout.is_activity_bar_effectively_visible() && regions.activity_bar.contains(pos) {
+        let editor_sash = self
+            .editor_area
+            .model
+            .compute_sashes(regions.editor_area)
+            .into_iter()
+            .find(|s| s.rect.contains(pos));
+        if let Some((kind, rect)) = self
+            .compute_sashes_for_bounds(bounds)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+        {
+            self.pointer_hover.sash = Some(kind);
+            target = Some(HoverTarget::new(format!("sash:{kind:?}"), rect));
+        } else if let Some(sash) = editor_sash {
+            target = Some(HoverTarget::new(
+                format!("editor-sash:{:?}", sash.split_path),
+                sash.rect,
+            ));
+            self.editor_area.hovered_sash = Some(sash.split_path);
+        } else if self.layout.is_activity_bar_effectively_visible()
+            && regions.activity_bar.contains(pos)
+        {
             self.activity_bar.hover_pos = Some(pos);
             target = self.activity_bar.hover_target_at(pos, regions.activity_bar);
         } else if self.layout.status_bar_visible && regions.status_bar.contains(pos) {
@@ -385,8 +417,17 @@ impl WorkbenchView {
         self.status_bar.hover_pos = None;
         self.explorer.hover_pos = None;
         self.scm_view.hover_pos = None;
+        self.pointer_hover.sash = None;
+        self.editor_area.hovered_sash = None;
+        let editor_changed = self.editor_area.update_editor_pointer(None, Rect::zero());
         self.pointer_hover.set(None, None, Instant::now());
-        had_pos || before != self.pointer_hover.revision()
+        had_pos || editor_changed || before != self.pointer_hover.revision()
+    }
+
+    /// `true` while something animates on its own (editor scrollbar sliders fading out), so the
+    /// window keeps repainting.
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.editor_area.is_scrollbar_fading(now)
     }
 
     /// Hide the tooltip without moving the hover (a click, key press or scroll).
@@ -625,5 +666,43 @@ mod tests {
         move_to(&mut wb, p, bounds);
         assert!(wb.activity_bar.hover_pos.is_none());
         assert!(wb.tooltip_deadline().is_none());
+    }
+
+    /// Hand-test note P3: the side bar sash is an invisible 4 px drag area, coloured with
+    /// `sash.hoverBorder` only while the pointer is over it.
+    #[test]
+    fn workbench_sash_is_invisible_until_hovered() {
+        use rustcode_platform::render::View;
+        let mut wb = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let (kind, rect) = wb
+            .compute_sashes_for_bounds(bounds)
+            .into_iter()
+            .find(|(k, _)| *k == WorkbenchSash::Sidebar)
+            .expect("side bar sash");
+        assert!((rect.width() - 4.0).abs() < 0.01);
+        let sash_quads = |wb: &WorkbenchView| {
+            let mut scene = Scene::new();
+            wb.render(bounds, &theme, &font, &mut scene);
+            scene
+                .quads()
+                .iter()
+                .filter(|q| q.bounds == rect && q.background == Some(theme.sash_hover))
+                .count()
+        };
+        assert_eq!(sash_quads(&wb), 0);
+        let rev = wb.hover_revision();
+        move_to(
+            &mut wb,
+            Point::new(rect.min_x() + 2.0, rect.min_y() + 200.0),
+            bounds,
+        );
+        assert_eq!(wb.pointer_hover.sash, Some(kind));
+        assert_ne!(wb.hover_revision(), rev, "hovering the sash repaints");
+        assert_eq!(sash_quads(&wb), 1);
+        assert!(wb.clear_pointer_hover());
+        assert_eq!(sash_quads(&wb), 0);
     }
 }

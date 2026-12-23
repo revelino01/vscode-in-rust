@@ -436,7 +436,10 @@ impl EditorGroup {
     }
 }
 
+/// Width of the invisible drag area over the line between split editor groups.
 pub const SASH_THICKNESS: f32 = 4.0;
+/// Width of the `editorGroup.border` line that separates split editor groups.
+pub const GROUP_BORDER_WIDTH: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDirection {
@@ -795,7 +798,10 @@ impl Default for EditorGridNode {
 pub struct EditorSash {
     pub split_path: Vec<bool>,
     pub direction: SplitDirection,
+    /// Invisible 4 px drag area, coloured with `sash.hoverBorder` only while hovered or dragged.
     pub rect: Rect,
+    /// The 1 px `editorGroup.border` line between the two groups.
+    pub border: Rect,
     pub parent_bounds: Rect,
 }
 
@@ -2043,7 +2049,7 @@ impl EditorArea {
         };
         match direction {
             SplitDirection::Horizontal => {
-                let sash = SASH_THICKNESS.min(bounds.width());
+                let sash = GROUP_BORDER_WIDTH.min(bounds.width());
                 let avail_w = (bounds.width() - sash).max(0.0);
                 let first_w = avail_w * r;
                 let second_w = (avail_w - first_w).max(0.0);
@@ -2064,7 +2070,7 @@ impl EditorArea {
                 (first_rect, sash_rect, second_rect)
             }
             SplitDirection::Vertical => {
-                let sash = SASH_THICKNESS.min(bounds.height());
+                let sash = GROUP_BORDER_WIDTH.min(bounds.height());
                 let avail_h = (bounds.height() - sash).max(0.0);
                 let first_h = avail_h * r;
                 let second_h = (avail_h - first_h).max(0.0);
@@ -2121,12 +2127,29 @@ impl EditorArea {
             second,
         } = node
         {
-            let (first_rect, sash_rect, second_rect) =
+            let (first_rect, border_rect, second_rect) =
                 Self::split_child_rects(*direction, *ratio, bounds);
+            // The drag area is a 4 px band centred on the 1 px group border.
+            let grow = (SASH_THICKNESS - border_rect.width().min(border_rect.height())) * 0.5;
+            let rect = match direction {
+                SplitDirection::Horizontal => Rect::from_xywh(
+                    border_rect.min_x() - grow,
+                    border_rect.min_y(),
+                    SASH_THICKNESS,
+                    border_rect.height(),
+                ),
+                SplitDirection::Vertical => Rect::from_xywh(
+                    border_rect.min_x(),
+                    border_rect.min_y() - grow,
+                    border_rect.width(),
+                    SASH_THICKNESS,
+                ),
+            };
             out.push(EditorSash {
                 split_path: path.clone(),
                 direction: *direction,
-                rect: sash_rect,
+                rect,
+                border: border_rect,
                 parent_bounds: bounds,
             });
             path.push(false);
@@ -2157,7 +2180,7 @@ impl EditorArea {
         if split_path.is_empty() {
             let raw = match direction {
                 SplitDirection::Horizontal => {
-                    let sash = SASH_THICKNESS.min(parent_bounds.width());
+                    let sash = GROUP_BORDER_WIDTH.min(parent_bounds.width());
                     let avail_w = parent_bounds.width() - sash;
                     if avail_w > 0.0 {
                         (pointer.x - parent_bounds.min_x() - sash * 0.5) / avail_w
@@ -2166,7 +2189,7 @@ impl EditorArea {
                     }
                 }
                 SplitDirection::Vertical => {
-                    let sash = SASH_THICKNESS.min(parent_bounds.height());
+                    let sash = GROUP_BORDER_WIDTH.min(parent_bounds.height());
                     let avail_h = parent_bounds.height() - sash;
                     if avail_h > 0.0 {
                         (pointer.y - parent_bounds.min_y() - sash * 0.5) / avail_h
@@ -2328,6 +2351,8 @@ pub struct EditorAreaView {
     pub custom_editor_panels: HashMap<String, String>,
     pub custom_editor_contributions: Vec<CustomEditorContribution>,
     pub active_sash_drag: Option<(Vec<bool>, Rect)>,
+    /// Split path of the group sash under the pointer (set by the workbench hover tracking).
+    pub hovered_sash: Option<Vec<bool>>,
     pub active_tab_drag: Option<TabDragState>,
     known_workspace: Option<Workspace>,
     last_ui_font: RwLock<FontMetrics>,
@@ -2394,6 +2419,7 @@ impl EditorAreaView {
             custom_editor_panels: HashMap::new(),
             custom_editor_contributions: Vec::new(),
             active_sash_drag: None,
+            hovered_sash: None,
             active_tab_drag: None,
             known_workspace: None,
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
@@ -2414,6 +2440,37 @@ impl EditorAreaView {
                 .get(&(group_id, uri.to_string()))
                 .or_else(|| self.editors.get(uri))
         }
+    }
+
+    /// Tell every editor whether the pointer is over it, so only the hovered editor shows its
+    /// scrollbar sliders (the others fade them out). Returns `true` when any editor changed.
+    pub fn update_editor_pointer(&mut self, pos: Option<Point>, bounds: Rect) -> bool {
+        let hovered: Option<*const EditorView> = pos.and_then(|p| {
+            let (gid, rect) = self
+                .model
+                .compute_group_rects(bounds)
+                .into_iter()
+                .find(|(_, r)| r.contains(p))?;
+            if !self.content_rect_for_group(gid, rect).contains(p) {
+                return None;
+            }
+            let uri = self.model.group_by_id(gid)?.active_tab()?.uri.clone();
+            self.editor_for_group(gid, &uri).map(|e| e as *const EditorView)
+        });
+        let mut changed = false;
+        for editor in self.editors.values_mut().chain(self.split_editors.values_mut()) {
+            let inside = hovered.is_some_and(|h| std::ptr::eq(h, &*editor));
+            changed |= editor.set_pointer_inside(inside);
+        }
+        changed
+    }
+
+    /// `true` while an editor's scrollbar sliders are fading out after the pointer left it.
+    pub fn is_scrollbar_fading(&self, now: std::time::Instant) -> bool {
+        self.editors
+            .values()
+            .chain(self.split_editors.values())
+            .any(|e| e.is_scrollbar_fading(now))
     }
 
     pub fn editor_for_group_mut(&mut self, group_id: usize, uri: &str) -> Option<&mut EditorView> {
@@ -6738,13 +6795,15 @@ impl EditorAreaView {
             let is_active = self
                 .active_sash_drag
                 .as_ref()
-                .is_some_and(|(path, _)| path == &sash.split_path);
-            let color = if is_active {
-                theme.sash_hover
+                .is_some_and(|(path, _)| path == &sash.split_path)
+                || self.hovered_sash.as_ref() == Some(&sash.split_path);
+            if is_active {
+                scene.push_finite_quad(Quad::new(sash.rect).with_background(theme.sash_hover));
             } else {
-                theme.panel_border
-            };
-            scene.push_finite_quad(Quad::new(sash.rect).with_background(color));
+                scene.push_finite_quad(
+                    Quad::new(sash.border).with_background(theme.chrome.editor_group_border),
+                );
+            }
         }
 
         // Render any open Breadcrumbs sibling picker dropdown above editor panes.
@@ -6918,15 +6977,9 @@ impl View for EditorAreaView {
                     return EventResult::Ignored;
                 }
 
-                // 1. Check split sashes first (with 2px hit tolerance)
+                // 1. Check split sashes first (their 4 px drag area)
                 for sash in self.model.compute_sashes(bounds) {
-                    let hit_rect = Rect::from_xywh(
-                        sash.rect.min_x() - 2.0,
-                        sash.rect.min_y() - 2.0,
-                        sash.rect.width() + 4.0,
-                        sash.rect.height() + 4.0,
-                    );
-                    if hit_rect.contains(mouse.position) {
+                    if sash.rect.contains(mouse.position) {
                         self.context_menu_tab = None;
                         self.active_sash_drag = Some((sash.split_path, sash.parent_bounds));
                         return EventResult::Consumed;
@@ -8167,7 +8220,7 @@ mod tests {
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].0, 0);
         assert_eq!(rects[1].0, gid1);
-        assert!(rects[1].1.min_x() >= rects[0].1.max_x() + SASH_THICKNESS - 0.1);
+        assert!(rects[1].1.min_x() >= rects[0].1.max_x() + GROUP_BORDER_WIDTH - 0.1);
 
         // Shared TextDocument across group 0 and group 1 with isolated cursor & scroll
         area_view
@@ -8539,6 +8592,22 @@ mod tests {
             .to_vec();
         assert_eq!(ranges1.len(), 2);
         assert_eq!(ranges0, ranges1);
+    }
+
+    #[test]
+    fn split_groups_are_separated_by_a_1px_border_under_a_4px_sash() {
+        let mut area_view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1001.0, 600.0);
+        area_view.split_active_group(SplitDirection::Horizontal);
+        let rects = area_view.model.compute_group_rects(bounds);
+        let gap = rects[1].1.min_x() - rects[0].1.max_x();
+        assert!((gap - GROUP_BORDER_WIDTH).abs() < 0.01, "gap {gap}");
+        let sash = area_view.model.compute_sashes(bounds).pop().unwrap();
+        assert!((sash.border.width() - GROUP_BORDER_WIDTH).abs() < 0.01);
+        assert!((sash.rect.width() - SASH_THICKNESS).abs() < 0.01);
+        let border_center = sash.border.min_x() + sash.border.width() * 0.5;
+        let sash_center = sash.rect.min_x() + sash.rect.width() * 0.5;
+        assert!((border_center - sash_center).abs() < 0.01);
     }
 
     #[test]

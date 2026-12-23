@@ -1750,7 +1750,7 @@ impl WorkbenchView {
         self.effective_font_metrics(self.terminal_font_metrics.as_ref().unwrap_or(fallback))
     }
 
-    fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
+    pub(crate) fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
         self.layout
             .compute_sashes_with_banner(bounds, self.active_banner_height())
             .into_iter()
@@ -4427,14 +4427,12 @@ impl View for WorkbenchView {
             );
         }
 
-        // 6c. Draggable Workbench Sashes highlight
+        // 6c. Workbench sashes: invisible 4 px drag areas over the parts' 1 px borders, shown
+        // in `sash.hoverBorder` only while hovered or dragged.
         for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
-            let color = if self.active_sash == Some(sash_kind) {
-                theme.sash_hover
-            } else {
-                theme.panel_border
-            };
-            scene.push_finite_quad(Quad::new(sash_rect).with_background(color));
+            if self.active_sash == Some(sash_kind) || self.pointer_hover.sash == Some(sash_kind) {
+                scene.push_finite_quad(Quad::new(sash_rect).with_background(theme.sash_hover));
+            }
         }
 
         // 6d. High Contrast focus outline on active workbench region when configured

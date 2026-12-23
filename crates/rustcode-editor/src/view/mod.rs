@@ -461,6 +461,9 @@ struct CursorUndoSnapshot {
     post_eol: Option<EndOfLine>,
 }
 
+/// How long scrollbar sliders take to fade out after the pointer leaves the editor.
+pub const SCROLLBAR_FADE: std::time::Duration = std::time::Duration::from_millis(800);
+
 pub struct EditorView {
     pub buffer: Arc<RwLock<PieceTable>>,
     pub cursor_state: CursorState,
@@ -566,6 +569,10 @@ pub struct EditorView {
     is_selecting: bool,
     drag_mode: DragSelectionMode,
     scrollbar_dragging: Option<ScrollbarDrag>,
+    /// Pointer is over this editor: its scrollbar sliders show (`scrollbar.vertical: auto`).
+    pointer_inside: bool,
+    /// When the pointer left: the sliders fade out over [`SCROLLBAR_FADE`].
+    pointer_left_at: Option<Instant>,
     last_click_time: Option<Instant>,
     last_click_pos: Option<Point>,
     consecutive_clicks: u32,
@@ -723,6 +730,8 @@ impl EditorView {
             is_selecting: false,
             drag_mode: DragSelectionMode::None,
             scrollbar_dragging: None,
+            pointer_inside: false,
+            pointer_left_at: None,
             last_click_time: None,
             last_click_pos: None,
             consecutive_clicks: 0,
@@ -1162,6 +1171,49 @@ impl EditorView {
             self.minimap_state.side = side;
             self.invalidate_visual_layout();
         }
+    }
+
+    /// Tell the editor whether the pointer is over it. Scrollbar sliders show while it is and
+    /// fade out after it leaves; the minimap slider hides with it. Returns `true` on a change.
+    pub fn set_pointer_inside(&mut self, inside: bool) -> bool {
+        if self.pointer_inside == inside {
+            return false;
+        }
+        self.pointer_inside = inside;
+        self.pointer_left_at = (!inside).then(Instant::now);
+        if !inside {
+            self.minimap_state.hovered = false;
+        }
+        true
+    }
+
+    /// Whether the pointer is over this editor.
+    pub fn is_pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+
+    /// Opacity of the scrollbar sliders: 1 while hovered or dragged, then fading to 0.
+    pub fn scrollbar_slider_opacity(&self, now: Instant) -> f32 {
+        if self.pointer_inside || self.scrollbar_dragging.is_some() {
+            return 1.0;
+        }
+        match self.pointer_left_at {
+            Some(left) => {
+                let t = now.saturating_duration_since(left).as_secs_f32()
+                    / SCROLLBAR_FADE.as_secs_f32();
+                (1.0 - t).clamp(0.0, 1.0)
+            }
+            None => 0.0,
+        }
+    }
+
+    /// `true` while the sliders are fading out (the window keeps repainting until they are gone).
+    pub fn is_scrollbar_fading(&self, now: Instant) -> bool {
+        !self.pointer_inside
+            && self.scrollbar_dragging.is_none()
+            && self
+                .pointer_left_at
+                .is_some_and(|left| now.saturating_duration_since(left) < SCROLLBAR_FADE)
     }
 
     pub fn set_minimap_autohide(&mut self, autohide: MinimapAutohide) {
@@ -10753,7 +10805,10 @@ impl View for EditorView {
             );
         }
 
-        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler markers
+        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler markers.
+        // Sliders show only when the content overflows, while the pointer is over the editor,
+        // and fade out after it leaves (VS Code's `scrollbar.vertical: auto`).
+        let slider_opacity = self.scrollbar_slider_opacity(Instant::now());
         if let Some(vtrack) = self.vertical_scrollbar_rect(bounds, gutter_w) {
             if total_rows > 1 {
                 let thumb_bg = if self
@@ -10772,12 +10827,16 @@ impl View for EditorView {
                             Edges::new(0.0, 0.0, 0.0, 1.0),
                         ),
                 );
-                let vthumb = self.vertical_thumb_rect(vtrack, total_rows, font);
-                scene.push_finite_quad(
-                    Quad::new(vthumb)
-                        .with_background(thumb_bg)
-                        .with_corner_radius(3.0),
-                );
+                let overflows = total_rows as f32 * font.line_height > vtrack.height()
+                    || self.scroll_top > 0.0;
+                if overflows && slider_opacity > 0.0 {
+                    let vthumb = self.vertical_thumb_rect(vtrack, total_rows, font);
+                    scene.push_finite_quad(
+                        Quad::new(vthumb)
+                            .with_background(thumb_bg.with_alpha(thumb_bg.a * slider_opacity))
+                            .with_corner_radius(3.0),
+                    );
+                }
             }
 
             let denom = line_count.max(1) as f32;
@@ -10994,12 +11053,14 @@ impl View for EditorView {
             scene.push_finite_quad(
                 Quad::new(htrack).with_background(theme.editor_extra.overview_ruler_bg),
             );
-            let hthumb = self.horizontal_thumb_rect(htrack, max_sl, visible_cols);
-            scene.push_finite_quad(
-                Quad::new(hthumb)
-                    .with_background(thumb_bg)
-                    .with_corner_radius(3.0),
-            );
+            if slider_opacity > 0.0 {
+                let hthumb = self.horizontal_thumb_rect(htrack, max_sl, visible_cols);
+                scene.push_finite_quad(
+                    Quad::new(hthumb)
+                        .with_background(thumb_bg.with_alpha(thumb_bg.a * slider_opacity))
+                        .with_corner_radius(3.0),
+                );
+            }
         }
 
         // 6. Autocomplete Popover Overlay
@@ -11314,7 +11375,14 @@ impl View for EditorView {
         {
             self.inline_message = None;
         }
-        let result = self.handle_editor_event(event, bounds);
+        let minimap_hover_before = self.minimap_state.hovered;
+        let mut result = self.handle_editor_event(event, bounds);
+        // The minimap slider shows only while the pointer is over the minimap: repaint on change.
+        if matches!(event, InputEvent::MouseMove(_))
+            && self.minimap_state.hovered != minimap_hover_before
+        {
+            result = EventResult::Consumed;
+        }
         if self.undo_stack.past_len() == edits_before
             && self.selection_history.len() == hist_before
             && self.selection_redo_history.len() == redo_before
@@ -14164,6 +14232,48 @@ mod tests {
         }
         assert_eq!(view.text(), "<p></p>");
         assert_eq!(view.primary_position(), Position::new(0, 3));
+    }
+
+    /// Hand-test note P3: scrollbar sliders show only when the content overflows, while the
+    /// pointer is over the editor, and fade out after it leaves.
+    #[test]
+    fn scrollbar_slider_shows_on_hover_only_when_content_overflows() {
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+        let slider_count = |view: &EditorView| {
+            let track = view
+                .vertical_scrollbar_rect(bounds, view.gutter_width(&font))
+                .expect("vertical track");
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            scene
+                .quads()
+                .iter()
+                .filter(|q| {
+                    q.bounds.min_x() >= track.min_x()
+                        && q.bounds.max_x() <= track.max_x()
+                        && (q.bounds.width() - (track.width() - 4.0)).abs() < 0.01
+                        && q.bounds.height() >= 20.0
+                })
+                .count()
+        };
+
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let mut view = EditorView::from_str(&long);
+        assert_eq!(slider_count(&view), 0, "hidden until the pointer enters");
+        assert!(view.set_pointer_inside(true));
+        assert_eq!(view.scrollbar_slider_opacity(Instant::now()), 1.0);
+        assert_eq!(slider_count(&view), 1);
+        assert!(view.set_pointer_inside(false));
+        assert!(view.is_scrollbar_fading(Instant::now()));
+        let later = Instant::now() + SCROLLBAR_FADE;
+        assert_eq!(view.scrollbar_slider_opacity(later), 0.0);
+        assert!(!view.is_scrollbar_fading(later));
+
+        let mut short = EditorView::from_str("a\nb\nc\nd\n");
+        short.set_pointer_inside(true);
+        assert_eq!(slider_count(&short), 0, "a 4-line file does not overflow");
     }
 
     #[test]

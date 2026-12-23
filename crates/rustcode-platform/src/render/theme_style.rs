@@ -247,6 +247,9 @@ pub struct ChromeColors {
     pub settings_input_border: Rgba,
     pub badge_bg: Rgba,
     pub badge_fg: Rgba,
+    /// `editorGroup.border`: the 1 px line between split editor groups.
+    #[serde(default)]
+    pub editor_group_border: Rgba,
 }
 
 impl ChromeColors {
@@ -304,6 +307,16 @@ impl ChromeColors {
             settings_input_border: base.command_palette_border,
             badge_bg: base.panel_bg,
             badge_fg: base.editor_line_number,
+            editor_group_border: if (base.editor_background.r
+                + base.editor_background.g
+                + base.editor_background.b)
+                / 3.0
+                > 0.5
+            {
+                hex("#e7e7e7")
+            } else {
+                hex("#444444")
+            },
         }
     }
 
@@ -439,6 +452,10 @@ impl ChromeColors {
             checkbox_border: pick(&["checkbox.border"], fallback.checkbox_border),
             badge_bg: pick(&["badge.background"], fallback.badge_bg),
             badge_fg: pick(&["badge.foreground"], fallback.badge_fg),
+            editor_group_border: pick(
+                &["editorGroup.border", "contrastBorder"],
+                fallback.editor_group_border,
+            ),
             settings_input_border: pick(
                 &["settings.textInputBorder", "settings.numberInputBorder", "input.border"],
                 fallback.settings_input_border,

@@ -4235,6 +4235,45 @@ mod tests {
         assert_eq!(ed.text(), "  <ul>\n    <li></li>\n    <li></li>\n  </ul>");
     }
 
+    /// Hand-test note L1: choosing `display` writes `display: |;` and lists its values.
+    #[test]
+    fn choosing_a_css_property_lists_its_values() {
+        let mut win = make_window();
+        let uri = "file:///style.css";
+        win.open_file(uri, "style.css", "a {\n  disp\n}", false);
+        let end = Position::new(1, 6);
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(end);
+        win.trigger_builtin_completions_fallback(uri, "css", end, None);
+        let selected = win.view.editor_area.active_editor().and_then(|ed| {
+            ed.autocomplete.selected_item().map(|item| item.label.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("display"));
+
+        win.view.focused_region = FocusedRegion::Editor;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!(ed.text(), "a {\n  display: ;\n}");
+        assert_eq!(ed.primary_position(), Position::new(1, 11));
+        assert!(ed.autocomplete.is_visible, "the value list opens at once");
+        let labels: Vec<&str> = ed
+            .autocomplete
+            .filtered_items
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        for value in ["block", "flex", "grid", "none"] {
+            assert!(labels.contains(&value), "{value} in {labels:?}");
+        }
+    }
+
     #[test]
     fn tab_expands_emmet_abbreviation_in_css() {
         let mut win = make_window();

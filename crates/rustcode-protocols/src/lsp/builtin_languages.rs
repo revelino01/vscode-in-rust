@@ -1998,17 +1998,425 @@ const CSS_PROPERTIES: &[&str] = &[
     "transition",
     "transform",
     "cursor",
+    "align-content",
+    "align-self",
+    "animation",
+    "background",
+    "bottom",
+    "box-sizing",
+    "clear",
+    "content",
+    "flex-wrap",
+    "float",
+    "font-style",
+    "grid-template-rows",
+    "left",
+    "letter-spacing",
+    "list-style-type",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "object-fit",
+    "outline",
+    "overflow-x",
+    "overflow-y",
+    "pointer-events",
+    "right",
+    "text-decoration",
+    "text-transform",
+    "top",
+    "user-select",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "word-break",
 ];
+
+/// Values VS Code's CSS support lists for common properties (keywords only; every property
+/// also takes the CSS-wide keywords).
+const CSS_PROPERTY_VALUES: &[(&str, &[&str])] = &[
+    (
+        "display",
+        &[
+            "block",
+            "contents",
+            "flex",
+            "flow",
+            "flow-root",
+            "grid",
+            "inline",
+            "inline-block",
+            "inline-flex",
+            "inline-grid",
+            "inline-table",
+            "list-item",
+            "none",
+            "run-in",
+            "table",
+            "table-caption",
+            "table-cell",
+            "table-column",
+            "table-column-group",
+            "table-footer-group",
+            "table-header-group",
+            "table-row",
+            "table-row-group",
+        ],
+    ),
+    (
+        "position",
+        &["absolute", "fixed", "relative", "static", "sticky"],
+    ),
+    (
+        "float",
+        &["inline-end", "inline-start", "left", "none", "right"],
+    ),
+    ("clear", &["both", "left", "none", "right"]),
+    ("visibility", &["collapse", "hidden", "visible"]),
+    ("overflow", &["auto", "clip", "hidden", "scroll", "visible"]),
+    (
+        "overflow-x",
+        &["auto", "clip", "hidden", "scroll", "visible"],
+    ),
+    (
+        "overflow-y",
+        &["auto", "clip", "hidden", "scroll", "visible"],
+    ),
+    ("box-sizing", &["border-box", "content-box"]),
+    (
+        "flex-direction",
+        &["column", "column-reverse", "row", "row-reverse"],
+    ),
+    ("flex-wrap", &["nowrap", "wrap", "wrap-reverse"]),
+    (
+        "justify-content",
+        &[
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "left",
+            "normal",
+            "right",
+            "space-around",
+            "space-between",
+            "space-evenly",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-items",
+        &[
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-content",
+        &[
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "space-around",
+            "space-between",
+            "space-evenly",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-self",
+        &[
+            "auto",
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "text-align",
+        &[
+            "center",
+            "end",
+            "justify",
+            "left",
+            "match-parent",
+            "right",
+            "start",
+        ],
+    ),
+    (
+        "text-decoration",
+        &[
+            "dashed",
+            "dotted",
+            "double",
+            "line-through",
+            "none",
+            "overline",
+            "solid",
+            "underline",
+            "wavy",
+        ],
+    ),
+    (
+        "text-transform",
+        &["capitalize", "full-width", "lowercase", "none", "uppercase"],
+    ),
+    (
+        "font-weight",
+        &[
+            "100", "200", "300", "400", "500", "600", "700", "800", "900", "bold", "bolder",
+            "lighter", "normal",
+        ],
+    ),
+    ("font-style", &["italic", "normal", "oblique"]),
+    (
+        "font-family",
+        &[
+            "cursive",
+            "fantasy",
+            "monospace",
+            "sans-serif",
+            "serif",
+            "system-ui",
+        ],
+    ),
+    (
+        "white-space",
+        &[
+            "break-spaces",
+            "normal",
+            "nowrap",
+            "pre",
+            "pre-line",
+            "pre-wrap",
+        ],
+    ),
+    (
+        "word-break",
+        &["break-all", "break-word", "keep-all", "normal"],
+    ),
+    (
+        "vertical-align",
+        &[
+            "baseline",
+            "bottom",
+            "middle",
+            "sub",
+            "super",
+            "text-bottom",
+            "text-top",
+            "top",
+        ],
+    ),
+    (
+        "cursor",
+        &[
+            "auto",
+            "crosshair",
+            "default",
+            "grab",
+            "grabbing",
+            "help",
+            "move",
+            "not-allowed",
+            "pointer",
+            "progress",
+            "text",
+            "wait",
+            "zoom-in",
+            "zoom-out",
+        ],
+    ),
+    ("pointer-events", &["all", "auto", "none"]),
+    ("user-select", &["all", "auto", "none", "text"]),
+    (
+        "object-fit",
+        &["contain", "cover", "fill", "none", "scale-down"],
+    ),
+    (
+        "list-style-type",
+        &[
+            "circle",
+            "decimal",
+            "disc",
+            "lower-alpha",
+            "lower-roman",
+            "none",
+            "square",
+            "upper-alpha",
+            "upper-roman",
+        ],
+    ),
+    (
+        "border",
+        &[
+            "dashed", "dotted", "double", "groove", "hidden", "inset", "none", "outset", "ridge",
+            "solid",
+        ],
+    ),
+    (
+        "outline",
+        &[
+            "auto", "dashed", "dotted", "double", "groove", "inset", "none", "outset", "ridge",
+            "solid",
+        ],
+    ),
+    (
+        "width",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "height",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "min-width",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "min-height",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "max-width",
+        &["fit-content", "max-content", "min-content", "none"],
+    ),
+    (
+        "max-height",
+        &["fit-content", "max-content", "min-content", "none"],
+    ),
+    ("margin", &["auto"]),
+    ("color", &["currentcolor", "transparent"]),
+    ("background-color", &["currentcolor", "transparent"]),
+    ("background", &["none", "transparent"]),
+    ("z-index", &["auto"]),
+    ("box-shadow", &["inset", "none"]),
+    ("transform", &["none"]),
+    (
+        "transition",
+        &[
+            "all",
+            "ease",
+            "ease-in",
+            "ease-in-out",
+            "ease-out",
+            "linear",
+            "none",
+        ],
+    ),
+    (
+        "content",
+        &[
+            "close-quote",
+            "no-close-quote",
+            "no-open-quote",
+            "none",
+            "normal",
+            "open-quote",
+        ],
+    ),
+    ("gap", &["normal"]),
+    ("line-height", &["normal"]),
+    ("letter-spacing", &["normal"]),
+];
+
+/// CSS-wide keywords every property takes.
+const CSS_WIDE_KEYWORDS: &[&str] = &["inherit", "initial", "revert", "revert-layer", "unset"];
+
+/// Brace depth at the end of `text`, ignoring braces in comments and strings: above zero
+/// means inside a declaration block.
+fn css_brace_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    let mut in_str: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_str {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_str = Some(c),
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
 
 fn css_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let prefix_chars = (position.character as usize).min(line.len());
-    let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
+    let cut = line.floor_char_boundary_compat(prefix_chars);
+    let before = &line[..cut];
+    let after = &line[cut..];
     let token = before
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '{' | ';'))
         .next()
         .unwrap_or("");
+
+    // `display: |` or `display: fl|` inside a rule: the property's values, as VS Code lists them.
+    let text_before: String = text
+        .lines()
+        .take(position.line as usize)
+        .chain(std::iter::once(before))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let declaration = before.rsplit(['{', ';']).next().unwrap_or(before);
+    if let Some((property, _value)) = declaration.split_once(':') {
+        let property = property.trim().to_ascii_lowercase();
+        let is_property_name = !property.is_empty()
+            && property
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if is_property_name && css_brace_depth(&text_before) > 0 {
+            let values = CSS_PROPERTY_VALUES
+                .iter()
+                .find(|(p, _)| *p == property)
+                .map_or(&[][..], |(_, values)| *values);
+            for &value in values.iter().chain(CSS_WIDE_KEYWORDS) {
+                items.push(
+                    LspCompletionItem::new(value)
+                        .with_kind(CompletionItemKind::Value)
+                        .with_detail(format!("{property} value")),
+                );
+            }
+            return items;
+        }
+    }
 
     if let Some(expanded) = expand_emmet_css(token) {
         let mut emmet_item = LspCompletionItem::new(token)
@@ -2020,13 +2428,27 @@ fn css_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> 
         items.push(emmet_item);
     }
 
+    // Like VS Code, choosing a property writes `name: |;` and opens its values at once; when a
+    // `:` already follows, only the name is replaced.
+    let has_colon = after.trim_start().starts_with(':');
+    let has_semicolon = after.trim_start().starts_with(';');
     for &prop in CSS_PROPERTIES {
-        items.push(
-            LspCompletionItem::new(prop)
-                .with_kind(CompletionItemKind::Property)
-                .with_detail("CSS property")
-                .with_insert_text(format!("{}: ", prop)),
-        );
+        let mut item = LspCompletionItem::new(prop)
+            .with_kind(CompletionItemKind::Property)
+            .with_detail("CSS property");
+        if has_colon {
+            item.insert_text = Some(prop.to_string());
+        } else {
+            let semicolon = if has_semicolon { "" } else { ";" };
+            item.insert_text = Some(format!("{prop}: $0{semicolon}"));
+            item.insert_text_format = Some(InsertTextFormat::Snippet);
+            item.command = Some(LspCommand {
+                title: "Suggest".to_string(),
+                command: "editor.action.triggerSuggest".to_string(),
+                arguments: None,
+            });
+        }
+        items.push(item);
     }
     items
 }
@@ -3340,5 +3762,60 @@ mod emmet_html_tests {
         assert_eq!(emmet_html_abbreviation_start("<li><a"), 5);
         assert_eq!(emmet_html_abbreviation_start("  <p>ul>li"), 5);
         assert_eq!(emmet_html_abbreviation_start("x ul>li*3"), 2);
+    }
+}
+
+#[cfg(test)]
+mod css_completion_tests {
+    use super::*;
+
+    fn css(text: &str) -> Vec<LspCompletionItem> {
+        let line = text.lines().count().saturating_sub(1) as u32;
+        let ch = text.lines().last().map_or(0, str::len) as u32;
+        css_completions(text, LspPosition::new(line, ch))
+    }
+
+    fn labels(items: &[LspCompletionItem]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    /// Hand-test note L1: a property is written as `name: |;` and asks for its values at once.
+    #[test]
+    fn css_property_completion_writes_colon_and_reopens_the_list() {
+        let items = css("a {\n  disp");
+        let display = items.iter().find(|i| i.label == "display").unwrap();
+        assert_eq!(display.insert_text.as_deref(), Some("display: $0;"));
+        assert_eq!(display.insert_text_format, Some(InsertTextFormat::Snippet));
+        assert_eq!(
+            display.command.as_ref().map(|c| c.command.as_str()),
+            Some("editor.action.triggerSuggest")
+        );
+        // Renaming a property that already has a `:` keeps the rest of the declaration.
+        let items = css_completions("a { col: red; }", LspPosition::new(0, 7));
+        let color = items.iter().find(|i| i.label == "color").unwrap();
+        assert_eq!(color.insert_text.as_deref(), Some("color"));
+        assert!(color.command.is_none());
+    }
+
+    #[test]
+    fn css_values_follow_the_property_being_written() {
+        let values = css("a {\n  display: ");
+        let names = labels(&values);
+        for v in ["block", "flex", "grid", "inline", "none", "inherit"] {
+            assert!(names.contains(&v), "{v} in {names:?}");
+        }
+        assert!(!names.contains(&"display"), "no property names after `:`");
+        assert!(values
+            .iter()
+            .all(|i| i.kind == Some(CompletionItemKind::Value)));
+        assert!(labels(&css("a { color: red; position: ab")).contains(&"absolute"));
+        assert!(labels(&css("/* { */ a {\n  cursor:")).contains(&"pointer"));
+        // An unknown property still takes the CSS-wide keywords.
+        assert_eq!(
+            labels(&css("a { foo-bar: ")),
+            vec!["inherit", "initial", "revert", "revert-layer", "unset"]
+        );
+        // `a:hover` in a selector is not a declaration.
+        assert!(!labels(&css("a:ho")).contains(&"inherit"));
     }
 }

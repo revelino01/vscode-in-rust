@@ -108,6 +108,10 @@ pub struct CompletionItem {
     /// Filtering then uses all the text from here to the cursor, and committing replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_start: Option<Position>,
+    /// Command to run once the item is inserted (LSP `CompletionItem.command`), such as
+    /// `editor.action.triggerSuggest` to list a CSS property's values right away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 impl CompletionItem {
@@ -121,6 +125,7 @@ impl CompletionItem {
             filter_text: None,
             sort_text: None,
             replace_start: None,
+            command: None,
         }
     }
 

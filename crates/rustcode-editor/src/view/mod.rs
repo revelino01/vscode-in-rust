@@ -3497,9 +3497,12 @@ impl EditorView {
             );
         }
 
-        if let Some((_item, live_session)) = committed {
+        if let Some((item, live_session)) = committed {
             if live_session.is_some() {
                 self.snippet_session = live_session;
+            }
+            if let Some(command) = item.command {
+                self.last_action = Some(EditorAction::ExecuteCommand(command));
             }
             let post_sels = self.cursor_state.selections.clone();
             let lang = self.detected_language_id();

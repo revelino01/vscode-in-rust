@@ -7593,6 +7593,7 @@ impl WorkbenchWindow {
             filter_text: item.filter_text,
             sort_text: item.sort_text,
             replace_start,
+            command: item.command.map(|c| c.command),
         }
     }
 

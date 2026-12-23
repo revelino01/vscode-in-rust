@@ -529,8 +529,9 @@ fn leading_whitespace_display_cols(line: &str, tab_size: usize) -> usize {
 }
 
 pub fn identity_segment(line_idx: usize, line_content: &str) -> WrapSegment {
-    let total_chars = line_content.chars().count();
-    let total_utf16: usize = line_content.chars().map(char::len_utf16).sum();
+    let bytes = line_content.as_bytes();
+    let total_chars = bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    let total_utf16 = crate::model::piece_table::utf16_len_of_utf8(bytes);
     WrapSegment {
         buffer_line: line_idx,
         visual_row: line_idx,

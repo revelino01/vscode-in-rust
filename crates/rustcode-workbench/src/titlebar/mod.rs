@@ -16,6 +16,17 @@ use rustcode_platform::Localizer;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// The label of `workbench.action.toggleMultiCursorModifier`: it names the modifier that a
+/// click would switch to.
+fn multi_cursor_modifier_label(ctrl_now: bool) -> &'static str {
+    match (ctrl_now, cfg!(target_os = "macos")) {
+        (false, false) => "Switch to Ctrl+Click for Multi-Cursor",
+        (false, true) => "Switch to Cmd+Click for Multi-Cursor",
+        (true, false) => "Switch to Alt+Click for Multi-Cursor",
+        (true, true) => "Switch to Option+Click for Multi-Cursor",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarEntry {
     pub label: String,
@@ -90,6 +101,33 @@ impl MenuBarEntry {
     pub fn is_selectable(&self) -> bool {
         !self.is_separator && self.enabled
     }
+}
+
+/// Foreground of a greyed-out menu item (`disabledForeground`, `#cccccc80` in Dark+).
+fn disabled_menu_fg(theme: &WorkbenchThemeStyles) -> Rgba {
+    let token = theme.interactive.disabled_foreground;
+    if token.a > 0.0 {
+        token
+    } else {
+        theme.command_palette_fg.with_alpha(0.5)
+    }
+}
+
+/// VS Code's `precondition` (a context key expression) for menu commands that can't always
+/// run; the item is greyed out and can't be clicked while it is false.
+pub fn menu_command_precondition(command_id: &str) -> Option<&'static str> {
+    Some(match command_id {
+        "workbench.action.debug.stop" | "workbench.action.debug.restart" => "inDebugMode",
+        "workbench.action.debug.stepOver"
+        | "workbench.action.debug.stepOut"
+        | "workbench.action.debug.continue" => "debugState == 'stopped'",
+        "workbench.action.debug.stepInto" => "debugState != 'inactive'",
+        "workbench.action.debug.pause" => "debugState == 'running'",
+        "workbench.action.navigateBack" => "canNavigateBack",
+        "workbench.action.navigateForward" => "canNavigateForward",
+        "workbench.action.terminal.split" => "terminalIsOpen",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +342,39 @@ impl TitleBarView {
         }
     }
 
+    /// Enable or disable every menu command that has a [`menu_command_precondition`], using
+    /// `is_true` to evaluate the expression against the live context keys.
+    pub fn sync_command_preconditions(&mut self, is_true: &dyn Fn(&str) -> bool) {
+        fn apply(
+            entries: &mut [MenuBarEntry],
+            is_true: &dyn Fn(&str) -> bool,
+            out: &mut HashMap<String, bool>,
+        ) {
+            for entry in entries {
+                if let Some(expr) = menu_command_precondition(&entry.command_id) {
+                    entry.enabled = is_true(expr);
+                    out.insert(entry.command_id.clone(), entry.enabled);
+                }
+                apply(&mut entry.submenu, is_true, out);
+            }
+        }
+        let mut states = HashMap::new();
+        for menu in &mut self.menus {
+            apply(&mut menu.items, is_true, &mut states);
+        }
+        // The title bar's Back/Forward buttons follow the same keys.
+        for cmd in ["workbench.action.navigateBack", "workbench.action.navigateForward"] {
+            if let Some(expr) = menu_command_precondition(cmd) {
+                states.insert(cmd.to_string(), is_true(expr));
+            }
+        }
+        self.enabled_commands.extend(states);
+    }
+
+    fn is_command_enabled(&self, command_id: &str) -> bool {
+        self.enabled_commands.get(command_id) != Some(&false)
+    }
+
     /// Synchronize menu checkmarks and enabled states from live workbench layout/editor state.
     pub fn sync_dynamic_state(&mut self, state: &MenuBarDynamicState) {
         self.set_command_checked("file.autoSave", state.auto_save);
@@ -337,6 +408,65 @@ impl TitleBarView {
         );
         self.set_command_enabled("workbench.action.files.revert", state.has_active_editor);
         self.set_command_enabled("workbench.action.closeFolder", state.has_workspace);
+    }
+
+    /// Populate `File > New Window with Profile` with the profiles, as `(id, name)`.
+    pub fn set_new_window_profiles(&mut self, profiles: &[(String, String)]) {
+        let items: Vec<MenuBarEntry> = profiles
+            .iter()
+            .map(|(id, name)| {
+                MenuBarEntry::command(
+                    name,
+                    &format!("workbench.profiles.actions.newWindowWithProfile:{id}"),
+                    "",
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        if let Some(entry) = self
+            .menus
+            .iter_mut()
+            .filter(|m| m.id == "File")
+            .flat_map(|m| m.items.iter_mut())
+            .find(|e| e.label == "New Window with Profile")
+        {
+            entry.submenu = items;
+        }
+    }
+
+    /// Name the active profile in `File > Share > Export Profile (<name>)...`.
+    pub fn set_export_profile_name(&mut self, name: &str) {
+        let label = format!("Export Profile ({name})...");
+        if let Some(entry) = self
+            .menus
+            .iter_mut()
+            .filter(|m| m.id == "File")
+            .flat_map(|m| m.items.iter_mut())
+            .find(|e| e.label == "Share")
+            .and_then(|share| {
+                share
+                    .submenu
+                    .iter_mut()
+                    .find(|e| e.command_id == "workbench.profiles.actions.exportProfile")
+            })
+        {
+            entry.label = label;
+        }
+    }
+
+    /// Word `Selection > Switch to ... for Multi-Cursor` for the current
+    /// `editor.multiCursorModifier` (`ctrl` is `ctrlCmd`).
+    pub fn set_multi_cursor_modifier_ctrl(&mut self, ctrl: bool) {
+        let label = multi_cursor_modifier_label(ctrl);
+        for menu in self.menus.iter_mut().filter(|m| m.id == "Selection") {
+            for entry in &mut menu.items {
+                if entry.command_id == "workbench.action.toggleMultiCursorModifier" {
+                    entry.label = label.to_string();
+                }
+            }
+        }
     }
 
     /// Populate `File > Open Recent` submenu entries dynamically from recent folders/workspaces.
@@ -422,6 +552,15 @@ impl TitleBarView {
                 .with_mnemonic('n'),
             cmd("New File...", "welcome.showNewFileEntries", "Ctrl+Alt+Win+N"),
             cmd("New Window", "workbench.action.newWindow", "Ctrl+Shift+N"),
+            // Filled with the profiles by `set_new_window_profiles`.
+            sub(
+                "New Window with Profile",
+                vec![cmd(
+                    "Default",
+                    "workbench.profiles.actions.newWindowWithProfile:default",
+                    "",
+                )],
+            ),
             sep(),
             cmd("Open File...", "workbench.action.files.openFile", "Ctrl+O").with_mnemonic('o'),
             cmd("Open Folder...", "workbench.action.files.openFolder", "Ctrl+K Ctrl+O"),
@@ -458,10 +597,24 @@ impl TitleBarView {
                 "workbench.action.saveWorkspaceAs",
                 "",
             ),
+            cmd(
+                "Duplicate Workspace",
+                "workbench.action.duplicateWorkspaceInNewWindow",
+                "",
+            ),
             sep(),
             cmd("Save", "workbench.action.files.save", "Ctrl+S").with_mnemonic('s'),
             cmd("Save As...", "workbench.action.files.saveAs", "Ctrl+Shift+S"),
             cmd("Save All", "workbench.action.files.saveAll", "Ctrl+K S"),
+            sep(),
+            sub(
+                "Share",
+                vec![cmd(
+                    "Export Profile (Default)...",
+                    "workbench.profiles.actions.exportProfile",
+                    "",
+                )],
+            ),
             sep(),
             cmd("Auto Save", "file.autoSave", "").with_checked(false),
             sub(
@@ -600,6 +753,18 @@ impl TitleBarView {
                         "editor.action.selectHighlights",
                         "Ctrl+Shift+L",
                     ),
+                    sep(),
+                    cmd(
+                        multi_cursor_modifier_label(false),
+                        "workbench.action.toggleMultiCursorModifier",
+                        "",
+                    ),
+                    cmd(
+                        "Column Selection Mode",
+                        "editor.action.toggleColumnSelection",
+                        "",
+                    )
+                    .with_checked(false),
                 ],
             },
             TopLevelMenu {
@@ -896,6 +1061,12 @@ impl TitleBarView {
                         "workbench.debug.viewlet.action.removeAllBreakpoints",
                         "",
                     ),
+                    sep(),
+                    cmd(
+                        "Install Additional Debuggers...",
+                        "debug.installAdditionalDebuggers",
+                        "",
+                    ),
                 ],
             },
             TopLevelMenu {
@@ -1185,7 +1356,7 @@ impl TitleBarView {
             }
             out.push((
                 idx,
-                Rect::from_xywh(container.min_x() + 2.0, y, container.width() - 4.0, h),
+                Rect::from_xywh(container.min_x() + 4.0, y, container.width() - 8.0, h),
             ));
             y += h;
         }
@@ -1272,10 +1443,12 @@ impl TitleBarView {
             spread: 0.0,
             color: Rgba::new(0.0, 0.0, 0.0, 0.4),
         });
+        // VS Code menus: 5 px corners, rounded item highlights, codicon check and chevron.
         scene.push_finite_quad(
             Quad::new(panel_rect)
                 .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.command_palette_border, Edges::all(1.0)),
+                .with_border(theme.command_palette_border, 1.0)
+                .with_corner_radius(crate::context_menu::MENU_CORNER_RADIUS),
         );
 
         let rows = Self::entries_row_rects(items, panel_rect);
@@ -1298,31 +1471,31 @@ impl TitleBarView {
             }
             if hovered_index == Some(idx) && item.enabled {
                 scene.push_finite_quad(
-                    Quad::new(row_rect).with_background(theme.command_palette_selected_bg),
+                    Quad::new(row_rect)
+                        .with_background(theme.command_palette_selected_bg)
+                        .with_corner_radius(3.0),
                 );
             }
             let text_y = row_rect.min_y() + ((Self::DROPDOWN_ROW_H - font.line_height) * 0.5).max(0.0);
             let fg = if item.enabled {
                 theme.command_palette_fg
             } else {
-                theme.breadcrumb_fg
+                disabled_menu_fg(theme)
             };
             if item.checked == Some(true) {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "✓".to_string(),
-                        Point::new(row_rect.min_x() + 6.0, text_y),
-                        row_rect,
-                        fg,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
+                crate::hover::push_centered_codicon(
+                    scene,
+                    "$(check)",
+                    Rect::from_xywh(row_rect.min_x() + 3.0, row_rect.min_y(), 18.0, row_rect.height()),
+                    16.0,
+                    fg,
+                    font,
                 );
             }
             scene.push_finite_text(
                 GlyphRun::new(
                     item.label.clone(),
-                    Point::new(row_rect.min_x() + 22.0, text_y),
+                    Point::new(row_rect.min_x() + crate::context_menu::MENU_LABEL_PAD_LEFT, text_y),
                     row_rect,
                     fg,
                     font.font_size,
@@ -1330,15 +1503,18 @@ impl TitleBarView {
                 .with_font_metrics(font),
             );
             if item.has_submenu() {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "▸".to_string(),
-                        Point::new((row_rect.max_x() - 16.0).max(row_rect.min_x()), text_y),
-                        row_rect,
-                        fg,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
+                crate::hover::push_centered_codicon(
+                    scene,
+                    "$(chevron-right)",
+                    Rect::from_xywh(
+                        (row_rect.max_x() - 26.0).max(row_rect.min_x()),
+                        row_rect.min_y(),
+                        20.0,
+                        row_rect.height(),
+                    ),
+                    16.0,
+                    fg,
+                    font,
                 );
             } else if !item.shortcut.is_empty() {
                 let sw = font.text_width_sized(&item.shortcut, font.font_size * 0.9);
@@ -1347,7 +1523,11 @@ impl TitleBarView {
                         item.shortcut.clone(),
                         Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
                         row_rect,
-                        theme.breadcrumb_fg,
+                        if item.enabled {
+                            theme.breadcrumb_fg
+                        } else {
+                            disabled_menu_fg(theme)
+                        },
                         font.font_size * 0.9,
                     )
                     .with_font_metrics(font),
@@ -1412,7 +1592,7 @@ impl TitleBarView {
         }
 
         let state = self.chrome.read().clone();
-        let icon = |scene: &mut Scene, name: &str, rect: Rect| {
+        let icon = |scene: &mut Scene, name: &str, rect: Rect, fg: Rgba| {
             if !rect.is_finite_positive() {
                 return;
             }
@@ -1428,7 +1608,7 @@ impl TitleBarView {
                 rect,
                 font,
                 size,
-                bar_fg,
+                fg,
                 false,
                 false,
                 false,
@@ -1439,8 +1619,26 @@ impl TitleBarView {
         let gap_left = menus_end_x + 12.0;
         let gap_right = layout.toggle_primary_rect.min_x() - 12.0;
         if center.is_finite_positive() {
-            icon(scene, "arrow-left", layout.back_rect);
-            icon(scene, "arrow-right", layout.forward_rect);
+            // Greyed out with no history, as VS Code's title bar navigation.
+            let nav_fg = |cmd: &str| {
+                if self.is_command_enabled(cmd) {
+                    bar_fg
+                } else {
+                    bar_fg.with_alpha(bar_fg.a * 0.5)
+                }
+            };
+            icon(
+                scene,
+                "arrow-left",
+                layout.back_rect,
+                nav_fg("workbench.action.navigateBack"),
+            );
+            icon(
+                scene,
+                "arrow-right",
+                layout.forward_rect,
+                nav_fg("workbench.action.navigateForward"),
+            );
             scene.push_finite_quad(
                 Quad::new(center)
                     .with_background(theme.widgets.input_bg)
@@ -1523,7 +1721,7 @@ impl TitleBarView {
             ),
             (layout.close_rect, "chrome-close"),
         ] {
-            icon(scene, name, rect);
+            icon(scene, name, rect, bar_fg);
         }
     }
 
@@ -1888,8 +2086,10 @@ impl TitleBarView {
                 ] {
                     if rect.is_finite_positive() && rect.contains(mouse.position) {
                         self.close_dropdown();
-                        self.last_action =
-                            Some(TitleBarAction::ExecuteCommand(command.to_string()));
+                        if self.is_command_enabled(command) {
+                            self.last_action =
+                                Some(TitleBarAction::ExecuteCommand(command.to_string()));
+                        }
                         return EventResult::Consumed;
                     }
                 }
@@ -2476,5 +2676,75 @@ mod tests {
         assert_eq!(next.shortcut, "Alt+F5");
         assert_eq!(prev.label, "Previous Change");
         assert_eq!(prev.shortcut, "Shift+Alt+F5");
+    }
+
+    fn find_entry<'a>(menus: &'a [TopLevelMenu], command: &str) -> &'a MenuBarEntry {
+        fn walk<'a>(entries: &'a [MenuBarEntry], command: &str) -> Option<&'a MenuBarEntry> {
+            entries.iter().find_map(|e| {
+                if e.command_id == command {
+                    Some(e)
+                } else {
+                    walk(&e.submenu, command)
+                }
+            })
+        }
+        menus
+            .iter()
+            .find_map(|m| walk(&m.items, command))
+            .unwrap_or_else(|| panic!("menu entry {command}"))
+    }
+
+    #[test]
+    fn menu_items_whose_precondition_is_false_are_greyed_out_and_not_selectable() {
+        let mut tb = TitleBarView::new();
+        // No debug session, no history, no terminal.
+        tb.sync_command_preconditions(&|_| false);
+        for cmd in [
+            "workbench.action.debug.stop",
+            "workbench.action.debug.restart",
+            "workbench.action.debug.stepOver",
+            "workbench.action.debug.stepInto",
+            "workbench.action.debug.stepOut",
+            "workbench.action.debug.continue",
+            "workbench.action.navigateBack",
+            "workbench.action.navigateForward",
+            "workbench.action.terminal.split",
+        ] {
+            assert!(!find_entry(&tb.menus, cmd).is_selectable(), "{cmd} must be greyed out");
+        }
+        // Items without a precondition stay usable.
+        assert!(find_entry(&tb.menus, "editor.debug.action.toggleBreakpoint").is_selectable());
+        assert!(find_entry(&tb.menus, "workbench.action.debug.start").is_selectable());
+
+        // Disabled rows are drawn in the disabled foreground, enabled ones are not.
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bar_bounds = Rect::from_xywh(0.0, 0.0, 1200.0, TitleBarView::HEIGHT);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 800.0);
+        assert!(tb.open_menu_by_accelerator('r'));
+        let mut scene = Scene::new();
+        tb.render_dropdown(bar_bounds, win_bounds, &theme, &font, &mut scene);
+        let color_of = |label: &str| {
+            scene
+                .glyph_runs()
+                .into_iter()
+                .find(|g| g.text == label)
+                .map(|g| g.color)
+                .unwrap_or_else(|| panic!("{label} drawn"))
+        };
+        assert_eq!(color_of("Step Over"), disabled_menu_fg(&theme));
+        assert_eq!(color_of("Toggle Breakpoint"), theme.command_palette_fg);
+        // Keyboard navigation skips greyed-out rows.
+        let run = tb.menus.iter().find(|m| m.accelerator == Some('r')).unwrap();
+        let first = TitleBarView::first_selectable_index(&run.items).unwrap();
+        assert!(run.items[first].is_selectable());
+
+        // A paused session enables the stepping commands again.
+        tb.sync_command_preconditions(&|expr| {
+            matches!(expr, "inDebugMode" | "debugState == 'stopped'" | "debugState != 'inactive'")
+        });
+        assert!(find_entry(&tb.menus, "workbench.action.debug.stepOver").is_selectable());
+        assert!(find_entry(&tb.menus, "workbench.action.debug.stop").is_selectable());
+        assert!(!find_entry(&tb.menus, "workbench.action.navigateBack").is_selectable());
     }
 }

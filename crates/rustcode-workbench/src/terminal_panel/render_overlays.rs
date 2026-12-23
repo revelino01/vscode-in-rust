@@ -9,7 +9,7 @@
 //!   icon/color picker, status dots, stale-env `!` badge, kill/split/move buttons)
 
 use super::features::{
-    icon_short_glyph, resolve_terminal_badge_color, CommandDecorationHit, StaleEnvBadge,
+    icon_codicon_label, resolve_terminal_badge_color, CommandDecorationHit, StaleEnvBadge,
     TerminalFindState, TerminalHoveredLink, TerminalProfileDropdownState,
     TerminalQuickFixMenuState, TerminalTabsSidebarState, BUILT_IN_TERMINAL_COLORS,
     BUILT_IN_TERMINAL_ICONS,
@@ -598,11 +598,11 @@ pub fn render_profile_dropdown(
             );
         }
         let is_default = default_profile_id == Some(prof.id.as_str());
-        let glyph = icon_short_glyph(prof.icon.as_deref());
+        // Profile names only, like VS Code's launch-profile menu (no text stand-ins for icons).
         let label = if is_default {
-            format!("{glyph} {} (default)", prof.name)
+            format!("{} (default)", prof.name)
         } else {
-            format!("{glyph} {}", prof.name)
+            prof.name.clone()
         };
         scene.push_finite_text(
             GlyphRun::new(
@@ -618,6 +618,75 @@ pub fn render_profile_dropdown(
             row_rect,
             TerminalClickTarget::SelectProfile(prof.id.clone()),
         ));
+    }
+}
+
+/// Rows of the toolbar's `...` menu: label, the click it stands for, and whether it is checked.
+pub fn more_actions_menu_rows(tabs_shown: bool) -> [(&'static str, TerminalClickTarget, bool); 2] {
+    [
+        ("Clear Terminal", TerminalClickTarget::ClearButton, false),
+        ("Show Tabs", TerminalClickTarget::ToggleTabsSidebar, tabs_shown),
+    ]
+}
+
+/// Render the toolbar's `...` (Views and More Actions) menu under its button.
+#[allow(clippy::too_many_arguments)]
+pub fn render_more_actions_menu(
+    open: bool,
+    tabs_shown: bool,
+    anchor_btn: Rect,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    ui_font: &FontMetrics,
+    scene: &mut Scene,
+    click_targets: &mut Vec<(Rect, TerminalClickTarget)>,
+) {
+    if !open {
+        return;
+    }
+    let rows = more_actions_menu_rows(tabs_shown);
+    let row_h = 24.0;
+    let w = 200.0f32.min((bounds.width() - 8.0).max(120.0));
+    let h = rows.len() as f32 * row_h + 8.0;
+    let x = (anchor_btn.max_x() - w).max(bounds.min_x() + 4.0);
+    let y = anchor_btn.max_y() + 2.0;
+    let popup = Rect::from_xywh(x, y, w, h);
+
+    scene.push_finite_quad(
+        Quad::new(popup)
+            .with_background(theme.sidebar_bg)
+            .with_border(theme.panel_border, 1.0)
+            .with_corner_radius(5.0),
+    );
+    let check = rustcode_platform::render::codicon("check")
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    for (idx, (label, target, checked)) in rows.into_iter().enumerate() {
+        let ry = popup.min_y() + 4.0 + idx as f32 * row_h;
+        let row_rect = Rect::from_xywh(popup.min_x() + 4.0, ry, w - 8.0, row_h);
+        if checked && !check.is_empty() {
+            scene.push_finite_text(
+                GlyphRun::new(
+                    check.clone(),
+                    Point::new(row_rect.min_x() + 4.0, ry + 4.0),
+                    row_rect,
+                    theme.tab_active_fg,
+                    ui_font.font_size * 0.9,
+                )
+                .with_font_metrics(ui_font),
+            );
+        }
+        scene.push_finite_text(
+            GlyphRun::new(
+                label.to_string(),
+                Point::new(row_rect.min_x() + 24.0, ry + 4.0),
+                row_rect,
+                theme.tab_active_fg,
+                ui_font.font_size * 0.8,
+            )
+            .with_font_metrics(ui_font),
+        );
+        click_targets.push((row_rect, target));
     }
 }
 
@@ -720,11 +789,28 @@ pub fn render_tabs_sidebar(
             } else {
                 theme.terminal.command_decoration_default
             };
-            let dot_x = row_rect.min_x() + indent;
-            scene.push_finite_quad(
-                Quad::new(Rect::from_xywh(dot_x, y + (row_h - 6.0) * 0.5, 6.0, 6.0))
-                    .with_background(status_color)
-                    .with_corner_radius(3.0),
+            // The terminal's codicon, coloured by its status like VS Code's tab icons.
+            let icon_x = row_rect.min_x() + indent;
+            let icon_rect = Rect::from_xywh(icon_x, y, 16.0, row_h);
+            let icon_color = if is_stale
+                || term.exited
+                || term.last_exit_code.is_some_and(|c| c != 0)
+            {
+                status_color
+            } else {
+                tint.unwrap_or(if is_active {
+                    theme.tab_active_fg
+                } else {
+                    theme.tab_inactive_fg
+                })
+            };
+            crate::hover::push_centered_codicon(
+                scene,
+                &icon_codicon_label(term.icon.as_deref()),
+                icon_rect,
+                16.0,
+                icon_color,
+                ui_font,
             );
 
             // Right-aligned inline action icons (Rename, Appearance, Move-to-Editor, Kill). Like
@@ -745,7 +831,7 @@ pub fn render_tabs_sidebar(
                 row_rect.max_x() - 4.0
             };
 
-            let text_x = dot_x + 9.0;
+            let text_x = icon_rect.max_x() + 6.0;
             let text_w = (label_max_x - text_x).max(0.0);
 
             if sidebar_state.inline_rename_id.as_deref() == Some(term.id.as_str()) {
@@ -767,11 +853,10 @@ pub fn render_tabs_sidebar(
                     .with_font_metrics(ui_font),
                 );
             } else {
-                let glyph = icon_short_glyph(term.icon.as_deref());
                 let stale_prefix = if is_stale { "! " } else { "" };
                 let label_size = ui_font.font_size * 0.78;
                 let label = ui_font.truncate_text_to_width(
-                    &format!("{stale_prefix}{glyph} {}", term.display_title()),
+                    &format!("{stale_prefix}{}", term.display_title()),
                     text_w,
                     label_size,
                 );
@@ -839,7 +924,7 @@ pub fn render_tabs_sidebar(
             }
 
             if is_stale {
-                let stale_r = Rect::from_xywh(dot_x - 2.0, y + 2.0, 10.0, row_h - 4.0);
+                let stale_r = Rect::from_xywh(icon_x + 3.0, y + 2.0, 10.0, row_h - 4.0);
                 click_targets.push((
                     stale_r,
                     TerminalClickTarget::RelaunchStaleEnv(term.id.clone()),
@@ -893,15 +978,14 @@ pub fn render_tabs_sidebar(
                             .with_background(theme.tab_inactive_bg)
                             .with_corner_radius(2.0),
                     );
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            glyph.to_string(),
-                            Point::new(ir.min_x() + 2.0, ir.min_y() + 2.0),
-                            ir,
-                            theme.tab_active_fg,
-                            ui_font.font_size * 0.65,
-                        )
-                        .with_font_metrics(ui_font),
+                    let _ = glyph;
+                    crate::hover::push_centered_codicon(
+                        scene,
+                        &icon_codicon_label(Some(icon_id)),
+                        ir,
+                        14.0,
+                        theme.tab_active_fg,
+                        ui_font,
                     );
                     click_targets.push((
                         ir,
@@ -944,14 +1028,24 @@ pub fn render_tabs_sidebar(
                 row_h,
             );
             let back_r = Rect::from_xywh(row_rect.max_x() - 18.0, y + 3.0, 16.0, row_h - 6.0);
+            let icon_rect = Rect::from_xywh(row_rect.min_x() + 6.0, y, 16.0, row_h);
+            crate::hover::push_centered_codicon(
+                scene,
+                &icon_codicon_label(term.icon.as_deref()),
+                icon_rect,
+                16.0,
+                theme.tab_inactive_fg,
+                ui_font,
+            );
+            let title_x = icon_rect.max_x() + 6.0;
             scene.push_finite_text(
                 GlyphRun::new(
-                    format!("{} {}", icon_short_glyph(term.icon.as_deref()), term.display_title()),
-                    Point::new(row_rect.min_x() + 6.0, y + 4.0),
+                    term.display_title().to_string(),
+                    Point::new(title_x, y + 4.0),
                     Rect::from_xywh(
-                        row_rect.min_x() + 6.0,
+                        title_x,
                         y + 4.0,
-                        (back_r.min_x() - row_rect.min_x() - 8.0).max(0.0),
+                        (back_r.min_x() - title_x - 2.0).max(0.0),
                         row_h - 4.0,
                     ),
                     theme.tab_inactive_fg,

@@ -9,6 +9,7 @@ pub use pickers::{
     StatusBarPickerItem, StatusBarPickerKind, StatusBarPickerResult,
 };
 
+use crate::hover::{is_hovered, push_status_item_hover, HoverTarget, TooltipPlacement};
 use parking_lot::RwLock;
 use rustcode_editor::document::TextEncoding;
 use rustcode_platform::render::{
@@ -503,6 +504,8 @@ pub struct StatusBarView {
     pub is_focused: bool,
     /// Index of the keyboard-focused item within visual left-to-right `ordered_visible_items()`.
     pub focused_item_index: Option<usize>,
+    /// Pointer position while it rests over the status bar.
+    pub hover_pos: Option<Point>,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -524,8 +527,43 @@ impl StatusBarView {
             extra_languages: Vec::new(),
             is_focused: false,
             focused_item_index: None,
+            hover_pos: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
+    }
+
+    /// The area VS Code highlights for an item: its text plus 5 px padding, full bar height.
+    pub fn item_hover_rect(rect: Rect, bounds: Rect) -> Rect {
+        Rect::from_xywh(
+            (rect.min_x() - 5.0).max(bounds.min_x()),
+            bounds.min_y(),
+            rect.width() + 10.0,
+            bounds.height(),
+        )
+        .clamp_to_bounds(bounds)
+    }
+
+    /// The item under `pos` with its tooltip.
+    pub fn hover_target_at(
+        &self,
+        pos: Point,
+        bounds: Rect,
+        font: &FontMetrics,
+    ) -> Option<HoverTarget> {
+        if !bounds.contains(pos) {
+            return None;
+        }
+        self.item_rects(bounds, font)
+            .into_iter()
+            .map(|(item, rect)| (item, Self::item_hover_rect(rect, bounds)))
+            .find(|(_, r)| r.contains(pos))
+            .map(|(item, rect)| {
+                let mut target = HoverTarget::new(format!("status:{}", item.id), rect);
+                if let Some(tip) = self.localized_item_tooltip(&item) {
+                    target = target.with_tooltip(tip, TooltipPlacement::Above);
+                }
+                target
+            })
     }
 
     /// Update keyboard focus state (`F6` / `Shift+F6`), initializing or clearing the focused item.
@@ -853,9 +891,13 @@ impl View for StatusBarView {
         }
         *self.last_font.write() = font.clone();
 
-        // Status bar background quad + optional High Contrast top edge border
+        // Status bar background quad + `statusBar.border` (or `contrastBorder`) top edge
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
-        theme.push_contrast_edges(scene, bounds, Edges::new(1.0, 0.0, 0.0, 0.0));
+        if let Some(border) = theme.statusbar_border {
+            scene.push_quad(
+                Quad::new(bounds).with_border_edges(border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+            );
+        }
 
         let focused_id = if self.is_focused {
             let ordered = self.ordered_visible_items();
@@ -876,6 +918,10 @@ impl View for StatusBarView {
                     Quad::new(rect).with_background(theme.chrome.status_remote_bg),
                 );
                 color = theme.chrome.status_remote_fg;
+            }
+            let hover_rect = Self::item_hover_rect(rect, bounds);
+            if item.command.is_some() && is_hovered(self.hover_pos, hover_rect) {
+                push_status_item_hover(scene, hover_rect, theme);
             }
             if focused_id.as_deref() == Some(item.id.as_str()) {
                 let focus_rect = Rect::from_xywh(
@@ -971,7 +1017,37 @@ impl View for StatusBarView {
 mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
-    use rustcode_platform::render::{KeyEvent, MouseEvent};
+    use rustcode_platform::render::{KeyEvent, MouseEvent, Rgba};
+
+    fn top_border_colors(scene: &Scene, bounds: Rect) -> Vec<Rgba> {
+        scene
+            .quads()
+            .into_iter()
+            .filter(|q| q.bounds == bounds && q.border_width.top > 0.0)
+            .filter_map(|q| q.border_color)
+            .collect()
+    }
+
+    #[test]
+    fn test_status_bar_draws_theme_top_border_only_when_set() {
+        let themes = rustcode_platform::ThemeService::new();
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 578.0, 800.0, 22.0);
+
+        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        let mut scene = Scene::new();
+        StatusBarView::new(StatusBar::new()).render(bounds, &modern, &font, &mut scene);
+        assert_eq!(
+            top_border_colors(&scene, bounds),
+            vec![Rgba::from_hex("#2B2B2B").unwrap()]
+        );
+
+        let plus =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark+").unwrap());
+        let mut scene = Scene::new();
+        StatusBarView::new(StatusBar::new()).render(bounds, &plus, &font, &mut scene);
+        assert!(top_border_colors(&scene, bounds).is_empty());
+    }
 
     #[test]
     fn test_status_bar_priority_ordering() {

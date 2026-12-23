@@ -82,7 +82,7 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "commandPalette.noResults", domain: "commandPalette", vscode_section: "vs/platform/quickinput/browser/quickInput", vscode_key: "noMatchingResults", default_en: "No matching results" },
 
     // --- Explorer ---
-    ChromeStringEntry { key: "explorer.title", domain: "explorer", vscode_section: "vs/workbench/contrib/files/browser/explorerViewlet", vscode_key: "explorerViewletTitle", default_en: "EXPLORER" },
+    ChromeStringEntry { key: "explorer.title", domain: "explorer", vscode_section: "vs/workbench/contrib/files/browser/explorerViewlet", vscode_key: "explorerViewletTitle", default_en: "Explorer" },
     ChromeStringEntry { key: "explorer.openEditors", domain: "explorer", vscode_section: "vs/workbench/contrib/files/browser/views/openEditorsView", vscode_key: "openEditors", default_en: "Open Editors" },
     ChromeStringEntry { key: "explorer.noFolder", domain: "explorer", vscode_section: "vs/workbench/contrib/files/browser/views/emptyView", vscode_key: "noWorkspaceHelp", default_en: "You have not yet opened a folder." },
     ChromeStringEntry { key: "explorer.newFile", domain: "explorer", vscode_section: "vs/workbench/contrib/files/browser/fileActions", vscode_key: "newFile", default_en: "New File..." },
@@ -93,7 +93,7 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "explorer.timeline", domain: "explorer", vscode_section: "vs/workbench/contrib/timeline/browser/timelinePane", vscode_key: "timeline.name", default_en: "Timeline" },
 
     // --- Search ---
-    ChromeStringEntry { key: "search.title", domain: "search", vscode_section: "vs/workbench/contrib/search/browser/searchView", vscode_key: "searchViewTitle", default_en: "SEARCH" },
+    ChromeStringEntry { key: "search.title", domain: "search", vscode_section: "vs/workbench/contrib/search/browser/searchView", vscode_key: "searchViewTitle", default_en: "Search" },
     ChromeStringEntry { key: "search.placeholder", domain: "search", vscode_section: "vs/workbench/contrib/search/browser/searchView", vscode_key: "searchPlaceHolder", default_en: "Search" },
     ChromeStringEntry { key: "search.replacePlaceholder", domain: "search", vscode_section: "vs/workbench/contrib/search/browser/searchView", vscode_key: "replacePlaceHolder", default_en: "Replace" },
     ChromeStringEntry { key: "search.includePlaceholder", domain: "search", vscode_section: "vs/workbench/contrib/search/browser/searchView", vscode_key: "filesToInclude", default_en: "files to include" },
@@ -105,8 +105,8 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "search.useRegex", domain: "search", vscode_section: "vs/editor/contrib/find/browser/findWidget", vscode_key: "label.regexDescription", default_en: "Use Regular Expression" },
 
     // --- Source Control (SCM) ---
-    ChromeStringEntry { key: "scm.title", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "scmTitle", default_en: "SOURCE CONTROL" },
-    ChromeStringEntry { key: "scm.titleBranch", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "scmTitleBranch", default_en: "SOURCE CONTROL: {0}" },
+    ChromeStringEntry { key: "scm.title", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "scmTitle", default_en: "Source Control" },
+    ChromeStringEntry { key: "scm.titleBranch", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "scmTitleBranch", default_en: "Source Control: {0}" },
     ChromeStringEntry { key: "scm.commit", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "commit", default_en: "Commit" },
     ChromeStringEntry { key: "scm.commitMessagePlaceholder", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "commitMessage", default_en: "Message (Ctrl+Enter to commit)" },
     ChromeStringEntry { key: "scm.stagedChanges", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "stagedChanges", default_en: "Staged Changes" },
@@ -117,8 +117,8 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "scm.discardAll", domain: "scm", vscode_section: "vs/workbench/contrib/scm/browser/scmViewPane", vscode_key: "discardAll", default_en: "Discard All Changes" },
 
     // --- Debug ---
-    ChromeStringEntry { key: "debug.title", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugViewlet", vscode_key: "debugTitle", default_en: "RUN AND DEBUG" },
-    ChromeStringEntry { key: "debug.titleConfig", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugViewlet", vscode_key: "debugTitleConfig", default_en: "RUN AND DEBUG: {0}" },
+    ChromeStringEntry { key: "debug.title", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugViewlet", vscode_key: "debugTitle", default_en: "Run and Debug" },
+    ChromeStringEntry { key: "debug.titleConfig", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugViewlet", vscode_key: "debugTitleConfig", default_en: "Run and Debug: {0}" },
     ChromeStringEntry { key: "debug.start", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugActions", vscode_key: "startDebug", default_en: "Start Debugging" },
     ChromeStringEntry { key: "debug.continue", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugCommands", vscode_key: "continueDebug", default_en: "Continue" },
     ChromeStringEntry { key: "debug.pause", domain: "debug", vscode_section: "vs/workbench/contrib/debug/browser/debugCommands", vscode_key: "pauseDebug", default_en: "Pause" },
@@ -152,7 +152,7 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "tasks.noTasks", domain: "tasks", vscode_section: "vs/workbench/contrib/tasks/browser/abstractTaskService", vscode_key: "noTasksFound", default_en: "No tasks configured." },
 
     // --- Testing ---
-    ChromeStringEntry { key: "testing.title", domain: "testing", vscode_section: "vs/workbench/contrib/testing/browser/testExplorerActions", vscode_key: "testingTitle", default_en: "TESTING" },
+    ChromeStringEntry { key: "testing.title", domain: "testing", vscode_section: "vs/workbench/contrib/testing/browser/testExplorerActions", vscode_key: "testingTitle", default_en: "Testing" },
     ChromeStringEntry { key: "testing.runAll", domain: "testing", vscode_section: "vs/workbench/contrib/testing/browser/testExplorerActions", vscode_key: "runAllTests", default_en: "Run All Tests" },
     ChromeStringEntry { key: "testing.debugAll", domain: "testing", vscode_section: "vs/workbench/contrib/testing/browser/testExplorerActions", vscode_key: "debugAllTests", default_en: "Debug All Tests" },
     ChromeStringEntry { key: "testing.runWithCoverage", domain: "testing", vscode_section: "vs/workbench/contrib/testing/browser/testExplorerActions", vscode_key: "coverageAllTests", default_en: "Run All Tests with Coverage" },
@@ -169,7 +169,7 @@ pub const BUILTIN_CHROME_STRINGS: &[ChromeStringEntry] = &[
     ChromeStringEntry { key: "notebooks.restartKernel", domain: "notebooks", vscode_section: "vs/workbench/contrib/notebook/browser/controller/executeActions", vscode_key: "restart", default_en: "Restart" },
 
     // --- Extensions ---
-    ChromeStringEntry { key: "extensions.title", domain: "extensions", vscode_section: "vs/workbench/contrib/extensions/browser/extensionsViewlet", vscode_key: "extensionsTitle", default_en: "EXTENSIONS" },
+    ChromeStringEntry { key: "extensions.title", domain: "extensions", vscode_section: "vs/workbench/contrib/extensions/browser/extensionsViewlet", vscode_key: "extensionsTitle", default_en: "Extensions" },
     ChromeStringEntry { key: "extensions.searchPlaceholder", domain: "extensions", vscode_section: "vs/workbench/contrib/extensions/browser/extensionsViewlet", vscode_key: "searchExtensions", default_en: "Search Extensions in Marketplace" },
     ChromeStringEntry { key: "extensions.installed", domain: "extensions", vscode_section: "vs/workbench/contrib/extensions/browser/extensionsViewlet", vscode_key: "installed", default_en: "Installed" },
     ChromeStringEntry { key: "extensions.recommended", domain: "extensions", vscode_section: "vs/workbench/contrib/extensions/browser/extensionsViewlet", vscode_key: "recommended", default_en: "Recommended" },

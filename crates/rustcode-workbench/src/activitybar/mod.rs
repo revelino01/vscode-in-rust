@@ -1,6 +1,7 @@
 //! Activity Bar icon strip, view containers, Manage/Accounts popup menus, compact Top/Bottom
 //! layouts, and GPUI ActivityBarView component.
 
+use crate::hover::{is_hovered, HoverTarget, TooltipPlacement};
 use crate::layout::{ActivityBarLocation, SideBarLocation};
 use parking_lot::RwLock;
 use rustcode_platform::render::{
@@ -239,6 +240,24 @@ const GLOBAL_ENTRIES: [(&str, ActivityBarAction); 2] = [
     ("account", ActivityBarAction::Accounts),
 ];
 
+/// Default keyboard shortcut VS Code shows in a view container's tooltip.
+fn view_shortcut(view_container_id: &str) -> Option<&'static str> {
+    let mac = cfg!(target_os = "macos");
+    Some(match (view_container_id, mac) {
+        ("explorer", false) => "Ctrl+Shift+E",
+        ("explorer", true) => "\u{21e7}\u{2318}E",
+        ("search", false) => "Ctrl+Shift+F",
+        ("search", true) => "\u{21e7}\u{2318}F",
+        ("scm", false) => "Ctrl+Shift+G",
+        ("scm", true) => "\u{2303}\u{21e7}G",
+        ("debug", false) => "Ctrl+Shift+D",
+        ("debug", true) => "\u{21e7}\u{2318}D",
+        ("extensions", false) => "Ctrl+Shift+X",
+        ("extensions", true) => "\u{21e7}\u{2318}X",
+        _ => return None,
+    })
+}
+
 /// Codicon name for a view container.
 fn view_icon(view_container_id: &str, fallback: &str) -> char {
     let name = match view_container_id {
@@ -280,6 +299,8 @@ pub struct ActivityBarView {
     pub is_focused: bool,
     /// Index of the keyboard-focused Activity Bar view entry.
     pub focused_item_index: Option<usize>,
+    /// Pointer position while it rests over the bar (hover brightens the icon under it).
+    pub hover_pos: Option<Point>,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -302,8 +323,52 @@ impl ActivityBarView {
             accounts: Vec::new(),
             is_focused: false,
             focused_item_index: None,
+            hover_pos: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
+    }
+
+    /// The entry under `pos` with its tooltip (VS Code: title and keyboard shortcut).
+    pub fn hover_target_at(&self, pos: Point, bounds: Rect) -> Option<HoverTarget> {
+        if !bounds.contains(pos) {
+            return None;
+        }
+        let placement = match self.location {
+            ActivityBarLocation::Top => TooltipPlacement::Below,
+            ActivityBarLocation::Bottom => TooltipPlacement::Above,
+            _ => match self.sidebar_location {
+                SideBarLocation::Left => TooltipPlacement::Right,
+                SideBarLocation::Right => TooltipPlacement::Left,
+            },
+        };
+        if let Some((idx, rect)) = self
+            .item_rects(bounds)
+            .into_iter()
+            .find(|(_, r)| r.contains(pos))
+        {
+            let item = self.model.items.get(idx)?;
+            let title = self.localized_title(item);
+            let tip = match view_shortcut(&item.view_container_id) {
+                Some(keys) => format!("{title} ({keys})"),
+                None => title,
+            };
+            return Some(
+                HoverTarget::new(format!("activity:{}", item.id), rect)
+                    .with_tooltip(tip, placement),
+            );
+        }
+        self.global_entry_rects(bounds)
+            .into_iter()
+            .find(|(r, _, _)| r.contains(pos))
+            .map(|(rect, icon, action)| {
+                let tip = match action {
+                    ActivityBarAction::Accounts => {
+                        self.localizer.t("activityBar.accounts", "Accounts")
+                    }
+                    _ => self.localizer.t("activityBar.manage", "Manage"),
+                };
+                HoverTarget::new(format!("activity:{icon}"), rect).with_tooltip(tip, placement)
+            })
     }
 
     /// Update keyboard focus state (`F6` / `Shift+F6`), syncing the focused slot to the active item.
@@ -709,17 +774,18 @@ impl ActivityBarView {
         color: Rgba,
         icon_size: f32,
     ) {
+        // The line box is the slot itself, so the glyph's em box sits on the slot's centre.
         let x = slot.min_x() + (slot.width() - icon_size) / 2.0;
-        let y = slot.min_y() + (slot.height() - icon_size) / 2.0;
         scene.push_finite_text(
             GlyphRun::new(
                 glyph.to_string(),
-                Point::new(x, y),
-                Rect::from_xywh(x, y, icon_size, icon_size),
+                Point::new(x, slot.min_y()),
+                Rect::from_xywh(x, slot.min_y(), icon_size, slot.height()),
                 color,
                 icon_size,
             )
-            .with_font_family(CODICON_FONT_FAMILY),
+            .with_font_family(CODICON_FONT_FAMILY)
+            .with_line_height(slot.height()),
         );
     }
 
@@ -926,9 +992,9 @@ impl View for ActivityBarView {
         }
         *self.last_font.write() = font.clone();
 
-        // Background + optional High Contrast border edge
+        // Background + `activityBar.border` (or `contrastBorder`) edge towards the side bar
         scene.push_quad(Quad::new(bounds).with_background(theme.activity_bar_bg));
-        let contrast_edges = match self.location {
+        let border_edges = match self.location {
             ActivityBarLocation::Top => Edges::new(0.0, 0.0, 1.0, 0.0),
             ActivityBarLocation::Bottom => Edges::new(1.0, 0.0, 0.0, 0.0),
             ActivityBarLocation::Default => match self.sidebar_location {
@@ -937,7 +1003,9 @@ impl View for ActivityBarView {
             },
             ActivityBarLocation::Hidden => Edges::all(0.0),
         };
-        theme.push_contrast_edges(scene, bounds, contrast_edges);
+        if let Some(border) = theme.chrome.activity_bar_border {
+            scene.push_quad(Quad::new(bounds).with_border_edges(border, border_edges));
+        }
 
         let is_compact = self.location.is_compact();
         let icon_size = if is_compact {
@@ -995,7 +1063,7 @@ impl View for ActivityBarView {
                 );
             }
 
-            let text_color = if is_active {
+            let text_color = if is_active || is_hovered(self.hover_pos, slot) {
                 theme.activity_bar_fg
             } else {
                 theme.activity_bar_inactive_fg
@@ -1045,7 +1113,7 @@ impl View for ActivityBarView {
                         | (ActivityBarPopupKind::Accounts, ActivityBarAction::Accounts)
                 )
             });
-            let color = if is_open {
+            let color = if is_open || is_hovered(self.hover_pos, slot) {
                 theme.activity_bar_fg
             } else {
                 theme.activity_bar_inactive_fg
@@ -1149,6 +1217,28 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyEvent, MouseEvent, MouseMoveEvent};
+
+    #[test]
+    fn test_activity_bar_draws_theme_border_towards_side_bar() {
+        let themes = rustcode_platform::ThemeService::new();
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 48.0, 600.0);
+        let right_borders = |theme: &WorkbenchThemeStyles| {
+            let mut scene = Scene::new();
+            ActivityBarView::default().render(bounds, theme, &font, &mut scene);
+            scene
+                .quads()
+                .into_iter()
+                .filter(|q| q.bounds == bounds && q.border_width.right > 0.0)
+                .filter_map(|q| q.border_color)
+                .collect::<Vec<_>>()
+        };
+        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        assert_eq!(right_borders(&modern), vec![Rgba::from_hex("#2B2B2B").unwrap()]);
+        let plus =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark+").unwrap());
+        assert!(right_borders(&plus).is_empty());
+    }
 
     #[test]
     fn test_activity_bar_view_render_and_click() {

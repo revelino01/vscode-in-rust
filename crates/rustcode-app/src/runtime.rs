@@ -43,6 +43,7 @@ use rustcode_platform::storage::{
 use rustcode_platform::theme::ThemeService;
 use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::resolve_locale;
+use rustcode_workbench::editor_area::session_plan::{SessionGroupPlan, SessionTabPlan};
 use rustcode_workbench::workbench_view::FocusedRegion;
 use rustcode_workbench::WorkbenchWindow;
 use serde_json::Value;
@@ -238,7 +239,9 @@ fn editor_grid_to_persisted(
             if let Some(group) = window.view.editor_area.model.group_by_id(*group_id) {
                 locked = group.is_locked;
                 for (idx, tab) in group.tabs.iter().enumerate() {
-                    if tab.uri.starts_with("settings://") || tab.uri.starts_with("untitled://") {
+                    // Unsaved untitled tabs are kept too, so their backups return to this group
+                    // and position.
+                    if tab.uri.starts_with("settings://") {
                         continue;
                     }
                     let persisted_idx = tabs.len();
@@ -372,10 +375,22 @@ fn apply_persisted_split_groups(
     window: &mut WorkbenchWindow,
     node: &PersistedSplitNode,
     is_root: bool,
+    plan: &mut SessionTabPlan,
+    group_ids: &mut Vec<(u64, usize)>,
 ) {
     use rustcode_workbench::editor_area::SplitDirection;
     match node {
         PersistedSplitNode::Leaf { group } => {
+            let group_id = window.view.editor_area.model.active_group_id();
+            group_ids.push((group.id, group_id));
+            plan.groups.push(SessionGroupPlan {
+                group_id,
+                uris: group.tabs.iter().map(|t| t.uri.clone()).collect(),
+                active_uri: group
+                    .active_tab_index
+                    .and_then(|i| group.tabs.get(i))
+                    .map(|t| t.uri.clone()),
+            });
             if !is_root {
                 window
                     .view
@@ -409,10 +424,13 @@ fn apply_persisted_split_groups(
             }
             let cur = window.view.editor_area.model.current_group();
             cur.is_locked = group.locked;
-            if let Some(idx) = group.active_tab_index {
-                if idx < cur.tabs.len() {
-                    cur.active_tab_index = Some(idx);
-                }
+            // The saved index counts tabs that may not open (unsaved untitled ones), so find
+            // the active tab by its URI.
+            let active_uri = group.active_tab_index.and_then(|i| group.tabs.get(i));
+            if let Some(idx) =
+                active_uri.and_then(|tab| cur.tabs.iter().position(|t| t.uri == tab.uri))
+            {
+                cur.active_tab_index = Some(idx);
             }
         }
         PersistedSplitNode::Split {
@@ -425,10 +443,10 @@ fn apply_persisted_split_groups(
                 SplitOrientation::Vertical => SplitDirection::Vertical,
             };
             if let Some((first, rest)) = children.split_first() {
-                apply_persisted_split_groups(window, first, is_root);
+                apply_persisted_split_groups(window, first, is_root, plan, group_ids);
                 for child in rest {
                     window.view.editor_area.model.split_active_group(dir);
-                    apply_persisted_split_groups(window, child, false);
+                    apply_persisted_split_groups(window, child, false, plan, group_ids);
                 }
             }
         }
@@ -999,7 +1017,7 @@ pub fn capture_workspace_state(window: &WorkbenchWindow) -> PersistedWorkspaceSt
             if !seen_uris.insert(tab.uri.clone()) {
                 continue;
             }
-            if tab.uri.starts_with("settings://") || tab.uri.starts_with("untitled://") {
+            if tab.uri.starts_with("settings://") {
                 continue;
             }
             open_files.push(tab.uri.clone());
@@ -1150,7 +1168,9 @@ pub fn restore_workbench_state(
         .filter(|(layout, recovered)| !recovered && layout.editor_layout.group_count() > 1);
     let Some(state) = window.storage_backend.load_workspace_state(&key)? else {
         if let Some((layout, _)) = layout_loaded {
-            apply_persisted_split_groups(window, &layout.editor_layout, true);
+            let plan = restore_split_groups(window, &layout);
+            window.view.editor_area.apply_session_tab_plan(&plan);
+            window.view.editor_area.pending_session_tab_plan = Some(plan);
             window.sync_all();
             return Ok(true);
         }
@@ -1188,7 +1208,17 @@ pub fn restore_workbench_state(
         }
     });
 
-    if let Some(theme_name) = &state.active_theme_id {
+    // `workbench.colorTheme` decides the theme, as in VS Code; the saved name only
+    // stands in when the configured theme is not registered (yet).
+    let configured_theme_known = window
+        .config
+        .get::<String>("workbench.colorTheme")
+        .is_some_and(|name| window.theme.get_theme(&name).is_some());
+    if let Some(theme_name) = state
+        .active_theme_id
+        .as_ref()
+        .filter(|_| !configured_theme_known)
+    {
         if window.theme.set_theme_by_name(theme_name).is_ok() {
             let active_theme = window.theme.current().clone();
             window.view.editor_area.for_each_editor_mut(|_, ed| {
@@ -1197,8 +1227,9 @@ pub fn restore_workbench_state(
         }
     }
 
+    let mut plan = SessionTabPlan::default();
     if let Some((layout, _)) = layout_loaded {
-        apply_persisted_split_groups(window, &layout.editor_layout, true);
+        plan = restore_split_groups(window, &layout);
     } else {
         for uri in &state.open_files {
             let path = if is_file_uri(uri) {
@@ -1269,8 +1300,50 @@ pub fn restore_workbench_state(
         }
     }
 
+    if plan.groups.is_empty() && window.view.editor_area.model.groups.len() == 1 {
+        plan = SessionTabPlan {
+            groups: vec![SessionGroupPlan {
+                group_id: window.view.editor_area.model.active_group_id(),
+                uris: state.open_files.clone(),
+                active_uri: state.active_uri.clone(),
+            }],
+            active_group_id: None,
+        };
+    }
+    // Unsaved files come back later from their backups; the plan puts them in place and
+    // restores the active tab and group after them.
+    window.view.editor_area.apply_session_tab_plan(&plan);
+    window
+        .view
+        .editor_area
+        .sync_breadcrumbs(Some(&window.view.workspace));
+    window.view.editor_area.pending_session_tab_plan = Some(plan);
+
     window.sync_all();
     Ok(true)
+}
+
+/// Recreate the saved editor groups and return where each tab and the focus belong.
+fn restore_split_groups(
+    window: &mut WorkbenchWindow,
+    layout: &PersistedWorkbenchLayout,
+) -> SessionTabPlan {
+    let mut plan = SessionTabPlan::default();
+    let mut group_ids = Vec::new();
+    apply_persisted_split_groups(
+        window,
+        &layout.editor_layout,
+        true,
+        &mut plan,
+        &mut group_ids,
+    );
+    plan.active_group_id = layout.active_group_id.and_then(|saved| {
+        group_ids
+            .iter()
+            .find(|(old, _)| *old == saved)
+            .map(|(_, new)| *new)
+    });
+    plan
 }
 
 /// Persist or query extension `Memento` (`globalState` / `workspaceState`) via `StorageBackend`.
@@ -5994,6 +6067,30 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_keeps_configured_theme_over_saved_session_theme() {
+        let tmp = TempDirGuard::new("rustcode_runtime_restore_theme");
+        let ws = tmp.path.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let ctx = RustCodeContext::new();
+        {
+            // An older build saved Dark+ as the session theme with no theme in settings.
+            let mut win = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+            win.open_workspace(&ws);
+            let _ = win.theme.set_theme_by_name("Default Dark+");
+            save_workbench_state(&win).unwrap();
+        }
+        let mut restored = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+        restored.open_workspace(&ws);
+        assert!(restore_workbench_state(&mut restored, Some(&ws)).unwrap());
+        assert_eq!(restored.theme.current().name, "Default Dark Modern");
+        assert_eq!(
+            restored.theme_styles().statusbar_bg,
+            rustcode_platform::render::Rgba::from_hex("#181818").unwrap()
+        );
+    }
+
+    #[test]
     fn test_workspace_state_persistence_and_restore_roundtrip() {
         let tmp = TempDirGuard::new("rustcode_runtime_persist");
         let ws = tmp.path.join("proj");
@@ -6026,7 +6123,16 @@ mod tests {
                 l.title_bar_visible = true;
                 l.zoom_in();
             });
-            let _ = win.theme.set_theme_by_name("Default Light+");
+            // The theme picker writes `workbench.colorTheme`, which the restored window follows.
+            win.config
+                .update(
+                    "workbench.colorTheme",
+                    serde_json::json!("Default Light+"),
+                    rustcode_platform::configuration::ConfigurationTarget::User,
+                )
+                .unwrap();
+            win.sync_configuration();
+            assert_eq!(win.theme.current().kind, rustcode_platform::ThemeKind::Light);
             save_workbench_state(&win).unwrap();
         }
 
@@ -6063,6 +6169,82 @@ mod tests {
         assert_eq!(active.primary_position(), Position::new(1, 4));
         assert_eq!(active.scroll_top, 24.0);
         assert_eq!(storage.recent_workspaces().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_unsaved_untitled_returns_to_its_group_and_active_tab_is_restored_last() {
+        use rustcode_workbench::editor_area::SplitDirection;
+        let tmp = TempDirGuard::new("rustcode_runtime_session_untitled");
+        let ws = tmp.path.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let order = ws.join("order.json");
+        let main = ws.join("main.rs");
+        std::fs::write(&order, "{}\n").unwrap();
+        std::fs::write(&main, "fn main() {}\n").unwrap();
+        let backups_root = tmp.path.join("Backups");
+
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let ctx = RustCodeContext::new();
+        let untitled_uri;
+        {
+            let service = Arc::new(BackupService::new(backups_root.clone(), Some(&ws)));
+            let mut win = ctx
+                .create_window()
+                .with_storage_backend(Arc::clone(&storage))
+                .with_backup_service(service);
+            win.open_workspace(&ws);
+            win.open_path(&order, false);
+            untitled_uri = win.new_untitled_file();
+            if let Some(ed) = win.view.editor_area.active_editor_mut() {
+                ed.insert_text("draft");
+            }
+            win.view.editor_area.sync_dirty_states();
+            win.sync_document_lifecycle();
+            let left = win.view.editor_area.model.active_group_id();
+            win.view
+                .editor_area
+                .model
+                .split_active_group(SplitDirection::Horizontal);
+            win.view.editor_area.model.current_group().tabs.clear();
+            win.view.editor_area.model.current_group().active_tab_index = None;
+            win.open_path(&main, false);
+            // Back to the left group, on order.json.
+            win.view.editor_area.model.focus_group(left);
+            win.view.editor_area.model.current_group().select_single_tab(0);
+            win.view.editor_area.sync_editor_focus();
+            assert!(win.flush_backups() >= 1);
+            save_workbench_state(&win).unwrap();
+        }
+
+        let service = Arc::new(BackupService::new(backups_root, Some(&ws)));
+        let mut win = ctx
+            .create_window()
+            .with_storage_backend(Arc::clone(&storage))
+            .with_backup_service(service);
+        win.open_workspace(&ws);
+        assert!(restore_workbench_state(&mut win, Some(&ws)).unwrap());
+        assert_eq!(win.restore_workspace_backups(), 1);
+
+        let area = &win.view.editor_area.model;
+        assert_eq!(area.groups.len(), 2);
+        let order_uri = rustcode_platform::path_to_file_uri(&order);
+        let main_uri = rustcode_platform::path_to_file_uri(&main);
+        let active = area.current_group_ref();
+        let uris: Vec<&str> = active.tabs.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, vec![order_uri.as_str(), untitled_uri.as_str()]);
+        assert_eq!(active.active_tab().map(|t| t.uri.as_str()), Some(order_uri.as_str()));
+        let other = area
+            .groups
+            .iter()
+            .find(|g| g.id != area.active_group_id())
+            .unwrap();
+        let other_uris: Vec<&str> = other.tabs.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(other_uris, vec![main_uri.as_str()]);
+        assert!(win
+            .view
+            .editor_area
+            .any_editor_for_uri(&untitled_uri)
+            .is_some_and(|ed| ed.text() == "draft"));
     }
 
     #[test]

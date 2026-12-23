@@ -409,6 +409,26 @@ impl Default for SharedTextMeasurer {
     }
 }
 
+/// Code lines longer than this many bytes are shaped only up to here; the rest counts one
+/// character width per UTF-16 unit. Matches the editor's `editor.stopRenderingLineAfter`
+/// cut-off (text past it is not drawn), and keeps cursor moves in megabyte-long lines cheap.
+pub const MEASURE_LINE_EXACTLY_UP_TO_BYTES: usize = 10_000;
+
+/// `(shown, rest)` for a code line past [`MEASURE_LINE_EXACTLY_UP_TO_BYTES`].
+fn split_long_code_line(line: &str) -> Option<(&str, &str)> {
+    if line.len() <= MEASURE_LINE_EXACTLY_UP_TO_BYTES {
+        return None;
+    }
+    Some(line.split_at(clamp_to_char_boundary_floor(line, MEASURE_LINE_EXACTLY_UP_TO_BYTES)))
+}
+
+/// UTF-16 length of `s`, counted from its UTF-8 lead bytes.
+fn utf16_units(s: &str) -> usize {
+    s.bytes()
+        .map(|b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0))
+        .sum()
+}
+
 /// Deterministic headless measurer reproducing fixed-grid character metrics.
 #[derive(Debug, Default)]
 pub struct HeadlessTextMeasurer;
@@ -1393,6 +1413,17 @@ impl FontMetrics {
     /// Measure the X offset from column 0 to UTF-8 `byte_end` on a single `line`, respecting
     /// tabs, wide/CJK/emoji chars, kerning, and ligatures.
     pub fn line_prefix_width(&self, line: &str, byte_end: usize, tab_size: usize) -> f32 {
+        if let Some((shown, rest)) = split_long_code_line(line) {
+            let byte_end = byte_end.min(line.len());
+            if byte_end > shown.len() {
+                let rest = &rest[..clamp_to_char_boundary_floor(rest, byte_end - shown.len())];
+                return self.measurer.measure_line_full_width(shown, self, tab_size.max(1))
+                    + utf16_units(rest) as f32 * self.char_width;
+            }
+            return self
+                .measurer
+                .measure_line_prefix_width(shown, byte_end, self, tab_size.max(1));
+        }
         self.measurer
             .measure_line_prefix_width(line, byte_end, self, tab_size.max(1))
     }
@@ -1405,6 +1436,10 @@ impl FontMetrics {
 
     /// Measure the full single-line advance width using code-line rules (tabs + wide/CJK + shaping).
     pub fn line_full_width(&self, line: &str, tab_size: usize) -> f32 {
+        if let Some((shown, rest)) = split_long_code_line(line) {
+            return self.measurer.measure_line_full_width(shown, self, tab_size.max(1))
+                + utf16_units(rest) as f32 * self.char_width;
+        }
         self.measurer
             .measure_line_full_width(line, self, tab_size.max(1))
     }
@@ -1446,6 +1481,22 @@ impl FontMetrics {
         tab_size: usize,
         round: bool,
     ) -> usize {
+        if let Some((shown, rest)) = split_long_code_line(line) {
+            let shown_w = self.measurer.measure_line_full_width(shown, self, tab_size.max(1));
+            if rel_x.is_nan()
+                || rel_x <= shown_w
+                || !self.char_width.is_finite()
+                || self.char_width <= 0.0
+            {
+                return self
+                    .measurer
+                    .hit_test_line_utf16(shown, rel_x, self, tab_size.max(1), round);
+            }
+            let cols = (rel_x - shown_w) / self.char_width;
+            let cols = if round { cols.round() } else { cols.floor() };
+            let rest_units = utf16_units(rest);
+            return utf16_units(shown) + (cols.max(0.0) as usize).min(rest_units);
+        }
         self.measurer
             .hit_test_line_utf16(line, rel_x, self, tab_size.max(1), round)
     }

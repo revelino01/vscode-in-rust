@@ -377,7 +377,7 @@ impl View for RemoteExplorerView {
         if title_w > 0.0 && header_h > 0.0 {
             scene.push_finite_text(
                 GlyphRun::new(
-                    "REMOTE EXPLORER".to_string(),
+                    "Remote Explorer".to_string(),
                     Point::new(title_x, title_y),
                     Rect::from_xywh(title_x, title_y, title_w, font.line_height.min(header_h)),
                     theme.sidebar_header_fg,

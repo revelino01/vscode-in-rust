@@ -392,6 +392,7 @@ impl WorkbenchWindow {
     /// Tick `AutoSaveService` for `afterDelay` saves. Returns the number of files saved.
     pub fn tick_auto_save(&mut self) -> usize {
         let results = self.auto_save.tick(&self.file_system);
+        self.prompt_unencodable_auto_saves(&results);
         let saved = results.iter().filter(|r| r.is_ok()).count();
         if saved > 0 {
             self.view.editor_area.sync_dirty_states();
@@ -408,10 +409,11 @@ impl WorkbenchWindow {
 
     /// Trigger `onFocusChange` auto-save when focus leaves an editor for `path`.
     pub fn on_editor_focus_lost(&mut self, path: &Path) -> bool {
-        let saved = self
-            .auto_save
-            .on_focus_lost(path, &self.file_system)
-            .is_some_and(|r| r.is_ok());
+        let result = self.auto_save.on_focus_lost(path, &self.file_system);
+        if let Some(result) = result.as_ref().filter(|r| r.is_err()) {
+            self.prompt_unencodable_auto_saves(std::slice::from_ref(result));
+        }
+        let saved = result.is_some_and(|r| r.is_ok());
         if saved {
             self.view.editor_area.sync_dirty_states();
             self.sync_live_status_bar_items();
@@ -423,6 +425,7 @@ impl WorkbenchWindow {
     /// Trigger `onWindowChange` auto-save when the OS window loses focus (Wave 3B hook).
     pub fn on_window_blur_auto_save(&mut self) -> usize {
         let results = self.auto_save.on_window_blur(&self.file_system);
+        self.prompt_unencodable_auto_saves(&results);
         let saved = results.iter().filter(|r| r.is_ok()).count();
         if saved > 0 {
             self.view.editor_area.sync_dirty_states();
@@ -455,14 +458,18 @@ impl WorkbenchWindow {
             let lang = lang_id.as_deref();
 
             // Re-apply core language-overridable settings (tabSize, insertSpaces, wordWrap, etc.)
-            if let Some(tab_size) = config.get_for_language::<usize>("editor.tabSize", res, lang) {
-                editor.set_tab_size(tab_size.clamp(1, 16));
-            }
-            if let Some(insert_spaces) =
-                config.get_for_language::<bool>("editor.insertSpaces", res, lang)
-            {
-                editor.set_insert_spaces(insert_spaces);
-            }
+            // ...with `editor.detectIndentation` laid over them, as on open.
+            let tab_size = config
+                .get_for_language::<usize>("editor.tabSize", res, lang)
+                .unwrap_or(4)
+                .clamp(1, 16);
+            let insert_spaces = config
+                .get_for_language::<bool>("editor.insertSpaces", res, lang)
+                .unwrap_or(true);
+            let detect = config
+                .get_for_language::<bool>("editor.detectIndentation", res, lang)
+                .unwrap_or(true);
+            editor.apply_indentation_settings(tab_size, insert_spaces, detect);
             if let Some(wrap_str) = config.get_for_language::<String>("editor.wordWrap", res, lang)
             {
                 editor.set_word_wrap(WordWrapMode::from_config_str(&wrap_str));
@@ -561,6 +568,14 @@ impl WorkbenchWindow {
                 .unwrap_or(5)
                 .clamp(1, 20);
             editor.set_sticky_scroll_max_lines(sticky_max);
+            let multi_cursor_ctrl = config
+                .get_for_language::<String>("editor.multiCursorModifier", res, lang)
+                .is_some_and(|m| m == "ctrlCmd");
+            editor.set_multi_cursor_modifier_ctrl(multi_cursor_ctrl);
+            let column_selection = config
+                .get_for_language::<bool>("editor.columnSelection", res, lang)
+                .unwrap_or(false);
+            editor.set_column_selection(column_selection);
 
             // Guides, occurrences highlight, quick suggestions
             let indent_guides = config
@@ -843,12 +858,7 @@ impl WorkbenchWindow {
         let Some(ed) = self.view.editor_area.active_editor_mut() else {
             return false;
         };
-        if let Some(spaces) = insert_spaces {
-            ed.set_insert_spaces(spaces);
-        }
-        if let Some(size) = tab_size {
-            ed.set_tab_size(size.clamp(1, 16));
-        }
+        ed.set_indentation_by_hand(insert_spaces, tab_size.map(|size| size.clamp(1, 16)));
         self.sync_live_status_bar_items();
         true
     }
@@ -1842,7 +1852,9 @@ mod tests {
     fn test_phase4_editor_settings_sync_and_language_override() {
         let dir = make_phase4_temp_dir("settings_sync");
         let rs_file = dir.join("main.rs");
-        std::fs::write(&rs_file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        // No indented lines: with `editor.detectIndentation` on, indentation found in the file
+        // would win over `[rust]`'s `editor.tabSize`, as in VS Code.
+        std::fs::write(&rs_file, "fn main() {\nlet x = 1;\n}\n").unwrap();
 
         let mut win = WorkbenchWindow::default();
         win.config
@@ -1979,6 +1991,103 @@ mod tests {
             .clone();
         assert!(clip_uri.starts_with("diff://clipboard/"));
         assert!(win.view.editor_area.diff_editors.contains_key(&clip_uri));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Iteration 2 note N9: typing in the read-only hex viewer must not leave an unsaved dot,
+    /// before or after save, nor a hot-exit backup that comes back after a restart.
+    #[test]
+    fn test_read_only_binary_viewer_never_becomes_dirty() {
+        use rustcode_platform::backups::{BackupEntry, BackupService};
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent, MockRenderSurface};
+
+        let dir = make_phase4_temp_dir("binary_typing");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin_file = ws.join("binary.bin");
+        let raw_bytes: Vec<u8> = vec![0x7F, b'E', b'L', b'F', 0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00];
+        std::fs::write(&bin_file, &raw_bytes).unwrap();
+        let bin_uri = rustcode_platform::path_to_file_uri(&bin_file);
+        let backups_root = dir.join("Backups");
+
+        let service = Arc::new(BackupService::new(backups_root.clone(), Some(&ws)));
+        let mut win = WorkbenchWindow::default().with_backup_service(Arc::clone(&service));
+        win.open_workspace(&ws);
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        assert!(win.open_path(&bin_file, false));
+        win.render(&mut surface);
+        let tab_dirty = |win: &WorkbenchWindow| {
+            win.view.editor_area.model.current_group_ref().active_tab().unwrap().is_dirty
+        };
+
+        let none = Modifiers::none();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        for (code, mods) in [
+            (KeyCode::Char('a'), none),
+            (KeyCode::Enter, none),
+            (KeyCode::Tab, none),
+            (KeyCode::Backspace, none),
+            (KeyCode::Delete, none),
+            (KeyCode::Char('v'), ctrl),
+        ] {
+            win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(code.clone(), mods)), bounds);
+            win.render(&mut surface);
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert_eq!(
+                ed.visible_inline_message(),
+                Some(rustcode_editor::view::READ_ONLY_EDIT_MESSAGE),
+                "{code:?}"
+            );
+        }
+        win.dispatch_event(&InputEvent::ImeCommit("q".into()), bounds);
+        win.render(&mut surface);
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert!(!ed.is_dirty());
+        assert!(!tab_dirty(&win));
+
+        // Whatever path marks the document changed, it never shows as unsaved.
+        if let Some(doc) = &ed.document {
+            let mut d = doc.write();
+            d.mark_edited();
+            assert!(!d.is_dirty);
+            d.is_dirty = true;
+        }
+        win.view.editor_area.sync_dirty_states();
+        win.sync_document_lifecycle();
+        assert!(!win.view.editor_area.active_editor().unwrap().is_dirty());
+        assert!(!tab_dirty(&win));
+        assert_eq!(win.flush_backups(), 0);
+        let _ = win.save_active_file();
+        assert_eq!(std::fs::read(&bin_file).unwrap(), raw_bytes);
+        assert!(!tab_dirty(&win));
+
+        // A backup left from before (hand test: the dot came back after a restart) is dropped.
+        service.stage_dirty(BackupEntry {
+            uri: bin_uri.clone(),
+            title: "binary.bin".into(),
+            file_path: Some(bin_file.clone()),
+            is_untitled: false,
+            encoding: "utf8".into(),
+            eol: "\n".into(),
+            version: 9,
+            content: "00000000  7f 45 4c 46 typed".into(),
+            updated_at_epoch_secs: 0,
+        });
+        service.flush_all();
+        assert!(service.has_workspace_backups());
+        let service2 = Arc::new(BackupService::new(backups_root, Some(&ws)));
+        let mut win2 = WorkbenchWindow::default().with_backup_service(Arc::clone(&service2));
+        win2.open_workspace(&ws);
+        assert_eq!(win2.restore_workspace_backups(), 0);
+        assert!(win2.view.editor_area.any_editor_for_uri(&bin_uri).is_none());
+        assert!(!service2.has_workspace_backups());
+        assert_eq!(std::fs::read(&bin_file).unwrap(), raw_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2476,5 +2585,69 @@ mod tests {
                 .as_deref(),
             Some("editorTextFocus && editorHasSelection")
         );
+    }
+
+    #[test]
+    fn opened_files_use_their_own_indentation_unless_detection_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("style.css");
+        std::fs::write(&css, "body {\n  margin: 0;\n}\n\na {\n  color: red;\n}\n").unwrap();
+        let html = dir.path().join("index.html");
+        std::fs::write(
+            &html,
+            "<html>\n  <body>\n    <p>hi</p>\n  </body>\n</html>\n",
+        )
+        .unwrap();
+
+        let mut win = WorkbenchWindow::default();
+        assert!(win.open_path(&css, false));
+        win.sync_configuration();
+        win.sync_phase4_editor_settings();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 2));
+        assert_eq!(
+            win.view
+                .status_bar
+                .model
+                .item(crate::statusbar::STATUS_INDENTATION_ID)
+                .map(|i| i.text.clone())
+                .as_deref(),
+            Some("Spaces: 2")
+        );
+        // A new line inside a block gets two spaces, and so does Tab.
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        ed.set_primary_position(Position::new(0, 6));
+        use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent, Rect, View};
+        ed.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Enter,
+                rustcode_platform::keybindings::Modifiers::none(),
+            )),
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0),
+        );
+        assert_eq!(ed.buffer.read().get_line_content(1).as_deref(), Some("  "));
+        assert_eq!(ed.primary_position(), Position::new(1, 2));
+
+        assert!(win.open_path(&html, false));
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 2));
+
+        // `editor.detectIndentation: false` uses the settings as they are.
+        win.config
+            .load_user_settings(r#"{ "editor.detectIndentation": false }"#)
+            .unwrap();
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (true, 4));
+
+        // An indentation picked by hand survives a settings sync.
+        win.config
+            .load_user_settings(r#"{ "editor.detectIndentation": true }"#)
+            .unwrap();
+        win.set_active_editor_indentation(Some(false), Some(8));
+        win.sync_configuration();
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!((ed.insert_spaces, ed.tab_size), (false, 8));
     }
 }

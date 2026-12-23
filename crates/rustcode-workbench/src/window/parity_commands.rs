@@ -17,7 +17,7 @@ use rustcode_platform::render::{KeyCode, KeyEvent, Point};
 use rustcode_platform::storage::MementoScope;
 use rustcode_protocols::dap::SourceBreakpoint;
 use rustcode_protocols::git::{GitGutterChange, GitGutterChangeKind};
-use rustcode_protocols::lsp::{expand_emmet_css, expand_emmet_html};
+use rustcode_protocols::lsp::{emmet_html_abbreviation_start, expand_emmet_css, expand_emmet_html};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -193,6 +193,12 @@ fn revert_selected_gutter_changes_in_text(
 /// Palette titles of all commands handled in this module.
 pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
     Some(match command_id {
+        // Menu commands (File, Selection, Run)
+        "workbench.profiles.actions.newWindowWithProfile" => "New Window with Profile...",
+        "workbench.action.duplicateWorkspaceInNewWindow" => "Duplicate As Workspace in New Window",
+        "workbench.action.toggleMultiCursorModifier" => "Toggle Multi-Cursor Modifier",
+        "editor.action.toggleColumnSelection" => "Toggle Column Selection Mode",
+        "debug.installAdditionalDebuggers" => "Debug: Install Additional Debuggers...",
         // Editor groups & directional focus
         "workbench.action.focusThirdEditorGroup" => "View: Focus Third Editor Group",
         "workbench.action.focusFourthEditorGroup" => "View: Focus Fourth Editor Group",
@@ -400,6 +406,11 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
 /// Canonical command IDs exported via `WorkbenchWindow::all_phase4_to_6_command_ids()` and
 /// registered in `WorkbenchWindow::register_phase_builtin_commands()`.
 pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
+    super::menu_commands::NEW_WINDOW_WITH_PROFILE,
+    super::menu_commands::DUPLICATE_WORKSPACE,
+    super::menu_commands::TOGGLE_MULTI_CURSOR_MODIFIER,
+    super::menu_commands::TOGGLE_COLUMN_SELECTION,
+    super::menu_commands::INSTALL_ADDITIONAL_DEBUGGERS,
     "workbench.action.focusThirdEditorGroup",
     "workbench.action.focusFourthEditorGroup",
     "workbench.action.focusFifthEditorGroup",
@@ -1479,12 +1490,12 @@ impl WorkbenchWindow {
                 self.remove_all_breakpoints();
             }
             "workbench.action.debug.configure" | "debug.addConfiguration" => {
-                self.open_launch_json(command_id == "debug.addConfiguration");
+                self.configure_launch_json(command_id == "debug.addConfiguration");
             }
             "workbench.action.debug.run" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
-                } else if self.prompt_if_debugging_not_configured() {
+                } else if self.prompt_if_debugging_not_configured(true) {
                 } else {
                     self.pending_debug_no_debug = true;
                     self.pending_debug_start = true;
@@ -1630,6 +1641,14 @@ impl WorkbenchWindow {
                 }
                 None
             }
+            PendingLocalPrompt::DebugSelectDebuggerPick { goal } => {
+                self.handle_select_debugger_pick(goal, value);
+                None
+            }
+            PendingLocalPrompt::DebugSelectConfigPick { goal } => {
+                self.handle_debug_config_pick(goal, value);
+                None
+            }
             PendingLocalPrompt::ManageTrustedDomainsPick => {
                 if value.get("action").and_then(Value::as_str) == Some("add") {
                     self.pending_local_prompt = Some(PendingLocalPrompt::AddTrustedDomainInput);
@@ -1662,6 +1681,14 @@ impl WorkbenchWindow {
         let state = state?;
         let trimmed = value.trim();
         match state {
+            PendingLocalPrompt::DebugConfigInput {
+                goal,
+                config,
+                remaining,
+            } => {
+                self.handle_debug_config_input(goal, config, remaining, value);
+                None
+            }
             PendingLocalPrompt::DebugConditionalBreakpointInput { uri, line } => {
                 let cond = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 self.view
@@ -2665,9 +2692,17 @@ impl WorkbenchWindow {
         ) {
             return false;
         }
+        // With the suggest list open, `Tab` accepts its selection; when that is the Emmet
+        // abbreviation, expand it here so the whole abbreviation is replaced and later lines
+        // keep the line's indentation.
+        let list_offers_emmet = |ed: &EditorView| {
+            ed.autocomplete
+                .selected_item()
+                .is_some_and(|item| item.detail.as_deref() == Some("Emmet Abbreviation"))
+        };
         let ready = self.view.editor_area.active_editor().is_some_and(|ed| {
             !ed.is_read_only
-                && !ed.autocomplete.is_visible
+                && (!ed.autocomplete.is_visible || list_offers_emmet(ed))
                 && !ed.find_replace.is_visible
                 && !ed.rename_input.is_visible
                 && ed.snippet_session.as_ref().is_none_or(|s| s.finished)
@@ -2679,7 +2714,10 @@ impl WorkbenchWindow {
         }
         match self.emmet_expansion_at_cursor(true) {
             Some((start_byte, end_byte, expanded)) => {
-                self.edit_active(|ed| ed.replace_byte_range(start_byte, end_byte, &expanded));
+                self.edit_active(|ed| {
+                    ed.autocomplete.hide();
+                    ed.replace_byte_range(start_byte, end_byte, &expanded)
+                });
                 true
             }
             None => false,
@@ -2711,9 +2749,13 @@ impl WorkbenchWindow {
             let pos = primary.active;
             let cursor_off = buf.position_to_offset(pos.line, pos.column);
             let prefix = buf.get_range(line_start, cursor_off);
-            let token_start_rel = prefix
+            let mut token_start_rel = prefix
                 .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | ';' | '(' | ','))
                 .map_or(0, |idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8));
+            if !is_css {
+                // After a tag that ends right before it: `<p>ul>li*3` gives `ul>li*3`.
+                token_start_rel = token_start_rel.max(emmet_html_abbreviation_start(&prefix));
+            }
             if on_tab && !is_css && cursor_inside_html_tag(&prefix[..token_start_rel]) {
                 return None;
             }
@@ -3447,33 +3489,43 @@ impl WorkbenchWindow {
         }
     }
 
-    /// Open `.vscode/launch.json` of the first workspace folder, creating VS Code's template
-    /// if missing. When `place_cursor_in_configs` is `true` (`debug.addConfiguration`), move the
-    /// cursor onto the `"configurations"` line.
-    /// F5 always answers (hand-test note T1): with no launch configuration and no attached
-    /// adapter there is nothing to start, so say so and offer the next step instead of doing
-    /// nothing. Returns `true` when it showed that prompt.
-    pub(crate) fn prompt_if_debugging_not_configured(&mut self) -> bool {
-        if !self.view.debug_sidebar.launch_configurations.is_empty() || self.dap_client.is_some()
-        {
+    /// F5 with no launch configuration and no attached adapter (hand-test notes T1): reload
+    /// launch.json in case it changed, and when it still has nothing to run open VS Code's
+    /// `Select debugger` list, which starts the chosen debugger on the current file without
+    /// writing launch.json. Returns `true` when it opened that list.
+    pub(crate) fn prompt_if_debugging_not_configured(&mut self, no_debug: bool) -> bool {
+        if self.dap_client.is_some() {
             return false;
         }
-        let has_folder = !self.view.workspace.folders().is_empty();
-        let message = if has_folder {
-            "There is nothing to run and debug yet. Create a launch.json file to choose a \
-             debugger, or install a debugger extension."
-        } else {
-            "Open a folder to run and debug, or install a debugger extension."
-        };
-        let actions: &[&str] = if has_folder {
-            &[DEBUG_CREATE_LAUNCH_JSON, DEBUG_FIND_EXTENSIONS]
-        } else {
-            &[DEBUG_FIND_EXTENSIONS]
-        };
-        self.view
-            .notifications
-            .push_builtin_info(DEBUG_NOT_CONFIGURED_ID, message, actions);
+        self.reload_launch_configurations();
+        if !self.view.debug_sidebar.launch_configurations.is_empty() {
+            return false;
+        }
+        self.open_select_debugger(debug_setup::DebugSetupGoal::Start { no_debug });
         true
+    }
+
+    /// `Debug: Open 'launch.json'` opens the file when it has configurations; otherwise, like
+    /// `Add Configuration...` and "Create launch.json", it asks for the debugger and writes a
+    /// working entry for it (hand-test notes T2).
+    pub(super) fn configure_launch_json(&mut self, add: bool) {
+        let path = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.join(".vscode").join("launch.json"));
+        let has_entries = path.as_deref().is_some_and(|p| {
+            p.parent()
+                .and_then(Path::parent)
+                .and_then(|root| rustcode_protocols::dap::load_launch_json(root).ok())
+                .is_some_and(|f| !f.configurations.is_empty() || !f.compounds.is_empty())
+        });
+        if !add && has_entries {
+            self.open_launch_json(false);
+        } else {
+            self.open_select_debugger(debug_setup::DebugSetupGoal::WriteLaunchJson);
+        }
     }
 
     pub(super) fn open_launch_json(&mut self, place_cursor_in_configs: bool) {
@@ -4078,16 +4130,16 @@ mod tests {
             .breakpoints
             .is_empty());
 
-        // Hand-test note T1: with nothing configured, F5 explains instead of doing nothing.
+        // Hand-test note T1: with nothing configured, F5 asks which debugger to use.
         assert!(win.view.debug_sidebar.launch_configurations.is_empty());
         win.handle_builtin_command_effects("workbench.action.debug.start");
         assert!(!win.pending_debug_start);
-        assert!(win
-            .view
-            .notifications
-            .notifications()
-            .iter()
-            .any(|n| n.id == DEBUG_NOT_CONFIGURED_ID));
+        assert_eq!(
+            win.view.prompt_overlay.active_prompt().map(|p| p.id).as_deref(),
+            Some(debug_setup::SELECT_DEBUGGER_PICK_ID)
+        );
+        win.view.prompt_overlay.close_local_prompt();
+        win.pending_local_prompt = None;
         win.view
             .debug_sidebar
             .launch_configurations
@@ -4156,6 +4208,107 @@ mod tests {
         assert!(text.starts_with("  <ul>\n"), "got {text:?}");
         assert_eq!(text.matches("<li></li>").count(), 3);
         assert!(text.ends_with("\n  </ul>"), "later lines keep the indentation: {text:?}");
+    }
+
+    /// Hand-test note E5: with the suggest list open on `ul>li*3`, the Emmet entry comes
+    /// first (no `h3` for the `3`) and `Tab` expands the whole abbreviation.
+    #[test]
+    fn tab_with_suggest_list_open_expands_the_whole_emmet_abbreviation() {
+        for (line, wanted) in [
+            ("ul>li*3", "<ul>\n  <li></li>\n  <li></li>\n  <li></li>\n</ul>"),
+            ("<p>div.box", "<p><div class=\"box\"></div>"),
+            ("p#x", "<p id=\"x\"></p>"),
+            ("a[href]", "<a href=\"\"></a>"),
+            (
+                "ul>li.item$*2",
+                "<ul>\n  <li class=\"item1\"></li>\n  <li class=\"item2\"></li>\n</ul>",
+            ),
+        ] {
+            let mut win = make_window();
+            let uri = "file:///index.html";
+            win.open_file(uri, "index.html", line, false);
+            let end = Position::new(0, line.chars().count());
+            win.view
+                .editor_area
+                .active_editor_mut()
+                .unwrap()
+                .set_primary_position(end);
+            win.trigger_builtin_completions_fallback(uri, "html", end, None);
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert!(ed.autocomplete.is_visible, "{line}: list open");
+            let labels: Vec<&str> = ed
+                .autocomplete
+                .filtered_items
+                .iter()
+                .map(|(item, _)| item.label.as_str())
+                .collect();
+            let abbr = &line[rustcode_protocols::lsp::emmet_html_abbreviation_start(line)..];
+            assert_eq!(labels, vec![abbr], "{line}: only the Emmet entry");
+
+            win.view.focused_region = FocusedRegion::Editor;
+            let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+                bounds,
+            );
+            let ed = win.view.editor_area.active_editor().unwrap();
+            assert_eq!(ed.text(), wanted, "{line}");
+            assert!(!ed.autocomplete.is_visible);
+        }
+    }
+
+    /// Enter on the Emmet entry replaces the whole abbreviation too.
+    #[test]
+    fn accepting_the_emmet_suggestion_replaces_the_whole_abbreviation() {
+        let mut win = make_window();
+        let uri = "file:///index.html";
+        win.open_file(uri, "index.html", "  ul>li*2", false);
+        let end = Position::new(0, 9);
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        ed.set_primary_position(end);
+        win.trigger_builtin_completions_fallback(uri, "html", end, None);
+        let ed = win.view.editor_area.active_editor_mut().unwrap();
+        assert!(ed.commit_autocomplete());
+        assert_eq!(ed.text(), "  <ul>\n    <li></li>\n    <li></li>\n  </ul>");
+    }
+
+    /// Hand-test note L1: choosing `display` writes `display: |;` and lists its values.
+    #[test]
+    fn choosing_a_css_property_lists_its_values() {
+        let mut win = make_window();
+        let uri = "file:///style.css";
+        win.open_file(uri, "style.css", "a {\n  disp\n}", false);
+        let end = Position::new(1, 6);
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(end);
+        win.trigger_builtin_completions_fallback(uri, "css", end, None);
+        let selected = win.view.editor_area.active_editor().and_then(|ed| {
+            ed.autocomplete.selected_item().map(|item| item.label.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("display"));
+
+        win.view.focused_region = FocusedRegion::Editor;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert_eq!(ed.text(), "a {\n  display: ;\n}");
+        assert_eq!(ed.primary_position(), Position::new(1, 11));
+        assert!(ed.autocomplete.is_visible, "the value list opens at once");
+        let labels: Vec<&str> = ed
+            .autocomplete
+            .filtered_items
+            .iter()
+            .map(|(item, _)| item.label.as_str())
+            .collect();
+        for value in ["block", "flex", "grid", "none"] {
+            assert!(labels.contains(&value), "{value} in {labels:?}");
+        }
     }
 
     #[test]
@@ -6690,7 +6843,28 @@ mod tests {
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\n").unwrap();
         let mut win = WorkbenchWindow::default();
         win.view.workspace.add_folder(dir.path().to_path_buf(), None);
+        win.view
+            .debug_sidebar
+            .register_contributed_debuggers(&[rustcode_ext_host::manifest::DebuggerContribution {
+                debugger_type: "lldb".to_string(),
+                label: Some("CodeLLDB".to_string()),
+                languages: vec!["rust".to_string()],
+                ..Default::default()
+            }]);
         win.handle_debug_extended_action(DebugExtendedAction::AddLaunchConfiguration);
+        // It asks for the debugger first (hand-test notes T2).
+        assert!(!dir.path().join(".vscode/launch.json").exists());
+        let value = match win.view.prompt_overlay.active_prompt().map(|p| p.kind) {
+            Some(crate::notifications::ActivePromptKind::QuickPick { items, .. }) => items
+                .into_iter()
+                .find(|i| i["label"] == "CodeLLDB")
+                .expect("CodeLLDB row"),
+            _ => panic!("Select debugger is not open"),
+        };
+        win.handle_local_prompt_action(PromptUiAction::SubmitQuickPick {
+            id: String::new(),
+            value,
+        });
         let written = std::fs::read_to_string(dir.path().join(".vscode/launch.json")).unwrap();
         assert!(written.contains("\"lldb\""));
         assert!(!written.contains("\"configurations\": []"));

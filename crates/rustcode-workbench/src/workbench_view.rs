@@ -219,6 +219,8 @@ pub struct WorkbenchView {
     last_editor_font: RwLock<FontMetrics>,
     /// Number of OS files currently hovered over the window (for drag-and-drop highlight).
     pub os_drop_overlay: Option<usize>,
+    /// Pointer hover over the chrome (lit item and its delayed tooltip).
+    pub pointer_hover: crate::hover::PointerHover,
     /// When `true`, `WorkbenchWindow` handles search execution asynchronously instead of
     /// `WorkbenchView` running synchronous searches directly inside `handle_event`.
     pub defer_search_execution: bool,
@@ -291,7 +293,17 @@ impl WorkbenchView {
             editor_area: EditorAreaView::default(),
             status_bar,
             problems_panel: ProblemsPanel::new(),
-            terminal_panel: TerminalPanelView::new(),
+            terminal_panel: {
+                // The panel hosts the terminal toolbar in its title bar from the start, so the
+                // terminal's grid is sized for its full height even before the first draw.
+                let terminal = TerminalPanelView::new();
+                terminal.set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    None,
+                )));
+                terminal
+            },
             output_panel: OutputPanelView::new(),
             ports_view: Default::default(),
             remote_explorer: Default::default(),
@@ -336,6 +348,7 @@ impl WorkbenchView {
             terminal_font_metrics: None,
             last_editor_font: RwLock::new(FontMetrics::default_monospace()),
             os_drop_overlay: None,
+            pointer_hover: crate::hover::PointerHover::default(),
             defer_search_execution: false,
         }
     }
@@ -604,7 +617,12 @@ impl WorkbenchView {
         }
     }
 
-    fn merged_status_bar(&self) -> Option<StatusBar> {
+    /// The UI font the chrome was last drawn with, for hit testing between frames.
+    pub(crate) fn last_ui_font(&self) -> FontMetrics {
+        self.effective_ui_font_metrics(&self.last_editor_font.read())
+    }
+
+    pub(crate) fn merged_status_bar(&self) -> Option<StatusBar> {
         let ext_guard = self.pending_ext_status_bar.read();
         let ext_items = ext_guard.as_ref()?;
         let mut bar = self.status_bar.model.clone();
@@ -705,6 +723,7 @@ impl WorkbenchView {
     }
 
     pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
+        self.clear_goto_line_highlight();
         self.goto_line_preview = None;
         self.editor_area.clear_all_drag_state();
         palette_view.localizer = self.localizer.clone();
@@ -723,6 +742,7 @@ impl WorkbenchView {
     }
 
     pub fn close_command_palette(&mut self) {
+        self.clear_goto_line_highlight();
         self.is_command_palette_open = false;
         self.focused_region = FocusedRegion::Editor;
     }
@@ -739,6 +759,11 @@ impl WorkbenchView {
         let crate::quickinput::GotoLineParseResult::Valid { line_1based, .. } =
             crate::quickinput::parse_goto_line_query(&palette.model.query)
         else {
+            // Nothing (valid) typed: no line is previewed, as in VS Code.
+            self.clear_goto_line_highlight();
+            if let Some(p) = self.goto_line_preview.as_mut() {
+                p.line = None;
+            }
             return;
         };
         let Some(uri) = self
@@ -766,15 +791,36 @@ impl WorkbenchView {
                 });
             }
         }
+        let line = line.min(editor.buffer.read().line_count().saturating_sub(1));
         let pos = rustcode_editor::Position::new(line, 0);
         editor.reveal_range(rustcode_editor::Range::new(pos, pos), 1);
+        editor.range_highlight = Some((line, line));
         if let Some(p) = self.goto_line_preview.as_mut() {
             p.line = Some(line);
         }
     }
 
+    /// Take away the line highlight Go to Line draws while it previews a line.
+    fn clear_goto_line_highlight(&mut self) {
+        let Some(uri) = self.goto_line_preview.as_ref().map(|p| p.uri.clone()) else {
+            return;
+        };
+        let same_editor = self
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .is_some_and(|t| t.uri == uri);
+        if same_editor {
+            if let Some(editor) = self.editor_area.active_editor_mut() {
+                editor.range_highlight = None;
+            }
+        }
+    }
+
     /// Put the editor back where it was before Go to Line previewed a line.
     fn restore_goto_line_preview(&mut self) {
+        self.clear_goto_line_highlight();
         let Some(preview) = self.goto_line_preview.take() else {
             return;
         };
@@ -1078,6 +1124,9 @@ impl WorkbenchView {
                 .read()
                 .iter()
                 .any(|(_, r)| r.contains(pos))
+                || (self.layout.active_panel_tab == "terminal"
+                    && pos.y < regions.panel.min_y() + 26.0
+                    && self.terminal_panel.toolbar_hover_target(pos).is_some())
             {
                 return CursorShape::Pointer;
             }
@@ -1108,6 +1157,21 @@ impl WorkbenchView {
     pub fn toggle_sidebar(&mut self) {
         self.layout.toggle_sidebar();
         self.last_action = Some(WorkbenchAction::SidebarToggled(self.layout.sidebar_visible));
+    }
+
+    /// The part of the panel title bar between the view tabs (ending at `min_x`) and the panel's
+    /// own Maximize/Close actions (starting at `max_x`), where the terminal toolbar goes.
+    pub fn panel_terminal_title_slot(
+        min_x: f32,
+        max_x: f32,
+        hover: Option<Point>,
+    ) -> crate::terminal_panel::TerminalTitleBarSlot {
+        crate::terminal_panel::TerminalTitleBarSlot {
+            height: 26.0,
+            min_x,
+            max_x,
+            hover,
+        }
     }
 
     pub fn panel_content_rect(panel_rect: Rect) -> Rect {
@@ -1742,7 +1806,7 @@ impl WorkbenchView {
         self.effective_font_metrics(self.terminal_font_metrics.as_ref().unwrap_or(fallback))
     }
 
-    fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
+    pub(crate) fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
         self.layout
             .compute_sashes_with_banner(bounds, self.active_banner_height())
             .into_iter()
@@ -1810,7 +1874,8 @@ impl WorkbenchView {
             .view_placements
             .views_in(ViewLocation::SecondarySidebar)
             .into_iter()
-            .map(|e| (e.view_id.clone(), e.title.to_ascii_uppercase()))
+            // Title case, like the side bar and panel titles (`Outline`, not `OUTLINE`).
+            .map(|e| (e.view_id.clone(), e.title.clone()))
             .collect();
         let active_norm = ViewPlacementRegistry::normalize_view_id(
             &self.layout.active_secondary_sidebar_view,
@@ -1822,13 +1887,13 @@ impl WorkbenchView {
                 .entries()
                 .iter()
                 .find(|e| e.view_id == active_norm)
-                .map(|e| e.title.to_ascii_uppercase())
-                .unwrap_or_else(|| active_norm.to_ascii_uppercase());
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| active_norm.to_string());
             tabs.push((active_norm.to_string(), label));
         }
         if tabs.is_empty() {
-            tabs.push(("outline".to_string(), "OUTLINE".to_string()));
-            tabs.push(("hierarchy".to_string(), "HIERARCHY".to_string()));
+            tabs.push(("outline".to_string(), "Outline".to_string()));
+            tabs.push(("hierarchy".to_string(), "Hierarchy".to_string()));
         }
         tabs
     }
@@ -1842,9 +1907,10 @@ impl WorkbenchView {
             .into_iter()
             .map(|e| {
                 let label = if e.view_id == "problems" {
-                    format!("PROBLEMS {}", self.problems_panel.total_count())
+                    format!("Problems {}", self.problems_panel.total_count())
                 } else {
-                    e.title.to_ascii_uppercase()
+                    // Title case, like current VS Code (`Terminal`, not `TERMINAL`).
+                    e.title.clone()
                 };
                 (e.view_id.clone(), label)
             })
@@ -1863,22 +1929,22 @@ impl WorkbenchView {
             }
         };
         if !placed.iter().any(|(id, _)| id == "test_results") {
-            placed.push(("test_results".to_string(), "TEST RESULTS".to_string()));
+            placed.push(("test_results".to_string(), "Test Results".to_string()));
         }
         placed.sort_by_key(|(id, _)| priority(id));
 
         let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
         if !active_norm.is_empty() && !placed.iter().any(|(id, _)| id == active_norm) {
             let label = if active_norm == "problems" {
-                format!("PROBLEMS {}", self.problems_panel.total_count())
+                format!("Problems {}", self.problems_panel.total_count())
             } else {
                 self.layout
                     .view_placements
                     .entries()
                     .iter()
                     .find(|e| e.view_id == active_norm)
-                    .map(|e| e.title.to_ascii_uppercase())
-                    .unwrap_or_else(|| active_norm.to_ascii_uppercase())
+                    .map(|e| e.title.clone())
+                    .unwrap_or_else(|| active_norm.to_string())
             };
             placed.push((active_norm.to_string(), label));
         }
@@ -2561,7 +2627,7 @@ impl WorkbenchView {
         &self,
         group_id: usize,
         group_rect: Rect,
-        ui_font: &FontMetrics,
+        _ui_font: &FontMetrics,
         pos: Point,
     ) -> bool {
         const TITLE_ACTIONS_W: f32 = 58.0;
@@ -2579,17 +2645,6 @@ impl WorkbenchView {
             .is_some_and(|r| r.contains(pos))
         {
             return true;
-        }
-        if let Some((left_btn, right_btn)) = self
-            .editor_area
-            .tab_scroll_button_rects(group_id, group_rect, ui_font)
-        {
-            if left_btn.contains(pos) || right_btn.contains(pos) {
-                return true;
-            }
-            if !self.editor_area.wrap_tabs && pos.x >= left_btn.min_x() {
-                return true;
-            }
         }
         let reserved_w = if group.is_locked {
             TITLE_ACTIONS_W + LOCK_BADGE_W
@@ -3571,11 +3626,11 @@ impl WorkbenchView {
                 Rect::from_xywh(regions.panel.min_x(), regions.panel.min_y(), regions.panel.width(), tab_h),
             );
             for (idx, (id, label)) in [
-                ("problems", "PROBLEMS"),
-                ("output", "OUTPUT"),
-                ("debug_console", "DEBUG CONSOLE"),
-                ("terminal", "TERMINAL"),
-                ("ports", "PORTS"),
+                ("problems", "Problems"),
+                ("output", "Output"),
+                ("debug_console", "Debug Console"),
+                ("terminal", "Terminal"),
+                ("ports", "Ports"),
             ]
             .iter()
             .enumerate()
@@ -3984,6 +4039,10 @@ impl View for WorkbenchView {
         *self.explorer.open_editors.write() = self.editor_area.open_editor_entries();
         if self.layout.sidebar_visible && regions.sidebar.is_finite_positive() {
             let view_id = self.layout.active_sidebar_view.clone();
+            if ViewPlacementRegistry::normalize_view_id(&view_id) == "terminal" {
+                // Outside the panel the terminal keeps a toolbar row of its own.
+                self.terminal_panel.set_title_bar_slot(None);
+            }
             self.render_placed_view(
                 &view_id,
                 regions.sidebar,
@@ -4255,6 +4314,7 @@ impl View for WorkbenchView {
 
                 cur_x += tab_w + 4.0;
             }
+            let tabs_end_x = cur_x + 4.0;
 
             // Maximize / Restore toggle button next to Close
             let max_rect = Rect::from_xywh(
@@ -4264,24 +4324,6 @@ impl View for WorkbenchView {
                 tab_h,
             );
             tab_bounds.push(("maximize".to_string(), max_rect));
-            let max_glyph = if self.layout.panel_maximized { "v" } else { "^" };
-            scene.push_text(
-                GlyphRun::new(
-                    max_glyph.to_string(),
-                    Point::new(max_rect.min_x() + 7.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(
-                        max_rect.min_x() + 6.0,
-                        regions.panel.min_y() + 5.0,
-                        16.0,
-                        ui_font.line_height,
-                    ),
-                    theme.sidebar_header_fg,
-                    tab_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
-
-            // Close button on right edge
             let close_rect = Rect::from_xywh(
                 (regions.panel.max_x() - 28.0).max(regions.panel.min_x()),
                 regions.panel.min_y(),
@@ -4289,27 +4331,40 @@ impl View for WorkbenchView {
                 tab_h,
             );
             tab_bounds.push(("close".to_string(), close_rect));
-            scene.push_text(
-                GlyphRun::new(
-                    "✕".to_string(),
-                    Point::new(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(
-                        close_rect.min_x() + 6.0,
-                        regions.panel.min_y() + 5.0,
-                        16.0,
-                        ui_font.line_height,
-                    ),
-                    theme.sidebar_header_fg,
-                    tab_font_size,
-                )
-                .with_font_metrics(ui_font),
-            );
+            let max_icon = if self.layout.panel_maximized {
+                "$(chevron-down)"
+            } else {
+                "$(chevron-up)"
+            };
+            for (rect, icon) in [(max_rect, max_icon), (close_rect, "$(close)")] {
+                let hover_rect = crate::hover::toolbar_hover_rect(rect);
+                if crate::hover::is_hovered(self.pointer_hover.pos, rect) {
+                    crate::hover::push_toolbar_hover(scene, hover_rect, theme);
+                }
+                crate::hover::push_centered_codicon(
+                    scene,
+                    icon,
+                    rect,
+                    16.0,
+                    theme.interactive.icon_foreground,
+                    ui_font,
+                );
+            }
 
             *self.panel_tab_bounds.write() = tab_bounds;
 
             // Content below tab bar
             let content_rect = Self::panel_content_rect(regions.panel);
             let active_tab = self.layout.active_panel_tab.clone();
+            if active_panel_norm == "terminal" {
+                // VS Code puts the terminal actions in the panel title bar, right of the tabs.
+                self.terminal_panel
+                    .set_title_bar_slot(Some(Self::panel_terminal_title_slot(
+                        tabs_end_x,
+                        max_rect.min_x(),
+                        self.pointer_hover.pos,
+                    )));
+            }
             self.render_placed_view(
                 &active_tab,
                 content_rect,
@@ -4335,6 +4390,7 @@ impl View for WorkbenchView {
                 view.localizer = self.localizer.clone();
                 view.is_focused = self.focused_region == FocusedRegion::StatusBar;
                 view.focused_item_index = self.status_bar.focused_item_index;
+                view.hover_pos = self.status_bar.hover_pos;
                 view.render(regions.status_bar, &status_theme, ui_font, scene);
             } else {
                 self.status_bar
@@ -4421,6 +4477,9 @@ impl View for WorkbenchView {
                 .with_font_metrics(ui_font),
             );
             let active_sec = self.layout.active_secondary_sidebar_view.clone();
+            if ViewPlacementRegistry::normalize_view_id(&active_sec) == "terminal" {
+                self.terminal_panel.set_title_bar_slot(None);
+            }
             self.render_placed_view(
                 &active_sec,
                 content_rect,
@@ -4432,14 +4491,12 @@ impl View for WorkbenchView {
             );
         }
 
-        // 6c. Draggable Workbench Sashes highlight
+        // 6c. Workbench sashes: invisible 4 px drag areas over the parts' 1 px borders, shown
+        // in `sash.hoverBorder` only while hovered or dragged.
         for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
-            let color = if self.active_sash == Some(sash_kind) {
-                theme.sash_hover
-            } else {
-                theme.panel_border
-            };
-            scene.push_finite_quad(Quad::new(sash_rect).with_background(color));
+            if self.active_sash == Some(sash_kind) || self.pointer_hover.sash == Some(sash_kind) {
+                scene.push_finite_quad(Quad::new(sash_rect).with_background(theme.sash_hover));
+            }
         }
 
         // 6d. High Contrast focus outline on active workbench region when configured
@@ -4464,11 +4521,13 @@ impl View for WorkbenchView {
             }
         }
 
+        // 6e. Tooltip of the hovered chrome item
+        self.pointer_hover.tooltip.render(bounds, theme, ui_font, scene);
+
         // 7. Command Palette modal overlay
         if self.is_command_palette_open {
             if let Some(palette) = &self.command_palette {
-                // Dim backdrop
-                scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
+                // No backdrop: VS Code's quick input floats over the undimmed window.
                 palette.render(regions.command_palette, theme, ui_font, scene);
             }
         }
@@ -4603,6 +4662,13 @@ impl View for WorkbenchView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        match event {
+            InputEvent::MouseMove(mm) => self.update_pointer_hover(mm.position, bounds),
+            InputEvent::MouseDown(_) | InputEvent::ScrollWheel(_) | InputEvent::KeyDown(_) => {
+                self.dismiss_tooltip()
+            }
+            _ => {}
+        }
         let regions = self.compute_regions(bounds);
 
         // Modal prompt overlay intercept (showQuickPick / showInputBox)
@@ -4647,6 +4713,12 @@ impl View for WorkbenchView {
                 let res = palette.handle_event(event, regions.command_palette);
                 if palette.last_action.is_none() {
                     self.preview_goto_line();
+                }
+                let Some(palette) = self.command_palette.as_mut() else {
+                    return res;
+                };
+                if palette.last_action.is_some() {
+                    self.clear_goto_line_highlight();
                 }
                 let Some(palette) = self.command_palette.as_mut() else {
                     return res;
@@ -5135,6 +5207,17 @@ impl View for WorkbenchView {
                                 }
                                 return EventResult::Consumed;
                             }
+                        }
+                        // The rest of the title bar holds the terminal's toolbar.
+                        let active_tab = self.layout.active_panel_tab.clone();
+                        if ViewPlacementRegistry::normalize_view_id(&active_tab) == "terminal" {
+                            let content_rect = Self::panel_content_rect(regions.panel);
+                            return self.handle_placed_view_event(
+                                &active_tab,
+                                event,
+                                content_rect,
+                                false,
+                            );
                         }
                         EventResult::Consumed
                     } else {
@@ -5679,7 +5762,7 @@ mod tests {
         wb.render(bounds, &theme, &font, &mut scene);
 
         assert!(!scene.quads().is_empty());
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
     }
 
     #[test]
@@ -5775,7 +5858,7 @@ mod tests {
 
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("PROBLEMS 1"));
+        assert!(scene.contains_text("Problems 1"));
         assert!(scene.contains_text("main.rs"));
         assert!(scene.contains_text("cannot find value `x` in this scope"));
 
@@ -5886,15 +5969,15 @@ mod tests {
         // 2. Render -> EXTENSIONS rendered, NOT EXPLORER
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("EXTENSIONS"));
-        assert!(!scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Extensions"));
+        assert!(!scene.contains_text("Explorer"));
 
         // 3. Also test "workbench.view.extensions" alias
         wb.layout.active_sidebar_view = "workbench.view.extensions".to_string();
         let mut scene_alias = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene_alias);
-        assert!(scene_alias.contains_text("EXTENSIONS"));
-        assert!(!scene_alias.contains_text("EXPLORER"));
+        assert!(scene_alias.contains_text("Extensions"));
+        assert!(!scene_alias.contains_text("Explorer"));
 
         // 4. Click search box in sidebar -> focuses extensions_view search
         let search_rect = wb
@@ -6435,6 +6518,104 @@ mod tests {
         assert_scene_finite(&wb_scene, "workbench_max_font");
     }
 
+    /// Hand-test note P7: the terminal actions live in the panel title bar, right of the view
+    /// tabs, so the terminal has no toolbar row of its own.
+    #[test]
+    fn terminal_actions_sit_in_the_panel_title_bar() {
+        use crate::terminal_panel::TerminalClickTarget;
+        use rustcode_platform::render::{MouseEvent, MouseMoveEvent};
+
+        let mut view = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        view.layout.set_panel_tab("terminal");
+        let regions = view.compute_regions(bounds);
+        let title_row = Rect::from_xywh(
+            regions.panel.min_x(),
+            regions.panel.min_y(),
+            regions.panel.width(),
+            26.0,
+        );
+        let content = WorkbenchView::panel_content_rect(regions.panel);
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let tabs = view.panel_tab_bounds.read().clone();
+        let tabs_end = tabs
+            .iter()
+            .filter(|(id, _)| id != "maximize" && id != "close")
+            .map(|(_, r)| r.max_x())
+            .fold(f32::MIN, f32::max);
+        let maximize = tabs.iter().find(|(id, _)| id == "maximize").unwrap().1;
+        let targets = view.terminal_panel.click_targets.read().clone();
+        let find = |want: TerminalClickTarget| {
+            targets
+                .iter()
+                .find(|(_, t)| *t == want)
+                .map(|(r, _)| *r)
+                .unwrap()
+        };
+        for btn in [
+            TerminalClickTarget::NewButton,
+            TerminalClickTarget::ProfileDropdownButton,
+            TerminalClickTarget::SplitButton,
+            TerminalClickTarget::KillButton,
+            TerminalClickTarget::MoreActionsButton,
+        ] {
+            let r = find(btn.clone());
+            assert!(
+                title_row.contains(Point::new(r.min_x() + 1.0, r.min_y() + 1.0)),
+                "{btn:?} at {r:?} is not in the panel title bar"
+            );
+            assert!(r.min_x() > tabs_end && r.max_x() <= maximize.min_x(), "{btn:?}");
+        }
+        // The terminal itself starts right under the title bar.
+        let pane = targets
+            .iter()
+            .find_map(|(r, t)| matches!(t, TerminalClickTarget::FocusPane(_)).then_some(*r))
+            .unwrap();
+        assert_eq!(pane.min_y(), content.min_y());
+        // One terminal: its name shows in the title bar.
+        let title = view
+            .terminal_panel
+            .manager
+            .active_terminal()
+            .unwrap()
+            .display_title()
+            .to_string();
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.trim() == title && title_row.contains(r.origin)));
+
+        // Hover shows the shared toolbar highlight and tooltip; a click runs the action.
+        let new_rect = find(TerminalClickTarget::NewButton);
+        let new_pt = Point::new(
+            new_rect.min_x() + new_rect.width() / 2.0,
+            new_rect.min_y() + new_rect.height() / 2.0,
+        );
+        view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent { position: new_pt }),
+            bounds,
+        );
+        assert_eq!(view.cursor_shape_at(new_pt, bounds), CursorShape::Pointer);
+        view.poll_tooltip(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert_eq!(
+            view.pointer_hover.tooltip.visible_text(),
+            Some("New Terminal (Ctrl+Shift+`)")
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(new_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(view.terminal_panel.manager.tabs().len(), 2);
+        assert_eq!(view.layout.active_panel_tab, "terminal");
+    }
+
     #[test]
     fn test_workbench_panel_terminal_and_output_routing_and_accessibility() {
         use rustcode_platform::accessibility::AccessibleRole;
@@ -6702,7 +6883,7 @@ mod tests {
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("TESTING"));
+        assert!(scene.contains_text("Testing"));
         assert!(scene.contains_text("demo_test"));
 
         // Clicking test item opens file in editor_area and emits OpenFile
@@ -7216,13 +7397,13 @@ mod tests {
         let expected_size = ui_font.font_size * 0.85;
 
         for (view_id, expected_title) in [
-            ("explorer", "EXPLORER"),
-            ("search", "SEARCH"),
-            ("scm", "SOURCE CONTROL"),
-            ("debug", "RUN AND DEBUG"),
-            ("extensions", "EXTENSIONS"),
-            ("testing", "TESTING"),
-            ("remote", "REMOTE EXPLORER"),
+            ("explorer", "Explorer"),
+            ("search", "Search"),
+            ("scm", "Source Control"),
+            ("debug", "Run and Debug"),
+            ("extensions", "Extensions"),
+            ("testing", "Testing"),
+            ("remote", "Remote Explorer"),
         ] {
             wb.layout.set_sidebar_view(view_id);
             let mut scene = Scene::new();
@@ -7556,19 +7737,12 @@ mod tests {
         let lock_pt = Point::new(lock_rect.min_x() + 4.0, lock_rect.min_y() + 8.0);
         assert!(wb.hit_test_tab_at(eff_editor_rect, lock_pt).is_none());
 
-        let (left_btn, right_btn) = wb
+        // Overflowing tabs get a thin scrollbar under the strip instead of arrow buttons.
+        let (track, _) = wb
             .editor_area
-            .tab_scroll_button_rects(gid, eff_editor_rect, &ui_font)
-            .expect("overflow tab scroll buttons");
-        let left_pt = Point::new(left_btn.min_x() + 4.0, left_btn.min_y() + 8.0);
-        let right_pt = Point::new(right_btn.min_x() + 4.0, right_btn.min_y() + 8.0);
-        assert!(wb.hit_test_tab_at(eff_editor_rect, left_pt).is_none());
-        assert!(wb.hit_test_tab_at(eff_editor_rect, right_pt).is_none());
-        wb.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(left_pt, MouseButton::Right)),
-            bounds,
-        );
-        assert!(!wb.context_menu.is_open);
+            .tab_scrollbar_rects(gid, eff_editor_rect, &ui_font)
+            .expect("overflow tab scrollbar");
+        assert!(track.max_x() <= lock_rect.min_x());
     }
 
     #[test]

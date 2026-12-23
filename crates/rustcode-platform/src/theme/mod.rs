@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// VS Code's default color theme (`workbench.colorTheme`) for dark mode.
+pub const DEFAULT_DARK_COLOR_THEME: &str = "Default Dark Modern";
+
 const EMBEDDED_DARK_VS_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_vs.json");
 const EMBEDDED_LIGHT_VS_JSON: &str =
@@ -1509,6 +1512,10 @@ impl ThemeService {
             previous_non_hc_theme: None,
         };
         let _ = svc.register_builtin_themes(None);
+        // VS Code starts on its default dark theme until `workbench.colorTheme` is applied.
+        if let Some(default_theme) = svc.get_theme(DEFAULT_DARK_COLOR_THEME).cloned() {
+            svc.current_theme = default_theme;
+        }
         svc.register_builtin_icon_themes();
         svc
     }
@@ -2443,10 +2450,12 @@ mod tests {
         let names = themes.registered_theme_names();
         assert!(names.iter().any(|n| n.contains("Dark+")));
         assert!(names.iter().any(|n| n.contains("Light+")));
+        // Starts on VS Code's default theme, Dark Modern.
         assert_eq!(themes.current().kind, ThemeKind::Dark);
+        assert_eq!(themes.current().name, DEFAULT_DARK_COLOR_THEME);
         assert_eq!(
             themes.current().colors.get("editor.background").map(String::as_str),
-            Some("#1e1e1e")
+            Some("#1F1F1F")
         );
 
         // Switch via configuration `workbench.colorTheme`

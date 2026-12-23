@@ -1334,6 +1334,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
             .map(|p| p.selected_index),
     );
     let breadcrumbs_hover_before = breadcrumbs_hover_snapshot(&win.window);
+    let chrome_hover_before = win.window.view.hover_revision();
 
     let move_ev = InputEvent::MouseMove(MouseMoveEvent { position: pos });
     let res = win.window.dispatch_event(&move_ev, win.bounds);
@@ -1372,6 +1373,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
     let explorer_hover_changed = explorer_hover_before != explorer_hover_after;
     let status_bar_hover_changed = status_bar_hover_before != status_bar_hover_after;
     let breadcrumbs_hover_changed = breadcrumbs_hover_before != breadcrumbs_hover_after;
+    let chrome_hover_changed = chrome_hover_before != win.window.view.hover_revision();
     let dragging = win.window.view.active_sash.is_some()
         || win
             .window
@@ -1408,6 +1410,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
         || explorer_hover_changed
         || status_bar_hover_changed
         || breadcrumbs_hover_changed
+        || chrome_hover_changed
         || dragging
         || (res == EventResult::Consumed && !tb_intercepted)
     {
@@ -1563,6 +1566,8 @@ pub fn menu_sync_state_key(window: &WorkbenchWindow) -> u64 {
     window.view.layout.activity_bar_visible.hash(&mut h);
     std::mem::discriminant(&window.view.layout.activity_bar_location).hash(&mut h);
     (window.title_bar_style() == TitleBarStyle::Native).hash(&mut h);
+    // Greyed-out items (Run menu debug actions, Back/Forward, Split Terminal).
+    window.menu_precondition_inputs().hash(&mut h);
 
     if let Ok(recent) = window.storage_backend.recent_workspaces() {
         recent.len().hash(&mut h);
@@ -2935,7 +2940,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         req: Option<&OpenRequest>,
     ) {
-        self.create_window_for_request_with_trust(event_loop, req, false);
+        let _ = self.create_window_for_request_with_trust(event_loop, req, false);
     }
 
     fn create_window_for_request_with_trust(
@@ -2943,7 +2948,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         req: Option<&OpenRequest>,
         force_restricted_empty_window: bool,
-    ) {
+    ) -> Option<WindowId> {
         let mut wb_win = self.new_secondary_window();
         if force_restricted_empty_window {
             wb_win.set_force_restricted_empty_window(true);
@@ -2973,8 +2978,39 @@ impl DesktopApp {
                 let _ = wb_win.maybe_show_startup_trust_prompt();
             }
         }
-        if let Err(err) = self.spawn_os_window(event_loop, wb_win) {
-            eprintln!("Failed spawning secondary window: {err}");
+        match self.spawn_os_window(event_loop, wb_win) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                eprintln!("Failed spawning secondary window: {err}");
+                None
+            }
+        }
+    }
+
+    /// File > Duplicate Workspace and File > New Window with Profile: a new window on the
+    /// request's folders or workspace file, with its profile active.
+    fn create_window_for_new_window_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        req: &rustcode_workbench::window::NewWindowRequest,
+    ) {
+        let open = (!req.paths.is_empty()).then(|| OpenRequest {
+            paths: req.paths.clone(),
+            goto: Vec::new(),
+            new_window: true,
+            reuse_window: false,
+        });
+        let Some(id) = self.create_window_for_request_with_trust(event_loop, open.as_ref(), false)
+        else {
+            return;
+        };
+        let (Some(profile), Some(win)) = (&req.profile, self.windows.get_mut(&id)) else {
+            return;
+        };
+        if win.window.profile_manager.active_profile_id() != profile.as_str() {
+            if let Err(err) = win.window.switch_profile_by_id(profile) {
+                eprintln!("Failed to open the new window with profile '{profile}': {err}");
+            }
         }
     }
 
@@ -3229,6 +3265,7 @@ impl DesktopApp {
         let mut to_close = Vec::new();
         let mut quit = false;
         let mut restricted_opens: Vec<PathBuf> = Vec::new();
+        let mut new_window_requests = Vec::new();
         for (&wid, win) in &mut self.windows {
             if !win.window.pending_restricted_file_opens.is_empty() {
                 restricted_opens.append(&mut win.window.pending_restricted_file_opens);
@@ -3241,6 +3278,7 @@ impl DesktopApp {
                 win.window.pending_new_window_request = false;
                 spawn_count += 1;
             }
+            new_window_requests.append(&mut win.window.pending_new_window_requests);
             if win.window.pending_window_close_request {
                 win.window.pending_window_close_request = false;
                 to_close.push(wid);
@@ -3248,6 +3286,9 @@ impl DesktopApp {
         }
         for _ in 0..spawn_count {
             self.create_window_for_request(event_loop, None);
+        }
+        for req in new_window_requests {
+            self.create_window_for_new_window_request(event_loop, &req);
         }
         for path in restricted_opens {
             let req = OpenRequest {
@@ -4331,6 +4372,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if win.window.view.search_view.clear_hover() {
                     hover_cleared = true;
                 }
+                if win.window.view.clear_pointer_hover() {
+                    hover_cleared = true;
+                }
                 if win.window.view.explorer.tree_hovered {
                     win.window.view.explorer.tree_hovered = false;
                     hover_cleared = true;
@@ -4741,6 +4785,28 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if can_present {
                     win.damage.mark_damaged();
                 }
+            }
+        }
+
+        // 4b. Show chrome tooltips whose hover delay has passed, and wake for the next one.
+        for win in self.windows.values_mut() {
+            if win.window.view.poll_tooltip(now) {
+                win.damage.mark_damaged();
+            }
+            if let Some(due) = win.window.view.tooltip_deadline() {
+                earliest_caret_blink = Some(match earliest_caret_blink {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
+            }
+            // Scrollbar sliders fading out: repaint at about 60 fps until they are gone.
+            if win.window.view.is_animating(now) {
+                win.damage.mark_damaged();
+                let due = now + Duration::from_millis(16);
+                earliest_caret_blink = Some(match earliest_caret_blink {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
             }
         }
 

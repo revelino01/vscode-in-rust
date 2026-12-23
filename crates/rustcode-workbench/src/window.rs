@@ -230,18 +230,25 @@ struct PendingDapSnapshot {
 }
 
 mod close_editors;
+mod breakpoint_store;
 mod commands;
+mod debug_setup;
 mod git_jobs;
 mod marketplace_jobs;
+mod menu_commands;
 mod notebooks;
+mod open_with;
+mod palette_history;
 mod parity_commands;
 mod phase4_editor;
 mod phase5_workbench;
 mod phase6_dev_git;
 mod remote_views;
+mod save_encoding;
 pub(crate) mod tasks_testing;
 pub(crate) mod terminal_wiring;
 pub(crate) mod webviews;
+pub use menu_commands::NewWindowRequest;
 pub use notebooks::{NotebookRun, PendingNotebookDebugCell};
 pub use tasks_testing::DispatchedTestRequest;
 pub use terminal_wiring::{
@@ -309,6 +316,11 @@ pub struct WorkbenchWindow {
     pub pending_debug_start: bool,
     /// When set alongside `pending_debug_start`, launch with DAP `"noDebug": true` (`Ctrl+F5`).
     pub pending_debug_no_debug: bool,
+    /// Configuration chosen in `Select debugger` (F5 with no launch.json entry); started once
+    /// instead of a launch.json entry and not written to disk.
+    pub pending_dynamic_debug_config: Option<rustcode_protocols::dap::LaunchConfiguration>,
+    /// Workspace storage key and last saved breakpoints snapshot (`breakpoint_store`).
+    persisted_breakpoints: Option<(String, serde_json::Value)>,
     /// Accessibility mode toggled by `editor.action.toggleTabFocusMode` (`Ctrl+M`).
     pub tab_focus_mode: bool,
     /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
@@ -438,6 +450,9 @@ pub struct WorkbenchWindow {
     inline_blame_override: Option<bool>,
     pub blame_statusbar_enabled: bool,
     pub pending_new_window_request: bool,
+    /// New windows to open on a workspace or with a profile (File > Duplicate Workspace,
+    /// File > New Window with Profile).
+    pub pending_new_window_requests: Vec<NewWindowRequest>,
     pub pending_window_close_request: bool,
     pub pending_window_minimize_request: bool,
     pub pending_window_maximize_toggle_request: bool,
@@ -467,6 +482,9 @@ pub struct WorkbenchWindow {
     builtin_command_disposables: DisposableStore,
     /// Phase 4: Live AutoSave service (defaults to `files.autoSave = "off"`).
     pub auto_save: rustcode_editor::AutoSaveService,
+    /// Files whose "can't be stored in this encoding" prompt was cancelled, so a failing
+    /// auto-save does not ask again until the next save by hand.
+    unencodable_save_declined: HashSet<String>,
     /// Paths of recently closed documents for `take_closed_document_paths()`.
     closed_document_paths: Vec<PathBuf>,
     /// Phase 4: Cross-file workspace undo/redo transaction stack.
@@ -700,6 +718,13 @@ enum PendingLocalPrompt {
     DebugSetVariableInput { variables_reference: u32, name: String },
     DebugAddWatchInput,
     DebugRemoveWatchPick,
+    DebugSelectDebuggerPick { goal: debug_setup::DebugSetupGoal },
+    DebugSelectConfigPick { goal: debug_setup::DebugSetupGoal },
+    DebugConfigInput {
+        goal: debug_setup::DebugSetupGoal,
+        config: Vec<(String, serde_json::Value)>,
+        remaining: Vec<crate::debug::debugger_pick::ConfigInput>,
+    },
     TaskShowRunningPick,
     NewFileEntriesPick,
     UserDataSyncPick,
@@ -790,6 +815,8 @@ impl WorkbenchWindow {
             pending_keybinding_command: None,
             pending_debug_start: false,
             pending_debug_no_debug: false,
+            pending_dynamic_debug_config: None,
+            persisted_breakpoints: None,
             tab_focus_mode: false,
             last_edit_location: None,
             editor_picker_quick_navigate: false,
@@ -895,6 +922,7 @@ impl WorkbenchWindow {
             inline_blame_override: None,
             blame_statusbar_enabled: true,
             pending_new_window_request: false,
+            pending_new_window_requests: Vec::new(),
             pending_window_close_request: false,
             pending_window_minimize_request: false,
             pending_window_maximize_toggle_request: false,
@@ -920,6 +948,7 @@ impl WorkbenchWindow {
             auto_save: rustcode_editor::AutoSaveService::new(
                 rustcode_editor::AutoSaveConfig::default(),
             ),
+            unencodable_save_declined: HashSet::new(),
             closed_document_paths: Vec::new(),
             workspace_undo_stack: rustcode_editor::WorkspaceUndoStack::new(),
             diff_backing_paths: HashMap::new(),
@@ -1439,6 +1468,36 @@ impl WorkbenchWindow {
             NotificationUiAction::SelectAction {
                 ref id,
                 ref action_title,
+            } if id.starts_with(save_encoding::UNENCODABLE_SAVE_PREFIX)
+                || id.starts_with(save_encoding::UNENCODABLE_SAVE_AS_PREFIX) =>
+            {
+                self.answer_unencodable_save_prompt(id, Some(action_title));
+            }
+            NotificationUiAction::Dismiss { ref id }
+                if id.starts_with(save_encoding::UNENCODABLE_SAVE_PREFIX)
+                    || id.starts_with(save_encoding::UNENCODABLE_SAVE_AS_PREFIX) =>
+            {
+                self.answer_unencodable_save_prompt(id, None);
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                if action_title == crate::search::REPLACE_ALL_CONFIRM_BUTTON {
+                    if let Err(err) = self.execute_workspace_replace() {
+                        self.view.search_view.last_error = Some(err);
+                    }
+                }
+                self.sync_focus_context_keys();
+            }
+            NotificationUiAction::Dismiss { ref id } if id == crate::search::REPLACE_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.sync_focus_context_keys();
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
             } if id == UNTRUSTED_FILE_PROMPT_ID => {
                 self.answer_untrusted_file_prompt(Some(action_title));
             }
@@ -1605,9 +1664,10 @@ impl WorkbenchWindow {
     pub fn restore_workspace_backups(&mut self) -> usize {
         let entries = self.backup_service.load_workspace_backups();
         if entries.is_empty() {
+            self.view.editor_area.pending_session_tab_plan = None;
             return 0;
         }
-        let count = entries.len();
+        let mut count = entries.len();
         for mut entry in entries {
             let title = if !entry.title.is_empty() {
                 entry.title.clone()
@@ -1626,6 +1686,20 @@ impl WorkbenchWindow {
                     .unwrap_or("Untitled")
                     .to_string()
             };
+
+            // A binary file opens in the read-only hex view and can't have unsaved changes; a
+            // backup of it (hand-test note N9) is dropped, not restored as editable text.
+            let opens_read_only = !entry.is_untitled
+                && entry.file_path.as_deref().is_some_and(|p| {
+                    p.is_file()
+                        && TextDocument::open_or_binary_sync(&self.file_system, p, None, false)
+                            .is_ok_and(|d| d.is_binary || d.is_read_only)
+                });
+            if opens_read_only {
+                self.backup_service.remove_backup(&entry.uri);
+                count -= 1;
+                continue;
+            }
 
             // A buffer that holds unsaved changes already is newer than its backup.
             let area = &self.view.editor_area;
@@ -1696,6 +1770,8 @@ impl WorkbenchWindow {
             self.backup_service.stage_dirty(entry);
         }
 
+        // Backups opened in the active group; put them back where the session had them.
+        self.view.editor_area.apply_pending_session_tab_plan();
         self.view.editor_area.sync_dirty_states();
         self.view
             .editor_area
@@ -2144,6 +2220,7 @@ impl WorkbenchWindow {
     pub fn set_storage_backend(&mut self, backend: Arc<dyn StorageBackend>) {
         self.storage_backend = backend;
         self.recompute_trust_banner_state();
+        self.load_command_palette_history();
     }
 
     pub fn with_dap_client(mut self, client: Arc<DapClient>) -> Self {
@@ -2914,6 +2991,7 @@ impl WorkbenchWindow {
         let icons: FileIcons = IconThemeRenderer::from_theme_service(&self.theme, 1.0);
         self.view.explorer.file_icons = icons.clone();
         self.view.search_view.file_icons = icons.clone();
+        self.view.scm_view.file_icons = icons.clone();
         self.view.editor_area.file_icons = icons.clone();
         self.view.editor_area.breadcrumbs.file_icons = icons.clone();
         for bar in self.view.editor_area.group_breadcrumbs.values_mut() {
@@ -2968,6 +3046,10 @@ impl WorkbenchWindow {
             .config
             .get::<u64>("workbench.tree.stickyScrollMaxItemCount")
             .map_or(7, |count| count.max(1) as usize);
+        self.view.pointer_hover.sash_hover_delay = self
+            .config
+            .get::<u64>("workbench.sash.hoverDelay")
+            .map(std::time::Duration::from_millis);
         if self.manage_title_bar_from_config {
             let style = self.title_bar_style();
             if style != self.last_title_bar_style {
@@ -3061,32 +3143,22 @@ impl WorkbenchWindow {
                 .unwrap_or(default_wrap_col)
                 .max(1);
             editor.set_word_wrap_column(wrap_col);
-            let mut tab_size = config
-                .get_for_resource::<usize>("editor.tabSize", doc_path.as_deref())
+            let lang_id = editor
+                .document
+                .as_ref()
+                .map(|d| d.read().language_id.clone());
+            let lang = lang_id.as_deref();
+            let tab_size = config
+                .get_for_language::<usize>("editor.tabSize", doc_path.as_deref(), lang)
                 .unwrap_or(default_tab_size)
                 .clamp(1, 16);
-            let mut insert_spaces = config
-                .get_for_resource::<bool>("editor.insertSpaces", doc_path.as_deref())
+            let insert_spaces = config
+                .get_for_language::<bool>("editor.insertSpaces", doc_path.as_deref(), lang)
                 .unwrap_or(default_insert_spaces);
-            if config
-                .get_for_resource::<bool>("editor.detectIndentation", doc_path.as_deref())
-                .unwrap_or(true)
-            {
-                if editor.detected_indentation.is_none() {
-                    editor.detected_indentation =
-                        Some(rustcode_editor::view::guess_indentation(&editor.buffer.read()));
-                }
-                match editor.detected_indentation {
-                    Some(Some((true, size))) => {
-                        insert_spaces = true;
-                        tab_size = size.clamp(1, 16);
-                    }
-                    Some(Some((false, _))) => insert_spaces = false,
-                    _ => {}
-                }
-            }
-            editor.set_tab_size(tab_size);
-            editor.set_insert_spaces(insert_spaces);
+            let detect = config
+                .get_for_language::<bool>("editor.detectIndentation", doc_path.as_deref(), lang)
+                .unwrap_or(true);
+            editor.apply_indentation_settings(tab_size, insert_spaces, detect);
             let sticky = config
                 .get_for_resource::<bool>("editor.stickyScroll.enabled", doc_path.as_deref())
                 .unwrap_or(default_sticky_scroll);
@@ -3122,13 +3194,17 @@ impl WorkbenchWindow {
 
         #[cfg(windows)]
         let shell_setting_key = "terminal.integrated.shell.windows";
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let shell_setting_key = "terminal.integrated.shell.osx";
+        #[cfg(not(any(windows, target_os = "macos")))]
         let shell_setting_key = "terminal.integrated.shell.linux";
 
+        // Deprecated `terminal.integrated.shell.<os>`: only a non-empty value overrides the
+        // default profile (`terminal.integrated.defaultProfile.<os>`).
         self.view.terminal_panel.default_shell = self
             .config
-            .get_for_resource::<String>(shell_setting_key, active_path.as_deref());
-        self.task_runner.configured_shell = self.view.terminal_panel.default_shell.clone();
+            .get_for_resource::<String>(shell_setting_key, active_path.as_deref())
+            .filter(|s| !s.trim().is_empty());
 
         let blame_setting = self
             .config
@@ -3156,6 +3232,8 @@ impl WorkbenchWindow {
         self.sync_parity_configuration();
         self.sync_font_and_zoom_config();
         self.sync_terminal_settings();
+        // Shell tasks run in the default profile's shell, as in VS Code.
+        self.task_runner.configured_shell = self.view.terminal_panel.default_shell_launch().0;
         self.sync_terminal_theme_palette();
         self.apply_theme_to_all_webviews();
         self.sync_window_title();
@@ -3248,6 +3326,8 @@ impl WorkbenchWindow {
             .map(|v| parse_font_ligatures_value(&v))
             .unwrap_or(FontLigatures::Disabled);
 
+        // The Output panel's log is drawn in the editor font, as VS Code's Output view.
+        self.view.output_panel.log_font_family = Some(editor_family.clone());
         self.font_metrics = FontMetrics::from_configured(
             &editor_family,
             editor_size,
@@ -5642,6 +5722,20 @@ impl WorkbenchWindow {
                 }
             }
         };
+        if rustcode_protocols::lsp::BuiltinLanguageService::supports_language(&lang)
+            && bridge.lsp_manager.server_binary_missing(&lang, &ws_root)
+        {
+            // Hand-test note L1: with no web language server installed, the built-in
+            // JS/TS/HTML/CSS/JSON support answers. Say so once per server, as information.
+            bridge
+                .lsp_manager
+                .record_failure(&lang, format!("{command} is not installed"));
+            let once_key = (format!("missing-server:{command}"), ws_root.clone());
+            if self.lsp_spawn_attempted.insert(once_key) {
+                log(lsp_builtin_fallback_message(&command, &lang));
+            }
+            return;
+        }
         log(format!(
             "[info] Starting {command} for {} files in {}",
             crate::statusbar::pickers::language_display_name(&lang),
@@ -5750,6 +5844,7 @@ impl WorkbenchWindow {
         self.sync_configuration();
         self.sync_focus_context_keys();
         self.sync_git_blame_and_timeline();
+        self.sync_persisted_breakpoints();
         if self.is_workspace_trusted() {
             self.run_folder_open_tasks();
         }
@@ -6082,6 +6177,9 @@ impl WorkbenchWindow {
             return false;
         };
         let target_path = rustcode_platform::strip_windows_verbatim_prefix(picked_path);
+        if !self.check_save_as_encoding(&active_uri, &content, encoding) {
+            return false;
+        }
         let mut temp_doc = TextDocument::new(&content, Some(target_path.clone()), None);
         if temp_doc.save_with_encoding_sync(&self.file_system, encoding).is_err() {
             return false;
@@ -6248,9 +6346,19 @@ impl WorkbenchWindow {
         self.view.search_view.next_debounce_deadline()
     }
 
+    /// Search and Replace in Files read files that aren't UTF-8 as the editor does
+    /// (`files.autoGuessEncoding`).
+    fn sync_search_encoding_setting(&mut self) {
+        self.view.search_view.query.auto_guess_encoding = self
+            .config
+            .get::<bool>("files.autoGuessEncoding")
+            .unwrap_or(false);
+    }
+
     /// Launch a workspace search (asynchronously on a cancellable worker thread when
     /// background execution is enabled, or synchronously in headless mode).
     pub fn start_workspace_search(&mut self) {
+        self.sync_search_encoding_setting();
         if let Some(prev) = self.search_job.take() {
             prev.cancel();
         }
@@ -6400,7 +6508,42 @@ impl WorkbenchWindow {
         }))
     }
 
+    /// Replace All in files asks first, as VS Code does (hand-test notes N5): "Replace 2
+    /// occurrences across 1 file with 'done'?" with Replace / Cancel. Nothing changes until
+    /// Replace is chosen.
+    pub fn confirm_workspace_replace(&mut self) {
+        if self.view.search_view.query.query.trim().is_empty() {
+            return;
+        }
+        self.sync_search_encoding_setting();
+        if self.view.search_view.results.file_results.is_empty() {
+            // No results shown yet (search still pending): count what Replace All would change.
+            let open_buffers = self.collect_open_editor_buffers();
+            self.view
+                .search_view
+                .execute_search_with_buffers(self.view.workspace.folders(), &open_buffers);
+        }
+        let (occurrences, files) = self.view.search_view.replace_all_counts();
+        if occurrences == 0 {
+            return;
+        }
+        let message = crate::search::replace_all_confirmation_message(
+            occurrences,
+            files,
+            &self.view.search_view.replace_text,
+        );
+        self.view.notifications.push_builtin_modal(
+            crate::search::REPLACE_ALL_CONFIRM_ID,
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            &message,
+            None,
+            &[crate::search::REPLACE_ALL_CONFIRM_BUTTON, "Cancel"],
+        );
+        self.sync_focus_context_keys();
+    }
+
     pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
+        self.sync_search_encoding_setting();
         if self.view.search_view.query.query.trim().is_empty() {
             return Ok(WorkspaceReplaceResult::default());
         }
@@ -6491,6 +6634,18 @@ impl WorkbenchWindow {
         }
 
         self.view.search_view.last_error = None;
+        if !outcome.skipped_files.is_empty() {
+            let reasons: Vec<&str> = outcome
+                .skipped_files
+                .iter()
+                .map(|(_, r)| r.as_str())
+                .collect();
+            self.view.notifications.push_builtin_info(
+                "builtin:searchReplaceSkipped",
+                &reasons.join("\n"),
+                &[],
+            );
+        }
         self.view.search_view.last_replace_result = Some(outcome.clone());
         self.start_workspace_search();
         self.request_scm_refresh();
@@ -6501,6 +6656,7 @@ impl WorkbenchWindow {
         &mut self,
         path: &Path,
     ) -> Result<Option<ReplaceFileOutcome>, String> {
+        self.sync_search_encoding_setting();
         let outcome = if let Some(dirty_out) = self.try_replace_in_dirty_open_editor(path, None)? {
             (dirty_out.replacements > 0).then_some(dirty_out)
         } else {
@@ -6522,6 +6678,7 @@ impl WorkbenchWindow {
                 files_modified: 1,
                 total_replacements: modified.replacements,
                 modified_files: vec![modified.clone()],
+                ..Default::default()
             });
             self.request_scm_refresh();
         }
@@ -6536,6 +6693,7 @@ impl WorkbenchWindow {
         start_col: usize,
         end_col: usize,
     ) -> Result<Option<ReplaceFileOutcome>, String> {
+        self.sync_search_encoding_setting();
         let outcome = if let Some(dirty_out) =
             self.try_replace_in_dirty_open_editor(path, Some((line, start_col, end_col)))?
         {
@@ -6562,6 +6720,7 @@ impl WorkbenchWindow {
                 files_modified: 1,
                 total_replacements: modified.replacements,
                 modified_files: vec![modified.clone()],
+                ..Default::default()
             });
             self.request_scm_refresh();
         }
@@ -6586,11 +6745,7 @@ impl WorkbenchWindow {
             SearchAction::ExecuteSearch | SearchAction::Refresh => {
                 self.start_workspace_search();
             }
-            SearchAction::ExecuteReplace => {
-                if let Err(err) = self.execute_workspace_replace() {
-                    self.view.search_view.last_error = Some(err);
-                }
-            }
+            SearchAction::ExecuteReplace => self.confirm_workspace_replace(),
             SearchAction::ReplaceInFile { path } => {
                 if let Err(err) = self.execute_replace_in_file(path) {
                     self.view.search_view.last_error = Some(err);
@@ -6966,6 +7121,13 @@ impl WorkbenchWindow {
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
         let no_debug = std::mem::take(&mut self.pending_debug_no_debug);
+        if let Some(cfg) = self.pending_dynamic_debug_config.as_mut() {
+            if no_debug {
+                cfg.extra
+                    .insert("noDebug".to_string(), serde_json::json!(true));
+            }
+            return self.start_debug_session_full(None).await;
+        }
         let target_idx = config_index
             .or(self.view.debug_sidebar.active_launch_config_index)
             .unwrap_or(0);
@@ -7451,7 +7613,7 @@ impl WorkbenchWindow {
                     self.view.debug_sidebar.select_launch_configuration(*idx);
                 } else if !self.view.debug_sidebar.session.is_active {
                     // The Run and Debug button with nothing configured explains what is missing.
-                    self.prompt_if_debugging_not_configured();
+                    self.prompt_if_debugging_not_configured(false);
                 }
             }
             DebugViewAction::ToggleVariables
@@ -7572,14 +7734,28 @@ impl WorkbenchWindow {
                 EditorCompletionKind::Text
             }
         });
+        // A single-line `textEdit` says which text the item replaces (it may start before the
+        // word being typed) and, per LSP, its `newText` wins over `insertText`.
+        let (replace_start, insert_text) = match item.text_edit {
+            Some(edit) if edit.range.start.line == edit.range.end.line => (
+                Some(Position::new(
+                    edit.range.start.line as usize,
+                    edit.range.start.character as usize,
+                )),
+                Some(edit.new_text),
+            ),
+            _ => (None, item.insert_text),
+        };
         CompletionItem {
             label: item.label,
             kind,
             detail: item.detail,
             documentation: item.documentation,
-            insert_text: item.insert_text,
+            insert_text,
             filter_text: item.filter_text,
             sort_text: item.sort_text,
+            replace_start,
+            command: item.command.map(|c| c.command),
         }
     }
 
@@ -7590,7 +7766,7 @@ impl WorkbenchWindow {
         hover: Option<Hover>,
     ) -> bool {
         let mut applied = false;
-        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+        self.view.editor_area.for_active_editor_for_uri_mut(uri, |ed| {
             if let Some(h) = &hover {
                 if h.contents.value.trim().is_empty() {
                     ed.clear_lsp_hover();
@@ -7739,8 +7915,8 @@ impl WorkbenchWindow {
                 .into_iter()
                 .map(Self::convert_lsp_completion_item)
                 .collect();
-            self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                ed.merge_lsp_completions(converted.clone(), pos, trigger_char);
+            self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                ed.merge_lsp_completions(converted, pos, trigger_char);
             });
         }
         count
@@ -8194,8 +8370,8 @@ impl WorkbenchWindow {
             self.notify_not_renameable();
             return;
         }
-        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
-            ed.start_rename(position, seed.clone());
+        self.view.editor_area.for_active_editor_for_uri_mut(uri, |ed| {
+            ed.start_rename(position, seed);
         });
     }
 
@@ -8632,8 +8808,8 @@ impl WorkbenchWindow {
                         .into_iter()
                         .map(Self::convert_lsp_completion_item)
                         .collect();
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.merge_lsp_completions(converted.clone(), position, trigger_char);
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.merge_lsp_completions(converted, position, trigger_char);
                     });
                 }
                 PendingLspResult::Formatting {
@@ -8655,8 +8831,8 @@ impl WorkbenchWindow {
                     help,
                 } => {
                     let converted = help.map(Self::convert_signature_help);
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.set_signature_help(converted.clone(), position);
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.set_signature_help(converted, position);
                     });
                 }
                 PendingLspResult::PeekLocations {
@@ -8670,8 +8846,8 @@ impl WorkbenchWindow {
                         self.navigate_to_definition_locations(&locations);
                     } else {
                         let items = self.build_peek_items(&locations);
-                        self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                            ed.open_peek_view(kind, title.clone(), anchor_line, items.clone());
+                        self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                            ed.open_peek_view(kind, title, anchor_line, items);
                         });
                     }
                 }
@@ -8682,13 +8858,8 @@ impl WorkbenchWindow {
                 } => {
                     let items = self.build_peek_items(&locations);
                     let title = format!("Definitions ({})", locations.len());
-                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                        ed.open_peek_view(
-                            PeekKind::References,
-                            title.clone(),
-                            anchor_line,
-                            items.clone(),
-                        );
+                    self.view.editor_area.for_active_editor_for_uri_mut(&uri, |ed| {
+                        ed.open_peek_view(PeekKind::References, title, anchor_line, items);
                     });
                 }
                 PendingLspResult::CodeActions { uri, actions } => {
@@ -8965,11 +9136,11 @@ impl WorkbenchWindow {
                 }
             }
         }
-        let saved = self
-            .view
-            .editor_area
-            .save_active_file(&self.file_system)
-            .is_ok();
+        let save_result = self.view.editor_area.save_active_file(&self.file_system);
+        if let Err(err) = &save_result {
+            self.prompt_unencodable_save(err, active_uri.as_deref());
+        }
+        let saved = save_result.is_ok();
         if saved {
             if let Some(uri) = active_uri {
                 self.backup_service.remove_backup(&uri);
@@ -9134,7 +9305,11 @@ impl WorkbenchWindow {
         let result = self.route_event(event, bounds);
         if !matches!(event, InputEvent::MouseMove(_)) {
             self.observe_navigation();
+            self.sync_persisted_breakpoints();
         }
+        // Suggestions, parameter hints and hover live in the focused view only (N2).
+        let editor_focused = self.view.focused_region == FocusedRegion::Editor;
+        self.view.editor_area.sync_editor_popup_owner(editor_focused);
         // Only the kind of input: key events would otherwise spell out what was typed.
         let kind = match event {
             InputEvent::KeyDown(_) | InputEvent::ImeCommit(_) => "key input",
@@ -9203,6 +9378,7 @@ impl WorkbenchWindow {
         }
 
         self.sync_focus_context_keys();
+        self.sync_menu_preconditions();
 
         if self.editor_picker_quick_navigate && !self.is_recent_editors_picker_open() {
             self.editor_picker_quick_navigate = false;
@@ -9217,6 +9393,11 @@ impl WorkbenchWindow {
             {
                 return EventResult::Consumed;
             }
+        }
+
+        // The terminal's shell list closes on Escape and on any click outside it.
+        if self.view.terminal_panel.dismiss_profile_dropdown_for(event) {
+            return EventResult::Consumed;
         }
 
         let no_blocking_popup = !self.view.notifications.has_modal()
@@ -9757,6 +9938,12 @@ impl WorkbenchWindow {
         if let Some(prob_act) = self.view.problems_panel.last_action.take() {
             self.handle_problems_action(prob_act);
         }
+        // Settings gear menu: Copy Setting ID / Copy Setting as JSON.
+        for settings_view in self.view.editor_area.settings_views.values_mut() {
+            if let Some(text) = settings_view.pending_clipboard_text.take() {
+                let _ = self.clipboard_backend.write_text(&text);
+            }
+        }
         if let Some(ext_act) = self.view.explorer.last_extended_action.take() {
             self.handle_explorer_extended_action(ext_act);
         }
@@ -9929,6 +10116,9 @@ impl WorkbenchWindow {
     ) {
         match action {
             WorkbenchAction::ExecuteCommand(cmd) => {
+                if self.view.command_palette_history.first() == Some(&cmd) {
+                    self.persist_command_palette_history();
+                }
                 if !self.handle_quick_open_dynamic_command(&cmd) {
                     self.execute_command_from_dispatch(&cmd);
                     self.handle_builtin_command_effects(&cmd);
@@ -10750,6 +10940,7 @@ impl WorkbenchWindow {
         if self.handle_terminal_wiring_command(command_id)
             || self.handle_testing_wiring_command(command_id)
             || self.handle_webview_wiring_command(command_id)
+            || self.handle_menu_command(command_id)
         {
             return;
         }
@@ -11417,6 +11608,12 @@ impl WorkbenchWindow {
                 });
                 self.view.terminal_panel.create_terminal(None, None, cwd);
                 self.view.focused_region = FocusedRegion::Panel;
+            }
+            "explorer.openWith" => {
+                self.show_open_with_picker();
+            }
+            "files.openTimeline" => {
+                self.open_timeline_for_explorer_file();
             }
             "selectForCompare" => {
                 self.view.explorer.compare_source = self
@@ -12981,6 +13178,10 @@ impl WorkbenchWindow {
                 .map(|t| t.uri.as_str())
                 .filter(|uri| rustcode_platform::is_file_uri(uri))
                 .map(rustcode_platform::file_uri_to_path);
+            let active_uri = file.as_deref().map(rustcode_platform::path_to_file_uri);
+            if self.timeline_held_for_other_file(active_uri.as_deref()) {
+                return false;
+            }
             if self.last_timeline_file != file || !self.view.explorer.timeline.commits.is_empty() {
                 self.last_timeline_file = file.clone();
                 if file.is_some() {
@@ -13019,9 +13220,10 @@ impl WorkbenchWindow {
             .map(|t| t.uri.clone())
             .filter(|u| self.view.editor_area.any_editor_for_uri(u).is_some());
 
+        let timeline_held = self.timeline_held_for_other_file(active_uri.as_deref());
         let Some(uri) = active_uri else {
             self.view.status_bar.model.set_git_blame(None, None);
-            if self.last_timeline_file.take().is_some() {
+            if !timeline_held && self.last_timeline_file.take().is_some() {
                 self.view.explorer.set_timeline(None, Vec::new());
                 changed = true;
             }
@@ -13041,7 +13243,7 @@ impl WorkbenchWindow {
                 changed = true;
             }
         }
-        if self.last_timeline_file.as_ref() != Some(&file_path) {
+        if !timeline_held && self.last_timeline_file.as_ref() != Some(&file_path) {
             self.last_timeline_file = Some(file_path.clone());
             self.ensure_local_history_store();
             let commits = if self.background_git {
@@ -14104,17 +14306,41 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
     }])
 }
 
-/// Readable title for a command with no registered title, instead of its raw id
-/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
-/// `workbench.view.debug` -> "View: Show Debug".
-/// Output line for a language server that didn't start, with a hint when it isn't installed.
+/// Output line for a language server that didn't start: the program's own reason (what it
+/// printed, such as rustup's "Unknown binary 'rust-analyzer'"), with a hint when it isn't
+/// installed. For rust-analyzer missing from the rustup toolchain the hint is
+/// `rustup component add rust-analyzer`.
 fn lsp_start_failure_message(command: &str, reason: &str) -> String {
+    let reason = reason
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reason = reason.trim_end_matches('.');
     let lower = reason.to_ascii_lowercase();
+    let is_rust_analyzer = Path::new(command)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("rust-analyzer"));
+    let rustup_component_missing = is_rust_analyzer
+        && (lower.contains("unknown binary")
+            || lower.contains("rustup component add")
+            || (lower.contains("not installed") && lower.contains("toolchain")));
     let not_found = lower.contains("not found")
         || lower.contains("cannot find")
         || lower.contains("os error 2")
         || lower.contains("no such file");
-    if not_found {
+    if rustup_component_missing {
+        if lower.contains("rustup component add") {
+            format!("[error] Couldn't start {command}: {reason}.")
+        } else {
+            format!(
+                "[error] Couldn't start {command}: {reason}. Install it with \
+                 `rustup component add rust-analyzer`, then reopen the file."
+            )
+        }
+    } else if not_found {
         format!(
             "[error] Couldn't start {command}: {reason}. Install {command} or add it to PATH, \
              then reopen the file."
@@ -14124,6 +14350,40 @@ fn lsp_start_failure_message(command: &str, reason: &str) -> String {
     }
 }
 
+/// Output line for a language whose server isn't installed but which RustCode's built-in
+/// support covers (hand-test note L1): what is missing and how to get it.
+fn lsp_builtin_fallback_message(command: &str, language_id: &str) -> String {
+    let (languages, install) = match command {
+        "typescript-language-server" => (
+            "JavaScript and TypeScript".to_string(),
+            "install it with `npm install -g typescript-language-server typescript`".to_string(),
+        ),
+        "vscode-css-language-server" => (
+            "CSS, SCSS and Less".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        "vscode-html-language-server" => (
+            "HTML".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        "vscode-json-language-server" => (
+            "JSON".to_string(),
+            "install it with `npm install -g vscode-langservers-extracted`".to_string(),
+        ),
+        _ => (
+            crate::statusbar::pickers::language_display_name(language_id),
+            format!("install {command} or add it to PATH"),
+        ),
+    };
+    format!(
+        "[info] {command} isn't installed, so {languages} files use RustCode's built-in \
+         language support. For full language features, {install}, then reopen the file."
+    )
+}
+
+/// Readable title for a command with no registered title, instead of its raw id
+/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
+/// `workbench.view.debug` -> "View: Show Debug".
 pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
     let words = |segment: &str| -> String {
         let mut out = String::new();
@@ -14269,6 +14529,75 @@ mod tests {
             .unwrap()
             .primary_position();
         assert_eq!(pos.column, text.len());
+        // The view follows the caret sideways (Iteration 2 note C3), and each further move
+        // stays quick.
+        let scroll_left = window.view.editor_area.active_editor().unwrap().scroll_left;
+        assert!(scroll_left > 250_000.0, "scroll_left {scroll_left}");
+        for key in [KeyCode::ArrowLeft, KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+            let t = std::time::Instant::now();
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(key, Modifiers::none())),
+                bounds,
+            );
+            window.render(&mut surface);
+            assert!(t.elapsed() < budget, "move took {:?}", t.elapsed());
+        }
+        let pos = window.view.editor_area.active_editor().unwrap().primary_position();
+        assert_eq!(pos.column, text.len() - 1);
+    }
+
+    /// Iteration 2 note E10: Go to Line shows the typed line before Enter, highlighted, and
+    /// Escape puts the view back.
+    #[test]
+    fn test_goto_line_previews_and_highlights_the_typed_line() {
+        let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        let mut window = WorkbenchWindow::default();
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        window.open_file("file:///goto.txt", "goto.txt", &text, false);
+        window.render(&mut surface);
+        let key = |window: &mut WorkbenchWindow, code: KeyCode| {
+            window.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(code, Modifiers::none())),
+                bounds,
+            );
+        };
+        fn editor(window: &WorkbenchWindow) -> &rustcode_editor::view::EditorView {
+            window.view.editor_area.active_editor().unwrap()
+        }
+        assert_eq!(editor(&window).scroll_top, 0.0);
+
+        window.open_goto_line();
+        assert!(window.view.is_command_palette_open);
+        for c in "280".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, Some((279, 279)));
+        assert!(ed.scroll_top > 200.0, "line 280 revealed: {}", ed.scroll_top);
+        // The cursor does not move until the line is picked.
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+        // The highlight is drawn while the palette has focus.
+        window.render(&mut surface);
+        key(&mut window, KeyCode::Backspace);
+        assert_eq!(editor(&window).range_highlight, Some((27, 27)));
+
+        key(&mut window, KeyCode::Escape);
+        assert!(!window.view.is_command_palette_open);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.scroll_top, 0.0);
+        assert_eq!(ed.primary_position(), rustcode_editor::Position::new(0, 0));
+
+        // Enter goes to the line and takes the highlight away.
+        window.open_goto_line();
+        for c in "28".chars() {
+            key(&mut window, KeyCode::Char(c));
+        }
+        key(&mut window, KeyCode::Enter);
+        let ed = editor(&window);
+        assert_eq!(ed.range_highlight, None);
+        assert_eq!(ed.primary_position().line, 27);
     }
 
     /// Hand-test note F2: Markdown preview is reachable from the palette and opens.
@@ -14820,6 +15149,87 @@ mod tests {
         assert_eq!(window.view.editor_area.model.current_group_ref().tabs.len(), 0);
     }
 
+    /// Hand-test note L1: a missing web language server isn't an error; the built-in support
+    /// answers, and the log says once, at info level, what is missing.
+    #[tokio::test]
+    async fn missing_web_language_server_logs_one_info_line_and_uses_built_in_support() {
+        use rustcode_ext_host::provider::ProviderRegistry;
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::{LspClientManager, LspServerConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let css = dir.path().join("style.css");
+        let scss = dir.path().join("theme.scss");
+        std::fs::write(&css, "a { color: red; }\n").unwrap();
+        std::fs::write(&scss, "$c: red;\n").unwrap();
+        let lsp = Arc::new(LspClientManager::new());
+        for lang in ["css", "scss"] {
+            lsp.register_config(LspServerConfig::new(
+                lang,
+                "rustcode-test-missing-css-server",
+                vec!["--stdio".to_string()],
+                vec![':'],
+            ));
+        }
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::new(ProviderRegistry::new()),
+            Arc::new(RpcBridge::new()),
+            lsp.clone(),
+        ));
+        let mut window = WorkbenchWindow::default().with_language_bridge(bridge);
+        for (path, name, text) in [
+            (&css, "style.css", "a { color: red; }\n"),
+            (&scss, "theme.scss", "$c: red;\n"),
+        ] {
+            let uri = rustcode_platform::path_to_file_uri(path);
+            window.open_file(&uri, name, text, false);
+        }
+        window.ensure_lsp_for_open_documents();
+        window.ensure_lsp_for_open_documents();
+        window.drain_lsp_server_events();
+
+        let main_text = window
+            .view
+            .output_panel
+            .channels
+            .iter()
+            .find(|c| c.id == "rustcode.main")
+            .map(|c| c.lines.join("\n"))
+            .unwrap_or_default();
+        assert_eq!(
+            main_text.matches("isn't installed").count(),
+            1,
+            "{main_text}"
+        );
+        assert!(main_text.contains(
+            "[info] rustcode-test-missing-css-server isn't installed, so CSS files use \
+             RustCode's built-in language support"
+        ));
+        assert!(!main_text.contains("[error]"), "{main_text}");
+        assert!(!main_text.contains("Starting"), "{main_text}");
+        assert!(lsp.is_language_failed("css") && lsp.is_language_failed("scss"));
+        assert!(lsp.get_client("css").is_none());
+    }
+
+    #[test]
+    fn lsp_builtin_fallback_message_names_what_is_missing() {
+        assert_eq!(
+            lsp_builtin_fallback_message("typescript-language-server", "javascript"),
+            "[info] typescript-language-server isn't installed, so JavaScript and TypeScript \
+             files use RustCode's built-in language support. For full language features, \
+             install it with `npm install -g typescript-language-server typescript`, then \
+             reopen the file."
+        );
+        assert!(
+            lsp_builtin_fallback_message("vscode-json-language-server", "json")
+                .contains("JSON files use RustCode's built-in language support")
+        );
+        assert!(
+            lsp_builtin_fallback_message("vscode-css-language-server", "css")
+                .contains("`npm install -g vscode-langservers-extracted`")
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn language_server_start_failure_is_written_to_output() {
         use rustcode_ext_host::provider::ProviderRegistry;
@@ -14869,6 +15279,36 @@ mod tests {
         assert_eq!(main_name, "RustCode");
         assert!(main_text.contains("RustCode"));
         assert!(main_text.contains("Couldn't start rustcode-test-missing-analyzer"));
+    }
+
+    /// Hand-test note N8: the log shows the program's own reason, and for rust-analyzer
+    /// missing from the rustup toolchain, how to install it.
+    #[test]
+    fn lsp_start_failure_message_shows_the_programs_own_reason() {
+        let old_rustup = "error: Unknown binary 'rust-analyzer' in official toolchain \
+                          'stable-x86_64-pc-windows-msvc'.";
+        assert_eq!(
+            lsp_start_failure_message("rust-analyzer", old_rustup),
+            "[error] Couldn't start rust-analyzer: Unknown binary 'rust-analyzer' in official \
+             toolchain 'stable-x86_64-pc-windows-msvc'. Install it with \
+             `rustup component add rust-analyzer`, then reopen the file."
+        );
+        // Newer rustup already says how to install it: no second hint.
+        let new_rustup = "error: 'rust-analyzer' is not installed for the toolchain 'stable'.\n\
+                          To install, run `rustup component add rust-analyzer`";
+        let message = lsp_start_failure_message("rust-analyzer", new_rustup);
+        assert_eq!(
+            message,
+            "[error] Couldn't start rust-analyzer: 'rust-analyzer' is not installed for the \
+             toolchain 'stable'. To install, run `rustup component add rust-analyzer`."
+        );
+        // A missing program keeps the PATH hint; anything else is shown as the program said it.
+        assert!(lsp_start_failure_message("gopls", "program not found")
+            .ends_with("Install gopls or add it to PATH, then reopen the file."));
+        assert_eq!(
+            lsp_start_failure_message("pyright-langserver", "the program exited with code 3"),
+            "[error] Couldn't start pyright-langserver: the program exited with code 3"
+        );
     }
 
     #[tokio::test]
@@ -15439,8 +15879,8 @@ mod tests {
 
         let mut surface = MockRenderSurface::new(1024.0, 768.0);
         let scene = window.render(&mut surface);
-        assert!(scene.contains_text("EXTENSIONS"));
-        assert!(!scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Extensions"));
+        assert!(!scene.contains_text("Explorer"));
 
         // showInstalledExtensions opens installed section and clears search query + live results
         window.view.extensions_view.search_query = "stale".to_string();
@@ -16529,7 +16969,7 @@ mod tests {
         window.sync_test_manager();
         assert_eq!(window.view.activity_bar.model.items[5].badge, Some(1));
         let test_scene = window.render(&mut surface);
-        assert!(test_scene.contains_text("TESTING"));
+        assert!(test_scene.contains_text("Testing"));
         assert!(test_scene.contains_text("18ms"));
         assert!(test_scene.contains_text("boom"));
 
@@ -16992,6 +17432,10 @@ mod tests {
         assert!(window.view.search_view.results.total_matches >= 2);
 
         window.handle_search_action(&SearchAction::ExecuteReplace);
+        window.handle_notification_action(crate::notifications::NotificationUiAction::SelectAction {
+            id: crate::search::REPLACE_ALL_CONFIRM_ID.to_string(),
+            action_title: crate::search::REPLACE_ALL_CONFIRM_BUTTON.to_string(),
+        });
         assert_eq!(
             std::fs::read_to_string(&file_a).unwrap(),
             "let new_token = 1;\n"

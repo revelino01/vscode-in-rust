@@ -108,7 +108,8 @@ fn test_end_to_end_gpui_presentation_layer() {
     // Re-render scene with Command Palette overlay
     let mut overlay_surface = MockRenderSurface::new(1024.0, 768.0);
     let overlay_scene = window.render(&mut overlay_surface);
-    assert!(overlay_scene.contains_text("> "));
+    // The palette input shows its `>` command prefix (layout no longer places a space run on the same line).
+    assert!(overlay_scene.glyph_runs().iter().any(|g| g.text.starts_with(">")));
 
     // Type query "sidebar" into Command Palette
     for c in "sidebar".chars() {
@@ -265,8 +266,15 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     // Verify squiggly waves rendered in editor
     let editor_theme = window.theme.current();
     let theme_styles = rustcode_platform::render::WorkbenchThemeStyles::from_theme(editor_theme);
-    let has_error_wave = scene.quads().iter().any(|q| q.background == Some(theme_styles.editor_error_foreground));
-    let has_warning_wave = scene.quads().iter().any(|q| q.background == Some(theme_styles.editor_warning_foreground));
+    // Squiggles are wavy stroke paths in the diagnostic colours.
+    let has_wave = |color| {
+        scene.paths().iter().any(|p| {
+            p.color == color
+                && matches!(p.style, rustcode_platform::render::StrokeStyle::Wavy { .. })
+        })
+    };
+    let has_error_wave = has_wave(theme_styles.editor_error_foreground);
+    let has_warning_wave = has_wave(theme_styles.editor_warning_foreground);
     assert!(has_error_wave, "Red squiggly underline must be rendered in editor");
     assert!(has_warning_wave, "Yellow squiggly underline must be rendered in editor");
 
@@ -299,7 +307,7 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     assert_eq!(window.view.layout.active_panel_tab, "problems");
 
     let panel_scene = window.render(&mut surface);
-    assert!(panel_scene.contains_text("PROBLEMS 2"));
+    assert!(panel_scene.contains_text("Problems 2"));
     assert!(panel_scene.contains_text("calc.rs"));
     assert!(!panel_scene.contains_text("src/calc.rs"));
     assert!(panel_scene.contains_text("[Error]"));
@@ -946,9 +954,16 @@ fn test_end_to_end_visual_settings_ui_and_config_sync() {
     );
     assert_eq!(app.config.get::<bool>("editor.formatOnSave"), Some(true));
 
-    // 5. Render modified item -> click Reset -> restores default in app.config
+    // 5. Modified item -> gear menu Reset Setting -> restores default in app.config
+    window
+        .view
+        .editor_area
+        .settings_views
+        .get_mut("rustcode://settings")
+        .unwrap()
+        .open_gear_menu = Some("editor.formatOnSave".to_string());
     let scene_mod = window.render(&mut surface);
-    assert!(scene_mod.contains_text("Reset"));
+    assert!(scene_mod.contains_text("Reset Setting"));
 
     let reset_rect = window
         .view
@@ -960,9 +975,11 @@ fn test_end_to_end_visual_settings_ui_and_config_sync() {
         .read()
         .iter()
         .find_map(|t| match t {
-            SettingsHitTarget::ResetButton { key, rect } if key == "editor.formatOnSave" => {
-                Some(*rect)
-            }
+            SettingsHitTarget::GearMenuItem {
+                key,
+                command: rustcode_workbench::settings_ui::SettingsGearCommand::ResetSetting,
+                rect,
+            } if key == "editor.formatOnSave" => Some(*rect),
             _ => None,
         })
         .unwrap();
@@ -1102,14 +1119,14 @@ async fn test_end_to_end_extensions_marketplace_sidebar_ui() {
 
     // 3. Render -> verifies EXTENSIONS rendered, NOT EXPLORER
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("EXTENSIONS"));
-    assert!(!scene.contains_text("EXPLORER"));
+    assert!(scene.contains_text("Extensions"));
+    assert!(!scene.contains_text("Explorer"));
 
     // Verify "workbench.view.extensions" alias also renders EXTENSIONS, NOT EXPLORER
     window.view.layout.active_sidebar_view = "workbench.view.extensions".to_string();
     let scene_alias = window.render(&mut surface);
-    assert!(scene_alias.contains_text("EXTENSIONS"));
-    assert!(!scene_alias.contains_text("EXPLORER"));
+    assert!(scene_alias.contains_text("Extensions"));
+    assert!(!scene_alias.contains_text("Explorer"));
 
     // 4. Focus search input, type "e2e", press Enter
     let search_rect = window
@@ -1351,7 +1368,7 @@ fn test_end_to_end_extensions_sidebar_in_accessibility_tree() {
         EventResult::Consumed
     );
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("EXTENSIONS"));
+    assert!(scene.contains_text("Extensions"));
 
     let tree = window.accessibility_tree(bounds);
     let sidebar = tree
@@ -1486,7 +1503,8 @@ fn test_end_to_end_interactive_terminal_panel_and_commands() {
         2
     );
 
-    // Switch back to first tab by clicking its tab rect
+    // Switch back to first tab by clicking its row in the terminal tabs list (terminals are
+    // listed once, on the right, like VS Code)
     let _ = window.render(&mut surface);
     let first_tab_rect = window
         .view
@@ -1494,7 +1512,12 @@ fn test_end_to_end_interactive_terminal_panel_and_commands() {
         .click_targets
         .read()
         .iter()
-        .find(|(_, t)| *t == rustcode_workbench::TerminalClickTarget::SelectTab(0))
+        .find(|(_, t)| {
+            matches!(
+                t,
+                rustcode_workbench::TerminalClickTarget::SidebarSelectTerminal { tab_index: 0, .. }
+            )
+        })
         .unwrap()
         .0;
     let tab0_pt = Point::new(

@@ -35,6 +35,7 @@ pub use diff::{
 };
 pub use document::{
     AutoSaveConfig, AutoSaveMode, AutoSaveService, EndOfLine, TextDocument, TextEncoding,
+    UnencodableText,
 };
 pub use find_replace::{
     FindInputState, FindMatch, FindMatchMarker, FindReplaceAction, FindReplaceClickTarget,

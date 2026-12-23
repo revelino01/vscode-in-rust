@@ -567,24 +567,13 @@ impl PieceTable {
         let (line_idx, _) = self.offset_to_position(offset);
         if let Some((line_start, line_end)) = self.get_line_offsets(line_idx) {
             if offset > line_start {
-                let line_text = self.get_range(line_start, line_end);
-                let rel = offset - line_start;
-                let mut prev = 0;
-                for (g_start, _) in line_text.grapheme_indices(true) {
-                    if g_start < rel {
-                        prev = g_start;
-                    } else {
-                        break;
-                    }
-                }
-                return line_start + prev;
+                return self.grapheme_boundary_near(line_start, line_end, offset, false);
             }
         }
         if line_idx > 0 {
             if let Some((prev_start, prev_end)) = self.get_line_offsets(line_idx - 1) {
-                let prev_text = self.get_range(prev_start, prev_end);
-                if let Some((g_start, _)) = prev_text.grapheme_indices(true).next_back() {
-                    return prev_start + g_start;
+                if prev_end > prev_start {
+                    return self.grapheme_boundary_near(prev_start, prev_end, prev_end, false);
                 }
                 return prev_start;
             }
@@ -602,13 +591,10 @@ impl PieceTable {
         let offset = self.floor_char_boundary(offset);
         let (line_idx, _) = self.offset_to_position(offset);
         if let Some((line_start, line_end)) = self.get_line_offsets(line_idx) {
-            let line_text = self.get_range(line_start, line_end);
-            let rel = offset - line_start;
-            for (g_start, g) in line_text.grapheme_indices(true) {
-                let g_end = g_start + g.len();
-                if g_end > rel {
-                    return (line_start + g_end).min(total);
-                }
+            if offset < line_end {
+                return self
+                    .grapheme_boundary_near(line_start, line_end, offset, true)
+                    .min(total);
             }
         }
         self.next_char_boundary(offset)
@@ -623,16 +609,81 @@ impl PieceTable {
         let offset = self.floor_char_boundary(offset);
         let (line_idx, _) = self.offset_to_position(offset);
         if let Some((line_start, line_end)) = self.get_line_offsets(line_idx) {
-            let line_text = self.get_range(line_start, line_end);
-            let rel = offset - line_start;
-            for (g_start, g) in line_text.grapheme_indices(true) {
-                let g_end = g_start + g.len();
-                if rel >= g_start && rel < g_end {
-                    return line_start + g_start;
-                }
+            if offset >= line_start && offset < line_end {
+                // The last boundary before the next character is the start of this cluster.
+                let next_char = self.next_char_boundary(offset).min(line_end);
+                return self.grapheme_boundary_near(line_start, line_end, next_char, false);
             }
         }
         offset
+    }
+
+    /// Smallest char boundary at or after `offset`.
+    fn ceil_char_boundary(&self, offset: usize) -> usize {
+        let floor = self.floor_char_boundary(offset);
+        if floor == offset {
+            offset
+        } else {
+            self.next_char_boundary(offset)
+        }
+    }
+
+    /// The grapheme cluster boundary after (`forward`) or before `offset` within the text
+    /// `[lo, hi)`, segmenting the same way as the whole text would but reading only the text
+    /// around `offset`, so a cursor move in a very long line costs no more than in a short one.
+    fn grapheme_boundary_near(&self, lo: usize, hi: usize, offset: usize, forward: bool) -> usize {
+        use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+        const WINDOW: usize = 1024;
+        let len = hi - lo;
+        let rel = offset.clamp(lo, hi) - lo;
+        let mut cursor = GraphemeCursor::new(rel, len, true);
+        // Doc range `[a, b)` widened to char boundaries, as text relative to `lo`.
+        let load = |a: usize, b: usize| -> (usize, String) {
+            let a = self.floor_char_boundary(lo + a);
+            let b = self.ceil_char_boundary(lo + b).min(hi);
+            (a - lo, self.get_range(a, b))
+        };
+        let (mut chunk_start, mut chunk) = if forward {
+            load(rel, (rel + WINDOW).min(len))
+        } else {
+            load(rel.saturating_sub(WINDOW), rel)
+        };
+        // Pathological inputs (thousands of combining marks) stop after a bounded amount of work
+        // and fall back to the nearest character boundary.
+        for _ in 0..4096 {
+            let step = if forward {
+                cursor.next_boundary(&chunk, chunk_start)
+            } else {
+                cursor.prev_boundary(&chunk, chunk_start)
+            };
+            match step {
+                Ok(Some(b)) => return lo + b,
+                Ok(None) => return if forward { hi } else { lo },
+                Err(GraphemeIncomplete::NextChunk) => {
+                    let next = chunk_start + chunk.len();
+                    if next >= len {
+                        return hi;
+                    }
+                    (chunk_start, chunk) = load(next, (next + WINDOW).min(len));
+                }
+                Err(GraphemeIncomplete::PrevChunk) => {
+                    if chunk_start == 0 {
+                        return lo;
+                    }
+                    (chunk_start, chunk) = load(chunk_start.saturating_sub(WINDOW), chunk_start);
+                }
+                Err(GraphemeIncomplete::PreContext(n)) => {
+                    let (ctx_start, ctx) = load(n.saturating_sub(WINDOW), n);
+                    cursor.provide_context(&ctx, ctx_start);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => break,
+            }
+        }
+        if forward {
+            self.next_char_boundary(offset)
+        } else {
+            self.prev_char_boundary(offset)
+        }
     }
 
     /// Align a start offset so it lies on a UTF-8 char boundary and never splits a `\r\n` pair.
@@ -1468,11 +1519,20 @@ impl PieceTable {
         } else {
             self.nth_lf_doc_offset(cur_line - 1).map_or(0, |lf| lf + 1)
         };
-        let mut line_prefix = self.get_range(line_start, offset);
-        if line_prefix.ends_with('\r') {
-            line_prefix.pop();
+        // Count in place: copying a megabyte-long line for every cursor move is what made
+        // moving in very long lines slow.
+        let mut col = 0usize;
+        let mut last = 0u8;
+        self.visit_piece_bytes_in_range(line_start, offset, |_, bytes| {
+            col += utf16_len_of_utf8(bytes);
+            if let Some(&b) = bytes.last() {
+                last = b;
+            }
+            true
+        });
+        if last == b'\r' {
+            col -= 1;
         }
-        let col = line_prefix.chars().map(|c| c.len_utf16()).sum();
         (cur_line, col)
     }
 
@@ -1484,21 +1544,43 @@ impl PieceTable {
                 if start >= end {
                     return start;
                 }
-                let line_str = self.get_range(start, end);
-                let content_str = if line_str.ends_with("\r\n") {
-                    &line_str[..line_str.len() - 2]
-                } else if line_str.ends_with('\n') {
-                    &line_str[..line_str.len() - 1]
-                } else {
-                    &line_str[..]
-                };
-
-                let rel_offset = utf16_col_to_byte_offset(content_str, col);
-                start + rel_offset
+                let mut content_end = end;
+                if self.get_byte(end - 1) == Some(b'\n') {
+                    content_end -= 1;
+                    if content_end > start && self.get_byte(content_end - 1) == Some(b'\r') {
+                        content_end -= 1;
+                    }
+                }
+                // Walk the bytes in place (see `offset_to_position`).
+                let mut utf16 = 0usize;
+                let mut found = None;
+                self.visit_piece_bytes_in_range(start, content_end, |doc_off, bytes| {
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if b & 0xC0 != 0x80 {
+                            let units = if b >= 0xF0 { 2 } else { 1 };
+                            if utf16 + units > col {
+                                found = Some(doc_off + i);
+                                return false;
+                            }
+                            utf16 += units;
+                        }
+                    }
+                    true
+                });
+                found.unwrap_or(content_end)
             }
             None => self.len(),
         }
     }
+}
+
+/// UTF-16 length of UTF-8 `bytes`: one unit per character, two for characters outside the
+/// Basic Multilingual Plane (4-byte sequences). Counts lead bytes, so it vectorizes well.
+pub fn utf16_len_of_utf8(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .map(|&b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0))
+        .sum()
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8], first: u8) -> Option<usize> {
@@ -1529,10 +1611,17 @@ impl fmt::Display for PieceTable {
 /// Translate a 0-indexed column in UTF-16 code units to a 0-indexed byte offset within a string slice.
 /// If `col` exceeds the UTF-16 length of `s`, `s.len()` is returned.
 pub fn utf16_col_to_byte_offset(s: &str, col: usize) -> usize {
-    let mut utf16_count = 0;
-    let mut byte_offset = 0;
+    // ASCII prefix: one byte per UTF-16 unit.
+    let bytes = s.as_bytes();
+    let head = col.min(bytes.len());
+    let ascii = bytes[..head].iter().position(|&b| b >= 0x80).unwrap_or(head);
+    if ascii == head {
+        return head;
+    }
+    let mut utf16_count = ascii;
+    let mut byte_offset = ascii;
 
-    for ch in s.chars() {
+    for ch in s[ascii..].chars() {
         let ch_utf16_len = ch.len_utf16();
         if utf16_count + ch_utf16_len > col {
             break;
@@ -1553,7 +1642,7 @@ pub fn byte_offset_to_utf16_col(s: &str, byte_offset: usize) -> usize {
     while aligned > 0 && !s.is_char_boundary(aligned) {
         aligned -= 1;
     }
-    s[..aligned].chars().map(|c| c.len_utf16()).sum()
+    utf16_len_of_utf8(&s.as_bytes()[..aligned])
 }
 
 /// Visual monospace cell width of a single extended grapheme cluster.
@@ -1571,20 +1660,49 @@ pub fn str_display_width(s: &str) -> usize {
     s.graphemes(true).map(grapheme_display_width).sum()
 }
 
+/// Number of leading bytes of `bytes` (at most `limit`) that are printable ASCII and each a
+/// grapheme cluster of display width 1 on its own. A printable ASCII byte followed by a
+/// non-ASCII character is left out, as that character may be a combining mark that joins it.
+/// Lets the column conversions below skip grapheme segmentation for the ASCII stretches that
+/// make up most code, so a cursor move in a megabyte-long line stays cheap (hand-test note C3).
+fn simple_ascii_prefix(bytes: &[u8], limit: usize) -> usize {
+    let bytes = &bytes[..bytes.len().min(limit.saturating_add(1))];
+    let n = bytes
+        .iter()
+        .position(|b| !(0x20..0x7f).contains(b))
+        .unwrap_or(bytes.len());
+    let n = if n < bytes.len() && bytes[n] >= 0x80 {
+        n.saturating_sub(1)
+    } else {
+        n
+    };
+    n.min(limit)
+}
+
 /// Convert a UTF-16 column within a line slice to its visual monospace display column.
 pub fn utf16_col_to_display_col(s: &str, utf16_col: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut utf16_acc = 0usize;
     let mut disp_acc = 0usize;
-    for g in s.graphemes(true) {
+    while i < bytes.len() && utf16_acc < utf16_col {
+        let run = simple_ascii_prefix(&bytes[i..], utf16_col - utf16_acc);
+        if run > 0 {
+            i += run;
+            utf16_acc += run;
+            disp_acc += run;
+            continue;
+        }
+        let Some(g) = s[i..].graphemes(true).next() else {
+            break;
+        };
         let g_u16: usize = g.chars().map(|c| c.len_utf16()).sum();
         if utf16_acc + g_u16 > utf16_col {
             break;
         }
         utf16_acc += g_u16;
         disp_acc += grapheme_display_width(g);
-        if utf16_acc == utf16_col {
-            break;
-        }
+        i += g.len();
     }
     disp_acc
 }
@@ -1592,15 +1710,28 @@ pub fn utf16_col_to_display_col(s: &str, utf16_col: usize) -> usize {
 /// Convert a visual monospace display column within a line slice to the nearest
 /// non-exceeding UTF-16 column snapped to a grapheme cluster boundary.
 pub fn display_col_to_utf16_col(s: &str, target_display_col: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut disp_acc = 0usize;
     let mut utf16_acc = 0usize;
-    for g in s.graphemes(true) {
+    while i < bytes.len() {
+        let run = simple_ascii_prefix(&bytes[i..], target_display_col.saturating_sub(disp_acc));
+        if run > 0 {
+            i += run;
+            utf16_acc += run;
+            disp_acc += run;
+            continue;
+        }
+        let Some(g) = s[i..].graphemes(true).next() else {
+            break;
+        };
         let gw = grapheme_display_width(g);
         if disp_acc + gw > target_display_col {
             break;
         }
         disp_acc += gw;
         utf16_acc += g.chars().map(|c| c.len_utf16()).sum::<usize>();
+        i += g.len();
     }
     utf16_acc
 }
@@ -1611,9 +1742,28 @@ pub fn display_x_col_to_utf16_col(s: &str, target_display_x: f32) -> usize {
     if !target_display_x.is_finite() || target_display_x <= 0.0 {
         return 0;
     }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
     let mut disp_acc = 0usize;
     let mut utf16_acc = 0usize;
-    for g in s.graphemes(true) {
+    while i < bytes.len() {
+        // A width-1 cluster is taken while the target lies at or past its midpoint.
+        let past_mid = target_display_x - disp_acc as f32 - 0.5;
+        let limit = if past_mid >= 0.0 {
+            (past_mid.floor() as usize).saturating_add(1)
+        } else {
+            0
+        };
+        let run = simple_ascii_prefix(&bytes[i..], limit);
+        if run > 0 {
+            i += run;
+            utf16_acc += run;
+            disp_acc += run;
+            continue;
+        }
+        let Some(g) = s[i..].graphemes(true).next() else {
+            break;
+        };
         let gw = grapheme_display_width(g);
         let midpoint = disp_acc as f32 + (gw as f32) * 0.5;
         if target_display_x < midpoint {
@@ -1621,6 +1771,7 @@ pub fn display_x_col_to_utf16_col(s: &str, target_display_x: f32) -> usize {
         }
         disp_acc += gw;
         utf16_acc += g.chars().map(|c| c.len_utf16()).sum::<usize>();
+        i += g.len();
     }
     utf16_acc
 }
@@ -2068,5 +2219,131 @@ mod tests {
             assert_eq!(buf, expected);
         }
         assert!(!split.copy_line_content_into(99, &mut buf));
+    }
+
+    /// Grapheme moves read only the text near the cursor (hand-test note C3) but must find
+    /// the same boundaries as segmenting the whole line.
+    #[test]
+    fn grapheme_boundaries_match_whole_line_segmentation() {
+        let long_prefix = "x".repeat(3000);
+        let flags = "\u{1F1EF}\u{1F1F5}".repeat(700); // regional indicator pairs, > 4 KB
+        let samples = [
+            format!("{long_prefix}e\u{301}a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b\r\nnext"),
+            format!("a{flags}z\nend"),
+            format!("{}\u{0915}\u{094D}\u{0937}q\n\n\r\nlast", "y".repeat(1500)),
+            "\u{1F44D}\u{1F3FD}\u{0301}\u{0301}\u{0301}k".to_string(),
+        ];
+        for text in &samples {
+            let mut pt = PieceTable::from_str(text);
+            // Split pieces so windows cross piece boundaries too.
+            pt.insert(1, "");
+            pt.insert(text.len() / 2 - text.len() / 2 % 4, "");
+            let mut boundaries: Vec<usize> = Vec::new();
+            let mut line_start = 0;
+            for line in text.split_inclusive('\n') {
+                boundaries.extend(line.grapheme_indices(true).map(|(i, _)| line_start + i));
+                line_start += line.len();
+            }
+            boundaries.push(text.len());
+            for off in (0..=text.len()).filter(|&o| text.is_char_boundary(o)) {
+                let next = boundaries.iter().copied().find(|&b| b > off).unwrap_or(text.len());
+                let prev = boundaries.iter().copied().rev().find(|&b| b < off).unwrap_or(0);
+                let at = boundaries.iter().copied().rev().find(|&b| b <= off).unwrap_or(0);
+                assert_eq!(pt.next_grapheme_boundary(off), next, "next from {off}");
+                assert_eq!(pt.prev_grapheme_boundary(off), prev, "prev from {off}");
+                if off < text.len() {
+                    assert_eq!(pt.align_to_grapheme_boundary(off), at, "align {off}");
+                }
+            }
+        }
+    }
+
+    /// The ASCII shortcut in the display-column conversions gives the same answers as
+    /// segmenting the whole line (hand-test note C3).
+    #[test]
+    fn display_column_conversions_match_whole_line_segmentation() {
+        fn naive_to_disp(s: &str, col: usize) -> usize {
+            let (mut u, mut d) = (0, 0);
+            for g in s.graphemes(true) {
+                let gu: usize = g.chars().map(char::len_utf16).sum();
+                if u + gu > col {
+                    break;
+                }
+                u += gu;
+                d += grapheme_display_width(g);
+                if u == col {
+                    break;
+                }
+            }
+            d
+        }
+        fn naive_from_disp(s: &str, target: usize) -> usize {
+            let (mut u, mut d) = (0, 0);
+            for g in s.graphemes(true) {
+                let gw = grapheme_display_width(g);
+                if d + gw > target {
+                    break;
+                }
+                d += gw;
+                u += g.chars().map(char::len_utf16).sum::<usize>();
+            }
+            u
+        }
+        fn naive_from_x(s: &str, x: f32) -> usize {
+            let (mut u, mut d) = (0, 0);
+            for g in s.graphemes(true) {
+                let gw = grapheme_display_width(g);
+                if x < d as f32 + gw as f32 * 0.5 {
+                    break;
+                }
+                d += gw;
+                u += g.chars().map(char::len_utf16).sum::<usize>();
+            }
+            u
+        }
+        let samples = [
+            "plain ascii text",
+            "e\u{301}x a\u{308}\u{301}b",
+            "\tab\u{1}\u{7f}c\u{65e5}\u{672c}d",
+            "\u{1F1EF}\u{1F1F5}\u{1F1FA}\u{1F1F8}q\u{1F468}\u{200D}\u{1F469}z",
+            "k\u{0915}\u{094D}\u{0937}m\u{200B}n",
+            "",
+        ];
+        for s in samples {
+            let total_u16: usize = s.chars().map(char::len_utf16).sum();
+            for col in 0..=total_u16 + 2 {
+                let to_disp = utf16_col_to_display_col(s, col);
+                assert_eq!(to_disp, naive_to_disp(s, col), "{s:?} col {col}");
+                let from_disp = display_col_to_utf16_col(s, col);
+                assert_eq!(from_disp, naive_from_disp(s, col), "{s:?} disp {col}");
+            }
+            for tenth in 0..((total_u16 + 3) * 10) {
+                let x = tenth as f32 / 10.0;
+                assert_eq!(display_x_col_to_utf16_col(s, x), naive_from_x(s, x), "{s:?} x {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_columns_convert_in_place() {
+        let text = "ab\u{1F980}c\u{e9}\r\nx\u{65e5}y\n";
+        let pt = PieceTable::from_str(text);
+        assert_eq!(pt.offset_to_position(0), (0, 0));
+        assert_eq!(pt.offset_to_position(2), (0, 2));
+        assert_eq!(pt.offset_to_position(6), (0, 4));
+        assert_eq!(pt.offset_to_position(9), (0, 6));
+        assert_eq!(pt.offset_to_position(10), (0, 6));
+        assert_eq!(pt.offset_to_position(11), (1, 0));
+        assert_eq!(pt.offset_to_position(15), (1, 2));
+        assert_eq!(pt.position_to_offset(0, 3), 2); // inside the surrogate pair
+        assert_eq!(pt.position_to_offset(0, 4), 6);
+        assert_eq!(pt.position_to_offset(0, 99), 9);
+        assert_eq!(pt.position_to_offset(1, 2), 15);
+        assert_eq!(pt.position_to_offset(1, 99), 16);
+        assert_eq!(utf16_col_to_byte_offset("abc", 2), 2);
+        assert_eq!(utf16_col_to_byte_offset("abc", 9), 3);
+        assert_eq!(utf16_col_to_byte_offset("a\u{e9}b", 2), 3);
+        assert_eq!(byte_offset_to_utf16_col("a\u{1F980}b", 5), 3);
+        assert_eq!(utf16_len_of_utf8("a\u{1F980}\u{65e5}".as_bytes()), 4);
     }
 }

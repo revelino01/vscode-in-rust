@@ -1466,6 +1466,23 @@ fn expand_emmet_numbering(input: &str, index: usize) -> String {
     out
 }
 
+/// Attributes Emmet writes without a value when the abbreviation gives none (`input[disabled]`).
+const EMMET_BOOLEAN_ATTRIBUTES: &[&str] = &[
+    "async", "autofocus", "autoplay", "checked", "controls", "default", "defer", "disabled",
+    "hidden", "loop", "multiple", "muted", "novalidate", "open", "readonly", "required",
+    "reversed", "selected",
+];
+
+/// Attributes Emmet adds to a bare tag (`a` gives `<a href="">`), as VS Code does.
+const EMMET_DEFAULT_ATTRIBUTES: &[(&str, &[(&str, &str)])] = &[
+    ("a", &[("href", "")]),
+    ("img", &[("src", ""), ("alt", "")]),
+    ("input", &[("type", "text")]),
+    ("link", &[("rel", "stylesheet"), ("href", "")]),
+    ("form", &[("action", "")]),
+    ("label", &[("for", "")]),
+];
+
 fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &mut String) {
     let count = node.repeat.max(1);
     for r in 1..=count {
@@ -1477,6 +1494,25 @@ fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &
         out.push_str(&indent);
         out.push('<');
         out.push_str(&node.tag);
+        let attr_text = |k: &str, v: &Option<String>| match v {
+            Some(val) => format!(" {}=\"{}\"", k, expand_emmet_numbering(val, num)),
+            None if EMMET_BOOLEAN_ATTRIBUTES.contains(&k.to_ascii_lowercase().as_str()) => {
+                format!(" {k}")
+            }
+            // `a[href]` gives `<a href="">`, as in VS Code.
+            None => format!(" {k}=\"\""),
+        };
+        // Emmet's default attributes for a few tags come first; the abbreviation may set them.
+        let defaults = EMMET_DEFAULT_ATTRIBUTES
+            .iter()
+            .find(|(tag, _)| tag.eq_ignore_ascii_case(&node.tag))
+            .map_or(&[][..], |(_, attrs)| *attrs);
+        for (k, default) in defaults {
+            match node.attrs.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)) {
+                Some((name, v)) => out.push_str(&attr_text(name, v)),
+                None => out.push_str(&format!(" {k}=\"{default}\"")),
+            }
+        }
         if let Some(id) = &node.id {
             out.push_str(&format!(" id=\"{}\"", expand_emmet_numbering(id, num)));
         }
@@ -1489,10 +1525,8 @@ fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &
             out.push_str(&format!(" class=\"{}\"", cls.join(" ")));
         }
         for (k, v) in &node.attrs {
-            if let Some(val) = v {
-                out.push_str(&format!(" {}=\"{}\"", k, expand_emmet_numbering(val, num)));
-            } else {
-                out.push_str(&format!(" {}", k));
+            if !defaults.iter().any(|(d, _)| d.eq_ignore_ascii_case(k)) {
+                out.push_str(&attr_text(k, v));
             }
         }
         out.push('>');
@@ -1635,42 +1669,77 @@ const HTML_TAGS: &[&str] = &[
     "script", "style", "link", "meta", "canvas", "svg", "pre", "code",
 ];
 
+/// Byte index in `before` (the line up to the cursor) where the HTML Emmet abbreviation typed
+/// before the cursor starts: after the last whitespace and after any tag that ends there, so
+/// `<p>ul>li*3` gives `ul>li*3` and `<li><a` gives `a` (right after a `<`).
+pub fn emmet_html_abbreviation_start(before: &str) -> usize {
+    let word_start = before
+        .rfind(char::is_whitespace)
+        .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    let word = &before[word_start..];
+    match word.rfind('<') {
+        Some(lt) => match word[lt..].find('>') {
+            Some(gt) => word_start + lt + gt + 1,
+            None => word_start + lt + 1,
+        },
+        None => word_start,
+    }
+}
+
 fn html_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let prefix_chars = (position.character as usize).min(line.len());
     let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
 
-    // Check Emmet abbreviation token right before cursor
-    let token = before
-        .rsplit(|c: char| c.is_whitespace() || c == '<')
-        .next()
-        .unwrap_or("");
-    if !before.ends_with('<') && !token.is_empty() {
-        if let Some(expanded) = expand_emmet_html(token) {
-            let mut emmet_item = LspCompletionItem::new(token)
-                .with_kind(CompletionItemKind::Snippet)
-                .with_detail("Emmet Abbreviation")
-                .with_doc(format!("```html\n{}\n```", expanded))
-                .with_insert_text(expanded);
-            emmet_item.sort_text = Some(format!("0_{}", token));
-            items.push(emmet_item);
+    // The Emmet abbreviation (or tag name after `<`) typed right before the cursor.
+    let token_start = emmet_html_abbreviation_start(before);
+    let token = &before[token_start..];
+    let lead = &before[..token_start];
+
+    if lead.ends_with('<') {
+        // `<di|`: tag names, completing the tag the `<` started (as VS Code's HTML support).
+        for &tag in HTML_TAGS {
+            let insert = if HTML_VOID_ELEMENTS.contains(&tag) {
+                format!("{tag}>")
+            } else {
+                format!("{tag}>$0</{tag}>")
+            };
+            let mut item = LspCompletionItem::new(tag)
+                .with_kind(CompletionItemKind::Property)
+                .with_detail("HTML element")
+                .with_insert_text(insert);
+            item.insert_text_format = Some(InsertTextFormat::Snippet);
+            items.push(item);
         }
+        return items;
     }
 
-    // Standard HTML tags
-    for &tag in HTML_TAGS {
-        let insert = if HTML_VOID_ELEMENTS.contains(&tag) {
-            format!("<{}>", tag)
-        } else {
-            format!("<{}>$0</{}>", tag, tag)
-        };
-        let mut item = LspCompletionItem::new(tag)
-            .with_kind(CompletionItemKind::Property)
-            .with_detail("HTML element")
-            .with_insert_text(insert);
-        item.insert_text_format = Some(InsertTextFormat::Snippet);
-        items.push(item);
+    // Outside a tag, VS Code offers the Emmet expansion of the whole abbreviation, never tag
+    // names matched against a fragment of it (`h3` for the `3` of `ul>li*3`).
+    let inside_tag = matches!(
+        (lead.rfind('<'), lead.rfind('>')),
+        (Some(open), close) if close.is_none_or(|c| c < open)
+    );
+    if token.is_empty() || inside_tag {
+        return items;
+    }
+    if let Some(expanded) = expand_emmet_html(token) {
+        // The editor gives later lines of an inserted completion the line's indentation.
+        let start = LspPosition::new(position.line, lead.encode_utf16().count() as u32);
+        let end = LspPosition::new(position.line, before.encode_utf16().count() as u32);
+        let mut emmet_item = LspCompletionItem::new(token)
+            .with_kind(CompletionItemKind::Snippet)
+            .with_detail("Emmet Abbreviation")
+            .with_doc(format!("```html\n{}\n```", expanded))
+            .with_insert_text(expanded.clone());
+        emmet_item.filter_text = Some(token.to_string());
+        emmet_item.sort_text = Some(format!("0_{}", token));
+        emmet_item.text_edit = Some(LspTextEdit {
+            range: LspRange::new(start, end),
+            new_text: expanded,
+        });
+        items.push(emmet_item);
     }
 
     items
@@ -1929,17 +1998,425 @@ const CSS_PROPERTIES: &[&str] = &[
     "transition",
     "transform",
     "cursor",
+    "align-content",
+    "align-self",
+    "animation",
+    "background",
+    "bottom",
+    "box-sizing",
+    "clear",
+    "content",
+    "flex-wrap",
+    "float",
+    "font-style",
+    "grid-template-rows",
+    "left",
+    "letter-spacing",
+    "list-style-type",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "object-fit",
+    "outline",
+    "overflow-x",
+    "overflow-y",
+    "pointer-events",
+    "right",
+    "text-decoration",
+    "text-transform",
+    "top",
+    "user-select",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "word-break",
 ];
+
+/// Values VS Code's CSS support lists for common properties (keywords only; every property
+/// also takes the CSS-wide keywords).
+const CSS_PROPERTY_VALUES: &[(&str, &[&str])] = &[
+    (
+        "display",
+        &[
+            "block",
+            "contents",
+            "flex",
+            "flow",
+            "flow-root",
+            "grid",
+            "inline",
+            "inline-block",
+            "inline-flex",
+            "inline-grid",
+            "inline-table",
+            "list-item",
+            "none",
+            "run-in",
+            "table",
+            "table-caption",
+            "table-cell",
+            "table-column",
+            "table-column-group",
+            "table-footer-group",
+            "table-header-group",
+            "table-row",
+            "table-row-group",
+        ],
+    ),
+    (
+        "position",
+        &["absolute", "fixed", "relative", "static", "sticky"],
+    ),
+    (
+        "float",
+        &["inline-end", "inline-start", "left", "none", "right"],
+    ),
+    ("clear", &["both", "left", "none", "right"]),
+    ("visibility", &["collapse", "hidden", "visible"]),
+    ("overflow", &["auto", "clip", "hidden", "scroll", "visible"]),
+    (
+        "overflow-x",
+        &["auto", "clip", "hidden", "scroll", "visible"],
+    ),
+    (
+        "overflow-y",
+        &["auto", "clip", "hidden", "scroll", "visible"],
+    ),
+    ("box-sizing", &["border-box", "content-box"]),
+    (
+        "flex-direction",
+        &["column", "column-reverse", "row", "row-reverse"],
+    ),
+    ("flex-wrap", &["nowrap", "wrap", "wrap-reverse"]),
+    (
+        "justify-content",
+        &[
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "left",
+            "normal",
+            "right",
+            "space-around",
+            "space-between",
+            "space-evenly",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-items",
+        &[
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-content",
+        &[
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "space-around",
+            "space-between",
+            "space-evenly",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "align-self",
+        &[
+            "auto",
+            "baseline",
+            "center",
+            "end",
+            "flex-end",
+            "flex-start",
+            "normal",
+            "start",
+            "stretch",
+        ],
+    ),
+    (
+        "text-align",
+        &[
+            "center",
+            "end",
+            "justify",
+            "left",
+            "match-parent",
+            "right",
+            "start",
+        ],
+    ),
+    (
+        "text-decoration",
+        &[
+            "dashed",
+            "dotted",
+            "double",
+            "line-through",
+            "none",
+            "overline",
+            "solid",
+            "underline",
+            "wavy",
+        ],
+    ),
+    (
+        "text-transform",
+        &["capitalize", "full-width", "lowercase", "none", "uppercase"],
+    ),
+    (
+        "font-weight",
+        &[
+            "100", "200", "300", "400", "500", "600", "700", "800", "900", "bold", "bolder",
+            "lighter", "normal",
+        ],
+    ),
+    ("font-style", &["italic", "normal", "oblique"]),
+    (
+        "font-family",
+        &[
+            "cursive",
+            "fantasy",
+            "monospace",
+            "sans-serif",
+            "serif",
+            "system-ui",
+        ],
+    ),
+    (
+        "white-space",
+        &[
+            "break-spaces",
+            "normal",
+            "nowrap",
+            "pre",
+            "pre-line",
+            "pre-wrap",
+        ],
+    ),
+    (
+        "word-break",
+        &["break-all", "break-word", "keep-all", "normal"],
+    ),
+    (
+        "vertical-align",
+        &[
+            "baseline",
+            "bottom",
+            "middle",
+            "sub",
+            "super",
+            "text-bottom",
+            "text-top",
+            "top",
+        ],
+    ),
+    (
+        "cursor",
+        &[
+            "auto",
+            "crosshair",
+            "default",
+            "grab",
+            "grabbing",
+            "help",
+            "move",
+            "not-allowed",
+            "pointer",
+            "progress",
+            "text",
+            "wait",
+            "zoom-in",
+            "zoom-out",
+        ],
+    ),
+    ("pointer-events", &["all", "auto", "none"]),
+    ("user-select", &["all", "auto", "none", "text"]),
+    (
+        "object-fit",
+        &["contain", "cover", "fill", "none", "scale-down"],
+    ),
+    (
+        "list-style-type",
+        &[
+            "circle",
+            "decimal",
+            "disc",
+            "lower-alpha",
+            "lower-roman",
+            "none",
+            "square",
+            "upper-alpha",
+            "upper-roman",
+        ],
+    ),
+    (
+        "border",
+        &[
+            "dashed", "dotted", "double", "groove", "hidden", "inset", "none", "outset", "ridge",
+            "solid",
+        ],
+    ),
+    (
+        "outline",
+        &[
+            "auto", "dashed", "dotted", "double", "groove", "inset", "none", "outset", "ridge",
+            "solid",
+        ],
+    ),
+    (
+        "width",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "height",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "min-width",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "min-height",
+        &["auto", "fit-content", "max-content", "min-content"],
+    ),
+    (
+        "max-width",
+        &["fit-content", "max-content", "min-content", "none"],
+    ),
+    (
+        "max-height",
+        &["fit-content", "max-content", "min-content", "none"],
+    ),
+    ("margin", &["auto"]),
+    ("color", &["currentcolor", "transparent"]),
+    ("background-color", &["currentcolor", "transparent"]),
+    ("background", &["none", "transparent"]),
+    ("z-index", &["auto"]),
+    ("box-shadow", &["inset", "none"]),
+    ("transform", &["none"]),
+    (
+        "transition",
+        &[
+            "all",
+            "ease",
+            "ease-in",
+            "ease-in-out",
+            "ease-out",
+            "linear",
+            "none",
+        ],
+    ),
+    (
+        "content",
+        &[
+            "close-quote",
+            "no-close-quote",
+            "no-open-quote",
+            "none",
+            "normal",
+            "open-quote",
+        ],
+    ),
+    ("gap", &["normal"]),
+    ("line-height", &["normal"]),
+    ("letter-spacing", &["normal"]),
+];
+
+/// CSS-wide keywords every property takes.
+const CSS_WIDE_KEYWORDS: &[&str] = &["inherit", "initial", "revert", "revert-layer", "unset"];
+
+/// Brace depth at the end of `text`, ignoring braces in comments and strings: above zero
+/// means inside a declaration block.
+fn css_brace_depth(text: &str) -> usize {
+    let mut depth = 0usize;
+    let mut chars = text.chars().peekable();
+    let mut in_str: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_str {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_str = Some(c),
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
 
 fn css_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
     let mut items = Vec::new();
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let prefix_chars = (position.character as usize).min(line.len());
-    let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
+    let cut = line.floor_char_boundary_compat(prefix_chars);
+    let before = &line[..cut];
+    let after = &line[cut..];
     let token = before
         .rsplit(|c: char| c.is_whitespace() || matches!(c, '{' | ';'))
         .next()
         .unwrap_or("");
+
+    // `display: |` or `display: fl|` inside a rule: the property's values, as VS Code lists them.
+    let text_before: String = text
+        .lines()
+        .take(position.line as usize)
+        .chain(std::iter::once(before))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let declaration = before.rsplit(['{', ';']).next().unwrap_or(before);
+    if let Some((property, _value)) = declaration.split_once(':') {
+        let property = property.trim().to_ascii_lowercase();
+        let is_property_name = !property.is_empty()
+            && property
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if is_property_name && css_brace_depth(&text_before) > 0 {
+            let values = CSS_PROPERTY_VALUES
+                .iter()
+                .find(|(p, _)| *p == property)
+                .map_or(&[][..], |(_, values)| *values);
+            for &value in values.iter().chain(CSS_WIDE_KEYWORDS) {
+                items.push(
+                    LspCompletionItem::new(value)
+                        .with_kind(CompletionItemKind::Value)
+                        .with_detail(format!("{property} value")),
+                );
+            }
+            return items;
+        }
+    }
 
     if let Some(expanded) = expand_emmet_css(token) {
         let mut emmet_item = LspCompletionItem::new(token)
@@ -1951,13 +2428,27 @@ fn css_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> 
         items.push(emmet_item);
     }
 
+    // Like VS Code, choosing a property writes `name: |;` and opens its values at once; when a
+    // `:` already follows, only the name is replaced.
+    let has_colon = after.trim_start().starts_with(':');
+    let has_semicolon = after.trim_start().starts_with(';');
     for &prop in CSS_PROPERTIES {
-        items.push(
-            LspCompletionItem::new(prop)
-                .with_kind(CompletionItemKind::Property)
-                .with_detail("CSS property")
-                .with_insert_text(format!("{}: ", prop)),
-        );
+        let mut item = LspCompletionItem::new(prop)
+            .with_kind(CompletionItemKind::Property)
+            .with_detail("CSS property");
+        if has_colon {
+            item.insert_text = Some(prop.to_string());
+        } else {
+            let semicolon = if has_semicolon { "" } else { ";" };
+            item.insert_text = Some(format!("{prop}: $0{semicolon}"));
+            item.insert_text_format = Some(InsertTextFormat::Snippet);
+            item.command = Some(LspCommand {
+                title: "Suggest".to_string(),
+                command: "editor.action.triggerSuggest".to_string(),
+                arguments: None,
+            });
+        }
+        items.push(item);
     }
     items
 }
@@ -2492,90 +2983,312 @@ const JS_GLOBAL_MEMBERS: &[(&str, &[&str])] = &[
     ("window", &["addEventListener", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "location", "localStorage", "fetch", "innerWidth", "innerHeight"]),
 ];
 
-/// The identifier before `.` when the cursor is completing a member (`obj.` or `obj.pa`).
-fn js_member_access_object(line_before: &str) -> Option<&str> {
-    let trimmed = line_before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
-    let before_dot = trimmed.strip_suffix('.')?;
-    let start = before_dot
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .map_or(0, |i| i + 1);
-    let name = &before_dot[start..];
-    // `a.b.` and calls like `f().` aren't resolved here.
-    if name.is_empty() || before_dot[..start].ends_with('.') {
-        return Some("");
-    }
-    Some(name)
+/// Members of every array value (`Array.prototype`), as TypeScript lists them.
+const JS_ARRAY_MEMBERS: &[&str] = &[
+    "at",
+    "concat",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "length",
+    "map",
+    "pop",
+    "push",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "toLocaleString",
+    "toString",
+    "unshift",
+    "values",
+];
+
+/// Members of every string value (`String.prototype`), as TypeScript lists them.
+const JS_STRING_MEMBERS: &[&str] = &[
+    "at",
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "concat",
+    "endsWith",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "length",
+    "localeCompare",
+    "match",
+    "matchAll",
+    "normalize",
+    "padEnd",
+    "padStart",
+    "repeat",
+    "replace",
+    "replaceAll",
+    "search",
+    "slice",
+    "split",
+    "startsWith",
+    "substring",
+    "toLocaleLowerCase",
+    "toLocaleUpperCase",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "valueOf",
+];
+
+/// What stands before the `.` of a member access being completed.
+#[derive(Debug, PartialEq)]
+enum JsReceiver<'a> {
+    /// A plain identifier: `obj.`
+    Name(&'a str),
+    /// An array literal: `[1, 2].`
+    ArrayLiteral,
+    /// A string or template literal: `"a".`
+    StringLiteral,
+    /// Anything not resolved here (`a.b.`, `f().`, `1.`).
+    Unknown,
 }
 
-/// Top-level keys of `const|let|var name = { ... }` in `text`, in source order.
-fn js_object_literal_keys(text: &str, name: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    for kw in ["const ", "let ", "var "] {
-        let needle = format!("{kw}{name}");
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(&needle) {
-            let at = from + rel + needle.len();
-            from = at;
-            let rest = text[at..].trim_start();
-            let Some(rest) = rest.strip_prefix('=') else {
-                continue;
-            };
-            let Some(body) = rest.trim_start().strip_prefix('{') else {
-                continue;
-            };
-            let mut depth = 1usize;
-            let mut token = String::new();
-            let mut in_str: Option<char> = None;
-            let mut in_value = false;
-            for c in body.chars() {
-                if let Some(q) = in_str {
-                    if c == q {
-                        in_str = None;
-                    } else if depth == 1 {
-                        token.push(c);
-                    }
-                    continue;
-                }
-                match c {
-                    '"' | '\'' | '`' => in_str = Some(c),
-                    '{' | '[' | '(' => depth += 1,
-                    '}' | ']' | ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    ':' if depth == 1 && !in_value => {
-                        let key = token.trim().to_string();
-                        if !key.is_empty() && !keys.contains(&key) {
-                            keys.push(key);
-                        }
-                        token.clear();
-                        in_value = true;
-                    }
-                    ',' if depth == 1 => {
-                        // Shorthand `{ a, b }`.
-                        let key = token.trim().to_string();
-                        let was_value = std::mem::take(&mut in_value);
-                        if !was_value
-                            && !key.is_empty()
-                            && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                            && !keys.contains(&key)
-                        {
-                            keys.push(key);
-                        }
-                        token.clear();
-                    }
-                    _ if depth == 1 => token.push(c),
-                    _ => {}
+/// The type of a value, read from how it is written.
+#[derive(Debug, PartialEq)]
+enum JsValueShape {
+    /// An object literal, with its top-level keys in source order.
+    Object(Vec<String>),
+    Array,
+    String,
+}
+
+fn is_js_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The receiver of the member access the cursor is completing (`obj.` or `obj.pa`), or `None`
+/// when the cursor isn't after a `.`.
+fn js_member_receiver(line_before: &str) -> Option<JsReceiver<'_>> {
+    let trimmed = line_before.trim_end_matches(is_js_ident_char);
+    let before_dot = trimmed.strip_suffix('.')?;
+    let before_dot_trim = before_dot.trim_end();
+    match before_dot_trim.chars().last() {
+        Some(']') => {
+            // `[...]` is an array literal unless it indexes something (`a[0].`, `f()[0].`).
+            let open = matching_open_bracket(before_dot_trim)?;
+            let lead = before_dot_trim[..open].trim_end();
+            let indexes = lead.chars().last().is_some_and(|c| {
+                is_js_ident_char(c) || matches!(c, ')' | ']' | '}' | '"' | '\'' | '`')
+            });
+            let keyword_before = lead
+                .rsplit(|c: char| !is_js_ident_char(c))
+                .next()
+                .is_some_and(|w| {
+                    matches!(
+                        w,
+                        "return" | "typeof" | "in" | "of" | "case" | "yield" | "await"
+                    )
+                });
+            return Some(if indexes && !keyword_before {
+                JsReceiver::Unknown
+            } else {
+                JsReceiver::ArrayLiteral
+            });
+        }
+        Some('"' | '\'' | '`') => return Some(JsReceiver::StringLiteral),
+        _ => {}
+    }
+    let start = before_dot
+        .rfind(|c: char| !is_js_ident_char(c))
+        .map_or(0, |i| i + 1);
+    let name = &before_dot[start..];
+    // `a.b.`, calls like `f().` and numbers like `1.` aren't resolved here.
+    if name.is_empty()
+        || before_dot[..start].ends_with('.')
+        || name.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return Some(JsReceiver::Unknown);
+    }
+    Some(JsReceiver::Name(name))
+}
+
+/// Byte index of the `[` that the `]` ending `s` closes, skipping nested brackets and strings.
+fn matching_open_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str: Option<char> = None;
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = chars.len();
+    while i > 0 {
+        i -= 1;
+        let (at, c) = chars[i];
+        if let Some(q) = in_str {
+            let escaped = i > 0 && chars[i - 1].1 == '\\';
+            if c == q && !escaped {
+                in_str = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => in_str = Some(c),
+            ']' | ')' | '}' => depth += 1,
+            '[' | '(' | '{' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return (c == '[').then_some(at);
                 }
             }
-            if !keys.is_empty() {
-                return keys;
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The shape of the value that `init` (the text after `=`) starts with: only the outer value
+/// counts, so `{ three: [1, 2] }` is an object and `[{ a: 1 }]` is an array.
+fn js_value_shape(init: &str) -> Option<JsValueShape> {
+    let init = init.trim_start();
+    match init.chars().next()? {
+        '{' => {
+            let keys = js_object_literal_body_keys(&init[1..]);
+            Some(JsValueShape::Object(keys))
+        }
+        '[' => Some(JsValueShape::Array),
+        '"' | '\'' | '`' => Some(JsValueShape::String),
+        _ => None,
+    }
+}
+
+/// Top-level keys of an object literal, given the text after its `{`, in source order.
+fn js_object_literal_body_keys(body: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut depth = 1usize;
+    let mut token = String::new();
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    let mut in_value = false;
+    let push_key = |keys: &mut Vec<String>, key: &str| {
+        let key = key.trim();
+        if !key.is_empty() && !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    };
+    for c in body.chars() {
+        if let Some(q) = in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+                continue;
+            } else if c == q {
+                in_str = None;
+                continue;
+            }
+            if depth == 1 && !in_value {
+                token.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => in_str = Some(c),
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            ':' if depth == 1 && !in_value => {
+                push_key(&mut keys, &token);
+                token.clear();
+                in_value = true;
+            }
+            ',' if depth == 1 => {
+                // Shorthand `{ a, b }`.
+                let was_value = std::mem::take(&mut in_value);
+                let key = token.trim();
+                if !was_value && key.chars().all(is_js_ident_char) {
+                    push_key(&mut keys, key);
+                }
+                token.clear();
+            }
+            _ if depth == 1 && !in_value => token.push(c),
+            _ => {}
+        }
+    }
+    // A last shorthand entry without a trailing comma: `{ a, b }`.
+    let key = token.trim();
+    if !in_value && !key.is_empty() && key.chars().all(is_js_ident_char) {
+        push_key(&mut keys, key);
+    }
+    keys
+}
+
+/// The shape of the value bound by `const|let|var name = ...` in `text` (the last such
+/// declaration wins, as the nearest one before the cursor usually does).
+fn js_declared_value_shape(text: &str, name: &str) -> Option<JsValueShape> {
+    let mut found = None;
+    for kw in ["const", "let", "var"] {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(kw) {
+            let kw_at = from + rel;
+            from = kw_at + kw.len();
+            let starts_word = text[..kw_at]
+                .chars()
+                .last()
+                .is_none_or(|c| !is_js_ident_char(c));
+            if !starts_word {
+                continue;
+            }
+            let rest = &text[kw_at + kw.len()..];
+            let after_kw = rest.trim_start();
+            if after_kw.len() == rest.len() {
+                continue; // `constant`, not `const `
+            }
+            let Some(after_name) = after_kw.strip_prefix(name) else {
+                continue;
+            };
+            if after_name.chars().next().is_some_and(is_js_ident_char) {
+                continue; // `const objective` is not `obj`
+            }
+            let mut after_name = after_name.trim_start();
+            if let Some(typed) = after_name.strip_prefix(':') {
+                // `const obj: Shape = ...`: skip the type annotation.
+                after_name = typed.find('=').map_or("", |i| &typed[i..]);
+            }
+            let Some(init) = after_name.strip_prefix('=') else {
+                continue;
+            };
+            if init.starts_with(['=', '>']) {
+                continue;
+            }
+            if let Some(shape) = js_value_shape(init) {
+                found = Some((kw_at, shape));
             }
         }
     }
-    keys
+    found
+        .into_iter()
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, shape)| shape)
 }
 
 fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
@@ -2586,20 +3299,52 @@ fn js_ts_completions(text: &str, position: LspPosition, is_ts: bool) -> Vec<LspC
     // L1: wrong suggestions are worse than none).
     let line = text.lines().nth(position.line as usize).unwrap_or("");
     let cut = line.floor_char_boundary_compat((position.character as usize).min(line.len()));
-    if let Some(object) = js_member_access_object(&line[..cut]) {
-        if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| *g == object) {
-            for &m in *members {
-                let kind = if m.chars().next().is_some_and(char::is_uppercase) {
-                    CompletionItemKind::Constant
+    if let Some(receiver) = js_member_receiver(&line[..cut]) {
+        // Only the text before the cursor declares what the receiver is.
+        let before: String = text
+            .lines()
+            .take(position.line as usize)
+            .chain(std::iter::once(&line[..cut]))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shape = match receiver {
+            JsReceiver::ArrayLiteral => Some(JsValueShape::Array),
+            JsReceiver::StringLiteral => Some(JsValueShape::String),
+            JsReceiver::Unknown => None,
+            JsReceiver::Name(name) => js_declared_value_shape(&before, name),
+        };
+        if let (None, JsReceiver::Name(name)) = (&shape, &receiver) {
+            if let Some((_, members)) = JS_GLOBAL_MEMBERS.iter().find(|(g, _)| g == name) {
+                for &m in *members {
+                    let kind = if m.chars().next().is_some_and(char::is_uppercase) {
+                        CompletionItemKind::Constant
+                    } else {
+                        CompletionItemKind::Method
+                    };
+                    items.push(LspCompletionItem::new(m).with_kind(kind));
+                }
+                return items;
+            }
+        }
+        let methods = |members: &[&str], items: &mut Vec<LspCompletionItem>| {
+            for &m in members {
+                let kind = if m == "length" {
+                    CompletionItemKind::Property
                 } else {
                     CompletionItemKind::Method
                 };
                 items.push(LspCompletionItem::new(m).with_kind(kind));
             }
-        } else if !object.is_empty() {
-            for key in js_object_literal_keys(text, object) {
-                items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+        };
+        match shape {
+            Some(JsValueShape::Object(keys)) => {
+                for key in keys {
+                    items.push(LspCompletionItem::new(key).with_kind(CompletionItemKind::Property));
+                }
             }
+            Some(JsValueShape::Array) => methods(JS_ARRAY_MEMBERS, &mut items),
+            Some(JsValueShape::String) => methods(JS_STRING_MEMBERS, &mut items),
+            None => {}
         }
         return items;
     }
@@ -2932,5 +3677,145 @@ mod js_completion_tests {
         assert!(labels("a.b.", 0, 4).is_empty());
         // Outside member access, globals and local symbols are still offered.
         assert!(labels("function add() {}\nad", 1, 2).contains(&"add".to_string()));
+    }
+
+    /// Hand-test note N3: only the outer value decides the members, whatever it nests.
+    #[test]
+    fn js_member_completion_uses_the_outer_value_type() {
+        let src = "const obj = {one:1,two:2,three:[1,2,3]};\nobj.";
+        assert_eq!(labels(src, 1, 4), vec!["one", "two", "three"]);
+        let nested = "const o = { a: [1, [2]], b: { c: [3] }, 'd': \"x]}\", e };\no.";
+        assert_eq!(labels(nested, 1, 2), vec!["a", "b", "d", "e"]);
+
+        let arr = labels("const list = [{ a: 1 }, { b: 2 }];\nlist.", 1, 5);
+        assert!(arr.contains(&"filter".to_string()) && arr.contains(&"length".to_string()));
+        assert!(!arr.contains(&"a".to_string()));
+        assert!(labels("[1, [2, 3]].", 0, 12).contains(&"map".to_string()));
+
+        let text = labels("let s = 'it\\'s';\ns.", 1, 2);
+        assert!(text.contains(&"toUpperCase".to_string()));
+        assert!(!text.contains(&"push".to_string()));
+        assert!(labels("\"abc\".", 0, 6).contains(&"split".to_string()));
+
+        // `const objective` doesn't declare `obj`; the nearest declaration before the cursor wins.
+        let shadow = "const objective = [1];\nlet obj = { k: 1 };\nobj.";
+        assert_eq!(labels(shadow, 2, 4), vec!["k"]);
+        let typed = "const obj: Record<string, number> = { x: 1 };\nobj.";
+        assert_eq!(labels(typed, 1, 4), vec!["x"]);
+        // Indexing, calls and numbers aren't guessed.
+        assert!(labels("const a = [[1]];\na[0].", 1, 5).is_empty());
+        assert!(labels("f().", 0, 4).is_empty());
+        assert!(labels("1.", 0, 2).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod emmet_html_tests {
+    use super::*;
+
+    fn html(text: &str, ch: u32) -> Vec<LspCompletionItem> {
+        html_completions(text, LspPosition::new(0, ch))
+    }
+
+    /// Hand-test note E5: the Emmet entry covers the whole abbreviation, and no tag name is
+    /// matched against a fragment of it.
+    #[test]
+    fn emmet_suggestion_covers_the_whole_abbreviation() {
+        let items = html("ul>li*3", 7);
+        assert_eq!(items.len(), 1, "only the Emmet entry");
+        let edit = items[0].text_edit.as_ref().unwrap();
+        assert_eq!(items[0].label, "ul>li*3");
+        assert_eq!((edit.range.start.character, edit.range.end.character), (0, 7));
+        assert_eq!(edit.new_text.matches("<li></li>").count(), 3);
+
+        // After a closed tag, the abbreviation starts after its `>`.
+        let items = html("  <p>ul>li*2", 12);
+        assert_eq!(items[0].label, "ul>li*2");
+        let edit = items[0].text_edit.as_ref().unwrap();
+        assert_eq!(edit.range.start.character, 5);
+
+        // Right after `<`, tag names complete the tag; inside a tag, nothing is offered.
+        let items = html("<di", 3);
+        let div = items.iter().find(|i| i.label == "div").unwrap();
+        assert_eq!(div.insert_text.as_deref(), Some("div>$0</div>"));
+        assert!(items.iter().all(|i| i.detail.as_deref() != Some("Emmet Abbreviation")));
+        assert!(html("<div cl", 7).is_empty());
+    }
+
+    #[test]
+    fn emmet_expands_attributes_like_vs_code() {
+        let e = |a: &str| expand_emmet_html(a).unwrap();
+        assert_eq!(e("div.box"), "<div class=\"box\"></div>");
+        assert_eq!(e("p#x"), "<p id=\"x\"></p>");
+        assert_eq!(e("a[href]"), "<a href=\"\"></a>");
+        assert_eq!(e("a"), "<a href=\"\"></a>");
+        assert_eq!(
+            e("a.btn[target=_blank]"),
+            "<a href=\"\" class=\"btn\" target=\"_blank\"></a>"
+        );
+        assert_eq!(e("img"), "<img src=\"\" alt=\"\">");
+        assert_eq!(e("input[disabled]"), "<input type=\"text\" disabled>");
+        assert_eq!(
+            e("ul>li.item$*2"),
+            "<ul>\n  <li class=\"item1\"></li>\n  <li class=\"item2\"></li>\n</ul>"
+        );
+        assert_eq!(emmet_html_abbreviation_start("<li><a"), 5);
+        assert_eq!(emmet_html_abbreviation_start("  <p>ul>li"), 5);
+        assert_eq!(emmet_html_abbreviation_start("x ul>li*3"), 2);
+    }
+}
+
+#[cfg(test)]
+mod css_completion_tests {
+    use super::*;
+
+    fn css(text: &str) -> Vec<LspCompletionItem> {
+        let line = text.lines().count().saturating_sub(1) as u32;
+        let ch = text.lines().last().map_or(0, str::len) as u32;
+        css_completions(text, LspPosition::new(line, ch))
+    }
+
+    fn labels(items: &[LspCompletionItem]) -> Vec<&str> {
+        items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    /// Hand-test note L1: a property is written as `name: |;` and asks for its values at once.
+    #[test]
+    fn css_property_completion_writes_colon_and_reopens_the_list() {
+        let items = css("a {\n  disp");
+        let display = items.iter().find(|i| i.label == "display").unwrap();
+        assert_eq!(display.insert_text.as_deref(), Some("display: $0;"));
+        assert_eq!(display.insert_text_format, Some(InsertTextFormat::Snippet));
+        assert_eq!(
+            display.command.as_ref().map(|c| c.command.as_str()),
+            Some("editor.action.triggerSuggest")
+        );
+        // Renaming a property that already has a `:` keeps the rest of the declaration.
+        let items = css_completions("a { col: red; }", LspPosition::new(0, 7));
+        let color = items.iter().find(|i| i.label == "color").unwrap();
+        assert_eq!(color.insert_text.as_deref(), Some("color"));
+        assert!(color.command.is_none());
+    }
+
+    #[test]
+    fn css_values_follow_the_property_being_written() {
+        let values = css("a {\n  display: ");
+        let names = labels(&values);
+        for v in ["block", "flex", "grid", "inline", "none", "inherit"] {
+            assert!(names.contains(&v), "{v} in {names:?}");
+        }
+        assert!(!names.contains(&"display"), "no property names after `:`");
+        assert!(values
+            .iter()
+            .all(|i| i.kind == Some(CompletionItemKind::Value)));
+        assert!(labels(&css("a { color: red; position: ab")).contains(&"absolute"));
+        assert!(labels(&css("/* { */ a {\n  cursor:")).contains(&"pointer"));
+        // An unknown property still takes the CSS-wide keywords.
+        assert_eq!(
+            labels(&css("a { foo-bar: ")),
+            vec!["inherit", "initial", "revert", "revert-layer", "unset"]
+        );
+        // `a:hover` in a selector is not a declaration.
+        assert!(!labels(&css("a:ho")).contains(&"inherit"));
     }
 }

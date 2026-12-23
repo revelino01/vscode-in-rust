@@ -221,6 +221,10 @@ pub fn bounded_utf16_col_x(font: &FontMetrics, line: &str, col: usize, tab_size:
     }
 }
 
+/// Furthest the view scrolls sideways, in character widths: far enough for a line of a few
+/// megabytes, near enough that `f32` pixel positions stay exact to a pixel.
+const MAX_SCROLL_LEFT_COLS: f32 = 2_000_000.0;
+
 /// Default VS Code `editor.maxTokenizationLineLength` (lines longer than this skip syntax tokenization).
 pub const DEFAULT_MAX_TOKENIZATION_LINE_LENGTH: usize = 20_000;
 /// VS Code / Monaco large-file optimization byte threshold (20 MiB).
@@ -461,6 +465,9 @@ struct CursorUndoSnapshot {
     post_eol: Option<EndOfLine>,
 }
 
+/// How long scrollbar sliders take to fade out after the pointer leaves the editor.
+pub use rustcode_platform::render::SCROLLBAR_FADE;
+
 pub struct EditorView {
     pub buffer: Arc<RwLock<PieceTable>>,
     pub cursor_state: CursorState,
@@ -501,6 +508,9 @@ pub struct EditorView {
     /// `editor.detectIndentation` result for this document, guessed once: `Some(None)` means
     /// the text gave no clear answer (use the settings).
     pub detected_indentation: Option<Option<(bool, usize)>>,
+    /// The indentation was picked by hand (status bar, Convert Indentation): settings
+    /// syncs leave it alone.
+    pub indentation_chosen_by_hand: bool,
     pub auto_closing_brackets: bool,
     pub context_menu: EditorContextMenu,
     pub custom_comment_config: Option<CommentConfig>,
@@ -519,6 +529,11 @@ pub struct EditorView {
     pub language_config: Option<LanguageConfiguration>,
     pub sticky_scroll_enabled: bool,
     pub sticky_scroll_max_lines: usize,
+    /// `editor.multiCursorModifier` is `ctrlCmd`: Ctrl+Click adds a cursor and Alt+Click goes
+    /// to the definition, the other way round from the default `alt`.
+    pub multi_cursor_modifier_ctrl: bool,
+    /// `editor.columnSelection`: mouse drags and Shift+Arrows make column (box) selections.
+    pub column_selection: bool,
     pub sticky_scroll_model: StickyScrollModel,
     pub bracket_color_config: BracketColorConfig,
     pub inline_blame_enabled: bool,
@@ -553,6 +568,9 @@ pub struct EditorView {
     pub render_indent_guides: bool,
     pub highlight_active_indent_guide: bool,
     pub occurrences_highlight: bool,
+    /// Whole lines (first, last; 0-based) drawn with `editor.rangeHighlightBackground`, like
+    /// the line Go to Line previews before it is picked.
+    pub range_highlight: Option<(usize, usize)>,
     pub lightbulb_enabled: bool,
     pub git_diff_lines: BTreeMap<usize, GitGutterChangeKind>,
     pub quick_fix_actions: Vec<EditorCodeActionIndicator>,
@@ -566,6 +584,9 @@ pub struct EditorView {
     is_selecting: bool,
     drag_mode: DragSelectionMode,
     scrollbar_dragging: Option<ScrollbarDrag>,
+    /// Pointer is over this editor: its scrollbar sliders show (`scrollbar.vertical: auto`).
+    /// Shared slider visibility: shown while hovered or just scrolled, then faded out.
+    scrollbar_fade: rustcode_platform::render::ScrollbarFade,
     last_click_time: Option<Instant>,
     last_click_pos: Option<Point>,
     consecutive_clicks: u32,
@@ -662,6 +683,7 @@ impl EditorView {
             tab_size: 4,
             insert_spaces: true,
             detected_indentation: None,
+            indentation_chosen_by_hand: false,
             auto_closing_brackets: true,
             context_menu: EditorContextMenu::new(),
             custom_comment_config: None,
@@ -678,6 +700,8 @@ impl EditorView {
             language_config: None,
             sticky_scroll_enabled: true,
             sticky_scroll_max_lines: 5,
+            multi_cursor_modifier_ctrl: false,
+            column_selection: false,
             sticky_scroll_model: StickyScrollModel::new(),
             bracket_color_config: BracketColorConfig::default(),
             inline_blame_enabled: false,
@@ -710,6 +734,7 @@ impl EditorView {
             render_indent_guides: true,
             highlight_active_indent_guide: true,
             occurrences_highlight: true,
+            range_highlight: None,
             lightbulb_enabled: true,
             git_diff_lines: BTreeMap::new(),
             quick_fix_actions: Vec::new(),
@@ -723,6 +748,7 @@ impl EditorView {
             is_selecting: false,
             drag_mode: DragSelectionMode::None,
             scrollbar_dragging: None,
+            scrollbar_fade: rustcode_platform::render::ScrollbarFade::new(),
             last_click_time: None,
             last_click_pos: None,
             consecutive_clicks: 0,
@@ -1082,7 +1108,7 @@ impl EditorView {
         {
             0.0
         } else {
-            self.scroll_left.clamp(0.0, 1_000_000.0)
+            self.scroll_left.clamp(0.0, MAX_SCROLL_LEFT_COLS)
         };
         let (code_min_x, code_area_w) = self.code_horizontal_span(bounds, gutter_w);
         let text_area_x = code_min_x + 8.0;
@@ -1162,6 +1188,37 @@ impl EditorView {
             self.minimap_state.side = side;
             self.invalidate_visual_layout();
         }
+    }
+
+    /// Tell the editor whether the pointer is over it. Scrollbar sliders show while it is and
+    /// fade out after it leaves; the minimap slider hides with it. Returns `true` on a change.
+    pub fn set_pointer_inside(&mut self, inside: bool) -> bool {
+        if !self.scrollbar_fade.set_hovered(inside, Instant::now()) {
+            return false;
+        }
+        if !inside {
+            self.minimap_state.hovered = false;
+        }
+        true
+    }
+
+    /// Whether the pointer is over this editor.
+    pub fn is_pointer_inside(&self) -> bool {
+        self.scrollbar_fade.is_hovered()
+    }
+
+    /// Opacity of the scrollbar sliders: 1 while hovered, dragged or just scrolled (also by
+    /// keyboard), then fading to 0.
+    pub fn scrollbar_slider_opacity(&self, now: Instant) -> f32 {
+        if self.scrollbar_dragging.is_some() {
+            return 1.0;
+        }
+        self.scrollbar_fade.opacity(now)
+    }
+
+    /// `true` while the sliders are fading out (the window keeps repainting until they are gone).
+    pub fn is_scrollbar_fading(&self, now: Instant) -> bool {
+        self.scrollbar_dragging.is_none() && self.scrollbar_fade.is_animating(now)
     }
 
     pub fn set_minimap_autohide(&mut self, autohide: MinimapAutohide) {
@@ -1654,7 +1711,7 @@ impl EditorView {
         {
             0.0
         } else {
-            self.scroll_left.clamp(0.0, 1_000_000.0)
+            self.scroll_left.clamp(0.0, MAX_SCROLL_LEFT_COLS)
         };
         let preedit_w = if include_ime_preedit {
             self.ime_composition
@@ -2113,6 +2170,16 @@ impl EditorView {
         self.sticky_scroll_enabled = enabled;
     }
 
+    /// Apply `editor.multiCursorModifier` (`"ctrlCmd"` or `"alt"`).
+    pub fn set_multi_cursor_modifier_ctrl(&mut self, ctrl: bool) {
+        self.multi_cursor_modifier_ctrl = ctrl;
+    }
+
+    /// Apply `editor.columnSelection`.
+    pub fn set_column_selection(&mut self, enabled: bool) {
+        self.column_selection = enabled;
+    }
+
     pub fn set_sticky_scroll_max_lines(&mut self, max_lines: usize) {
         self.sticky_scroll_max_lines = max_lines.clamp(1, 20);
     }
@@ -2220,6 +2287,44 @@ impl EditorView {
 
     pub fn set_insert_spaces(&mut self, insert_spaces: bool) {
         self.insert_spaces = insert_spaces;
+    }
+
+    /// Apply `editor.tabSize` and `editor.insertSpaces` from the settings, overlaid, when
+    /// `detect` (`editor.detectIndentation`) is on, by what the document's own text shows,
+    /// as VS Code does when it opens a file. The guess is made once per document. An
+    /// indentation picked by hand is kept.
+    pub fn apply_indentation_settings(&mut self, tab_size: usize, insert_spaces: bool, detect: bool) {
+        if self.indentation_chosen_by_hand {
+            return;
+        }
+        let (mut tab_size, mut insert_spaces) = (tab_size, insert_spaces);
+        if detect {
+            let buffer = &self.buffer;
+            let guess = *self
+                .detected_indentation
+                .get_or_insert_with(|| guess_indentation(&buffer.read()));
+            match guess {
+                Some((true, size)) => {
+                    insert_spaces = true;
+                    tab_size = size;
+                }
+                Some((false, _)) => insert_spaces = false,
+                None => {}
+            }
+        }
+        self.set_tab_size(tab_size);
+        self.set_insert_spaces(insert_spaces);
+    }
+
+    /// Set the indentation as the user picked it; later settings syncs keep it.
+    pub fn set_indentation_by_hand(&mut self, insert_spaces: Option<bool>, tab_size: Option<usize>) {
+        self.indentation_chosen_by_hand = true;
+        if let Some(spaces) = insert_spaces {
+            self.set_insert_spaces(spaces);
+        }
+        if let Some(size) = tab_size {
+            self.set_tab_size(size);
+        }
     }
 
     pub fn set_auto_closing_brackets(&mut self, enabled: bool) {
@@ -2442,6 +2547,53 @@ impl EditorView {
                 self.scroll_left = (target_col - viewport_cols + 4.0).max(0.0);
             }
         }
+    }
+
+    /// Scroll the least amount that brings the primary cursor into view, as VS Code does after
+    /// each cursor move or edit made from the keyboard. Sideways, the caret is placed where
+    /// the renderer draws it, so `End` in a very long line shows the end of the line.
+    pub fn reveal_primary_cursor(&mut self) {
+        let pos = self.primary_position();
+        let left_before = self.scroll_left;
+        // Rows (and wrapped segments) the same way as `revealRange`.
+        self.reveal_range(Range::new(pos, pos), 0);
+        if matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded) {
+            return;
+        }
+        self.scroll_left = left_before;
+        let cached = self.last_render_bounds.lock().clone();
+        let Some((bounds, font)) = cached else {
+            return;
+        };
+        if !bounds.is_finite_positive()
+            || !font.is_finite()
+            || font.char_width.is_nan()
+            || font.char_width <= 0.0
+            || self.effective_wrap_columns(bounds, self.gutter_width(&font), &font).is_some()
+        {
+            return;
+        }
+        let char_w = font.char_width;
+        let gutter_w = self.gutter_width(&font);
+        let (code_min_x, code_max_x) = self.code_horizontal_span(bounds, gutter_w);
+        let view_cols = (((code_max_x - code_min_x) - 8.0).max(0.0) / char_w).max(1.0);
+        let caret_col = self.caret_x_offset(pos, &font) / char_w;
+        if !caret_col.is_finite() {
+            return;
+        }
+        let cur_left = if self.scroll_left.is_finite() {
+            self.scroll_left.max(0.0)
+        } else {
+            0.0
+        };
+        let next = if caret_col < cur_left {
+            (caret_col - 4.0).max(0.0)
+        } else if caret_col + 1.0 > cur_left + view_cols {
+            (caret_col - view_cols + 4.0).max(0.0)
+        } else {
+            cur_left
+        };
+        self.scroll_left = next.min(MAX_SCROLL_LEFT_COLS);
     }
 
     /// Insert a snippet at an optional explicit range (clamped to buffer bounds),
@@ -2810,6 +2962,18 @@ impl EditorView {
         self.signature_help.hide();
     }
 
+    /// Close the suggestion list, parameter hints and hover of this view, as VS Code does when
+    /// the view loses focus, its tab changes or an undo/redo runs.
+    pub fn dismiss_popups(&mut self) {
+        if self.autocomplete.is_visible {
+            self.autocomplete.hide();
+        }
+        self.signature_help.hide();
+        if self.lsp_hover.is_some() {
+            self.clear_lsp_hover();
+        }
+    }
+
     pub fn open_peek_view(
         &mut self,
         kind: PeekKind,
@@ -2889,6 +3053,23 @@ impl EditorView {
         } else {
             self.autocomplete.show(lsp_items, trigger_pos, trigger_char);
         }
+        self.sync_autocomplete_anchor_prefix();
+    }
+
+    /// Hand the suggest widget the text before its anchor, for items that replace more than the
+    /// typed word (a whole Emmet abbreviation such as `ul>li*3`).
+    fn sync_autocomplete_anchor_prefix(&mut self) {
+        let anchor = self.autocomplete.trigger_position;
+        let prefix = self
+            .buffer
+            .read()
+            .get_line_content(anchor.line)
+            .map(|line| {
+                let end = utf16_col_to_byte_offset(&line, anchor.column).min(line.len());
+                line[..end].to_string()
+            })
+            .unwrap_or_default();
+        self.autocomplete.set_anchor_line_prefix(prefix);
     }
 
     pub fn apply_format_edits(&mut self, edits: &[RangeEdit]) -> bool {
@@ -3037,10 +3218,13 @@ impl EditorView {
         );
     }
 
+    /// Unsaved changes. A read-only document (the hex view of a binary file) never has any
+    /// (hand-test note N9).
     pub fn is_dirty(&self) -> bool {
-        self.document
-            .as_ref()
-            .is_some_and(|d| d.read().is_dirty)
+        self.document.as_ref().is_some_and(|d| {
+            let d = d.read();
+            d.is_dirty && !d.is_read_only && !d.is_binary
+        })
     }
 
     /// Apply configured save-time whitespace / newline hygiene hooks before saving.
@@ -3105,7 +3289,9 @@ impl EditorView {
         let meta = if encoding == TextEncoding::Utf8 {
             fs.write_atomic(&path, &content).await?
         } else {
-            let bytes = encoding.encode(&content);
+            let bytes = encoding
+                .try_encode(&content)
+                .map_err(|e| e.into_save_error(&path))?;
             crate::document::write_atomic_bytes_async(fs, &path, &bytes, &content).await?
         };
         if let Some(doc) = &self.document {
@@ -3429,6 +3615,7 @@ impl EditorView {
             if !prefix.is_empty() {
                 self.autocomplete.update_filter(&prefix);
             }
+            self.sync_autocomplete_anchor_prefix();
         }
     }
 
@@ -3467,9 +3654,12 @@ impl EditorView {
             );
         }
 
-        if let Some((_item, live_session)) = committed {
+        if let Some((item, live_session)) = committed {
             if live_session.is_some() {
                 self.snippet_session = live_session;
+            }
+            if let Some(command) = item.command {
+                self.last_action = Some(EditorAction::ExecuteCommand(command));
             }
             let post_sels = self.cursor_state.selections.clone();
             let lang = self.detected_language_id();
@@ -4862,6 +5052,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let past_before = self.undo_stack.past_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.undo_with_line_deltas(&mut buf) {
@@ -4977,6 +5168,7 @@ impl EditorView {
         if self.is_read_only {
             return false;
         }
+        self.dismiss_popups();
         let future_before = self.undo_stack.future_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.redo_with_line_deltas(&mut buf) {
@@ -5875,6 +6067,7 @@ impl EditorView {
 
     pub fn paste(&mut self) -> bool {
         if self.is_read_only {
+            self.show_inline_message(READ_ONLY_EDIT_MESSAGE);
             return false;
         }
         self.preferred_visual_col = None;
@@ -8113,7 +8306,7 @@ impl View for EditorView {
             });
 
         let raw_scroll_left = if self.scroll_left.is_finite() {
-            self.scroll_left.clamp(0.0, 1_000_000.0)
+            self.scroll_left.clamp(0.0, MAX_SCROLL_LEFT_COLS)
         } else {
             0.0
         };
@@ -8615,6 +8808,23 @@ impl View for EditorView {
                         );
                         scene.push_finite_quad(
                             Quad::new(hl_rect).with_background(theme.editor_current_line),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5a'. Range highlight (Go to Line preview), drawn whether or not the editor has focus.
+        if let Some((first, last)) = self.range_highlight {
+            for seg in &segments {
+                if seg.buffer_line >= first && seg.buffer_line <= last {
+                    let line_y = row_y_for_seg(seg);
+                    if line_y.is_finite() && (line_y + font.line_height).is_finite() {
+                        let hl_rect =
+                            Rect::from_xywh(code_min_x, line_y, code_area_w, font.line_height);
+                        scene.push_finite_quad(
+                            Quad::new(hl_rect)
+                                .with_background(theme.editor_extra.range_highlight_bg),
                         );
                     }
                 }
@@ -10753,7 +10963,13 @@ impl View for EditorView {
             );
         }
 
-        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler markers
+        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler markers.
+        // Sliders show only when the content overflows, while the pointer is over the editor,
+        // and fade out after it leaves (VS Code's `scrollbar.vertical: auto`).
+        let now = Instant::now();
+        self.scrollbar_fade
+            .note_scroll(self.scroll_top, self.scroll_left, now);
+        let slider_opacity = self.scrollbar_slider_opacity(now);
         if let Some(vtrack) = self.vertical_scrollbar_rect(bounds, gutter_w) {
             if total_rows > 1 {
                 let thumb_bg = if self
@@ -10772,12 +10988,16 @@ impl View for EditorView {
                             Edges::new(0.0, 0.0, 0.0, 1.0),
                         ),
                 );
-                let vthumb = self.vertical_thumb_rect(vtrack, total_rows, font);
-                scene.push_finite_quad(
-                    Quad::new(vthumb)
-                        .with_background(thumb_bg)
-                        .with_corner_radius(3.0),
-                );
+                let overflows = total_rows as f32 * font.line_height > vtrack.height()
+                    || self.scroll_top > 0.0;
+                if overflows && slider_opacity > 0.0 {
+                    let vthumb = self.vertical_thumb_rect(vtrack, total_rows, font);
+                    scene.push_finite_quad(
+                        Quad::new(vthumb)
+                            .with_background(thumb_bg.with_alpha(thumb_bg.a * slider_opacity))
+                            .with_corner_radius(3.0),
+                    );
+                }
             }
 
             let denom = line_count.max(1) as f32;
@@ -10994,12 +11214,14 @@ impl View for EditorView {
             scene.push_finite_quad(
                 Quad::new(htrack).with_background(theme.editor_extra.overview_ruler_bg),
             );
-            let hthumb = self.horizontal_thumb_rect(htrack, max_sl, visible_cols);
-            scene.push_finite_quad(
-                Quad::new(hthumb)
-                    .with_background(thumb_bg)
-                    .with_corner_radius(3.0),
-            );
+            if slider_opacity > 0.0 {
+                let hthumb = self.horizontal_thumb_rect(htrack, max_sl, visible_cols);
+                scene.push_finite_quad(
+                    Quad::new(hthumb)
+                        .with_background(thumb_bg.with_alpha(thumb_bg.a * slider_opacity))
+                        .with_corner_radius(3.0),
+                );
+            }
         }
 
         // 6. Autocomplete Popover Overlay
@@ -11303,6 +11525,7 @@ impl View for EditorView {
         let edits_before = self.undo_stack.past_len();
         let hist_before = self.selection_history.len();
         let redo_before = self.selection_redo_history.len();
+        let revision_before = self.buffer.read().revision();
         if self.inline_message.is_some()
             && matches!(
                 event,
@@ -11314,7 +11537,24 @@ impl View for EditorView {
         {
             self.inline_message = None;
         }
-        let result = self.handle_editor_event(event, bounds);
+        let minimap_hover_before = self.minimap_state.hovered;
+        let mut result = self.handle_editor_event(event, bounds);
+        // The minimap slider shows only while the pointer is over the minimap: repaint on change.
+        if matches!(event, InputEvent::MouseMove(_))
+            && self.minimap_state.hovered != minimap_hover_before
+        {
+            result = EventResult::Consumed;
+        }
+        if self.is_read_only && is_edit_attempt(event) {
+            // As VS Code's message for typing into a read-only editor.
+            self.show_inline_message(READ_ONLY_EDIT_MESSAGE);
+        }
+        if matches!(event, InputEvent::KeyDown(_) | InputEvent::ImeCommit(_))
+            && (self.cursor_state.selections != selections_before
+                || self.buffer.read().revision() != revision_before)
+        {
+            self.reveal_primary_cursor();
+        }
         if self.undo_stack.past_len() == edits_before
             && self.selection_history.len() == hist_before
             && self.selection_redo_history.len() == redo_before
@@ -11324,6 +11564,31 @@ impl View for EditorView {
             self.push_selection_history(selections_before);
         }
         result
+    }
+}
+
+/// Shown at the cursor when typing or pasting into a read-only editor, as in VS Code.
+pub const READ_ONLY_EDIT_MESSAGE: &str = "Cannot edit in read-only editor";
+
+/// A key or IME commit that would change the text in an editable editor: typing, Enter, Tab,
+/// Backspace, Delete, or paste / cut.
+fn is_edit_attempt(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::ImeCommit(text) => !text.is_empty(),
+        InputEvent::KeyDown(key) => {
+            let m = key.modifiers;
+            match key.key {
+                KeyCode::Char(c) if m.ctrl || m.meta => {
+                    !m.alt && !m.shift && matches!(c.to_ascii_lowercase(), 'v' | 'x')
+                }
+                KeyCode::Char(_) => !m.alt,
+                KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete => {
+                    !m.ctrl && !m.alt && !m.meta
+                }
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -11852,8 +12117,15 @@ impl EditorView {
                         true,
                     );
 
+                    // With `editor.multiCursorModifier: ctrlCmd` the Ctrl and Alt gestures
+                    // trade places.
+                    let mut gesture = mouse.modifiers;
+                    if self.multi_cursor_modifier_ctrl {
+                        std::mem::swap(&mut gesture.ctrl, &mut gesture.alt);
+                    }
+
                     // Ctrl+Click opens Document Link if under cursor, otherwise Go to Definition
-                    if mouse.modifiers.ctrl && !mouse.modifiers.alt && !mouse.modifiers.meta {
+                    if gesture.ctrl && !gesture.alt && !gesture.meta {
                         self.cursor_state.clear_secondary_cursors();
                         self.cursor_state.set_primary(target);
                         self.preferred_visual_col = None;
@@ -11872,11 +12144,7 @@ impl EditorView {
                     }
 
                     // Alt+Click adds or removes an independent cursor at the clicked position.
-                    if mouse.modifiers.alt
-                        && !mouse.modifiers.ctrl
-                        && !mouse.modifiers.shift
-                        && !mouse.modifiers.meta
-                    {
+                    if gesture.alt && !gesture.ctrl && !gesture.shift && !gesture.meta {
                         self.preferred_visual_col = None;
                         self.column_select_anchor = None;
                         self.column_select_focus = None;
@@ -11936,7 +12204,14 @@ impl EditorView {
                         *self.cursor_state.primary_mut() = Selection::new(ws, we);
                         self.is_selecting = true;
                         self.drag_mode = DragSelectionMode::Word(ws, we);
-                    } else if mouse.modifiers.shift && mouse.modifiers.alt {
+                    } else if (gesture.shift && gesture.alt)
+                        || (self.column_selection
+                            && !mouse.modifiers.shift
+                            && !mouse.modifiers.ctrl
+                            && !mouse.modifiers.alt
+                            && !mouse.modifiers.meta)
+                    {
+                        // Shift+Alt drag, or any plain drag in Column Selection Mode.
                         self.cursor_state.clear_secondary_cursors();
                         self.cursor_state.set_primary(target);
                         self.is_selecting = true;
@@ -12397,9 +12672,11 @@ impl EditorView {
                         _ => {}
                     }
                 }
-                // Ctrl+Shift+Alt+Arrows/PageUp/PageDown: visual-column box selection
-                if key.modifiers.ctrl && key.modifiers.shift && key.modifiers.alt && !key.modifiers.meta
-                {
+                // Ctrl+Shift+Alt+Arrows/PageUp/PageDown: visual-column box selection, and plain
+                // Shift+Arrows in Column Selection Mode.
+                let column_keys = (key.modifiers.ctrl && key.modifiers.alt)
+                    || (self.column_selection && !key.modifiers.ctrl && !key.modifiers.alt);
+                if column_keys && key.modifiers.shift && !key.modifiers.meta {
                     match key.key {
                         KeyCode::ArrowUp => {
                             self.column_select_up();
@@ -13359,17 +13636,10 @@ fn adapt_enter_action_eol(raw_ins: &str, raw_back: usize, eol: &str) -> (String,
 }
 
 fn clamp_utf16_col(s: &str, desired_col: usize) -> usize {
-    let mut target_col = 0;
-    let mut utf16_count = 0;
-    for ch in s.chars() {
-        let ch_utf16 = ch.len_utf16();
-        if utf16_count + ch_utf16 > desired_col {
-            break;
-        }
-        utf16_count += ch_utf16;
-        target_col = utf16_count;
-    }
-    target_col
+    // Byte-level helpers with an ASCII shortcut: this runs on every cursor move, also in
+    // megabyte-long lines (hand-test note C3).
+    let byte = crate::model::piece_table::utf16_col_to_byte_offset(s, desired_col);
+    crate::model::piece_table::byte_offset_to_utf16_col(s, byte)
 }
 
 fn clamp_position_to_buffer(buf: &PieceTable, pos: Position) -> Position {
@@ -13844,63 +14114,9 @@ pub fn get_builtin_completions(
                         .with_insert_text("contains(&$0)"),
                 );
             }
-            "javascript" | "typescript" => {
-                for (name, detail, doc) in [
-                    ("length", "number", "The length of the array or string."),
-                    (
-                        "map",
-                        "(callback: (value: T) => U) => U[]",
-                        "Calls a defined callback function on each element of an array.",
-                    ),
-                    (
-                        "filter",
-                        "(predicate: (value: T) => boolean) => T[]",
-                        "Returns the elements of an array that meet the condition.",
-                    ),
-                    (
-                        "forEach",
-                        "(callback: (value: T) => void) => void",
-                        "Performs the specified action for each element in an array.",
-                    ),
-                    (
-                        "push",
-                        "(...items: T[]) => number",
-                        "Appends new elements to the end of an array.",
-                    ),
-                    (
-                        "pop",
-                        "() => T | undefined",
-                        "Removes the last element from an array and returns it.",
-                    ),
-                    (
-                        "indexOf",
-                        "(searchElement: T) => number",
-                        "Returns the index of the first occurrence of a value in an array.",
-                    ),
-                    (
-                        "includes",
-                        "(searchElement: T) => boolean",
-                        "Determines whether an array includes a certain element.",
-                    ),
-                    (
-                        "toString",
-                        "() => string",
-                        "Returns a string representation of an object.",
-                    ),
-                ] {
-                    items.push(
-                        CompletionItem::new(name)
-                            .with_kind(CompletionItemKind::Method)
-                            .with_detail(detail)
-                            .with_doc(doc)
-                            .with_insert_text(if name == "length" {
-                                "length".to_string()
-                            } else {
-                                format!("{}()", name)
-                            }),
-                    );
-                }
-            }
+            // JS/TS members come from the language service, which knows the receiver's type
+            // (an object literal's keys, array or string methods); a fixed list here mixed
+            // array methods into every `obj.` (hand-test note N3).
             "python" => {
                 for (name, detail, doc) in [
                     (
@@ -14133,6 +14349,22 @@ mod tests {
         assert_eq!(guess_indentation(&pt("one\ntwo\n")), None);
     }
 
+    #[test]
+    fn detected_indentation_wins_over_settings_and_hand_picks_win_over_both() {
+        let mut view = EditorView::from_str("a {\n  color: red;\n}\n");
+        view.apply_indentation_settings(4, true, true);
+        assert_eq!((view.insert_spaces, view.tab_size), (true, 2));
+        assert_eq!(view.indent_unit(), "  ");
+        view.apply_indentation_settings(4, true, false);
+        assert_eq!((view.insert_spaces, view.tab_size), (true, 4));
+        let mut plain = EditorView::from_str("one\ntwo\n");
+        plain.apply_indentation_settings(3, false, true);
+        assert_eq!((plain.insert_spaces, plain.tab_size), (false, 3));
+        view.set_indentation_by_hand(Some(false), Some(8));
+        view.apply_indentation_settings(4, true, true);
+        assert_eq!((view.insert_spaces, view.tab_size), (false, 8));
+    }
+
     /// Hand-test notes E6 / L1: typing `<p>` in HTML adds `</p>` after the cursor.
     #[test]
     fn test_html_auto_closing_tags() {
@@ -14164,6 +14396,55 @@ mod tests {
         }
         assert_eq!(view.text(), "<p></p>");
         assert_eq!(view.primary_position(), Position::new(0, 3));
+    }
+
+    /// Hand-test note P3: scrollbar sliders show only when the content overflows, while the
+    /// pointer is over the editor, and fade out after it leaves.
+    #[test]
+    fn scrollbar_slider_shows_on_hover_only_when_content_overflows() {
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+        let slider_count = |view: &EditorView| {
+            let track = view
+                .vertical_scrollbar_rect(bounds, view.gutter_width(&font))
+                .expect("vertical track");
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            scene
+                .quads()
+                .iter()
+                .filter(|q| {
+                    q.bounds.min_x() >= track.min_x()
+                        && q.bounds.max_x() <= track.max_x()
+                        && (q.bounds.width() - (track.width() - 4.0)).abs() < 0.01
+                        && q.bounds.height() >= 20.0
+                })
+                .count()
+        };
+
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let mut view = EditorView::from_str(&long);
+        assert_eq!(slider_count(&view), 0, "hidden until the pointer enters");
+        assert!(view.set_pointer_inside(true));
+        assert_eq!(view.scrollbar_slider_opacity(Instant::now()), 1.0);
+        assert_eq!(slider_count(&view), 1);
+        assert!(view.set_pointer_inside(false));
+        assert!(view.is_scrollbar_fading(Instant::now()));
+        let later = Instant::now() + SCROLLBAR_FADE;
+        assert_eq!(view.scrollbar_slider_opacity(later), 0.0);
+        assert!(!view.is_scrollbar_fading(later));
+
+        // Scrolling without the pointer (keyboard, Page Down) shows the slider for a moment too.
+        view.scroll_top = 300.0;
+        assert_eq!(slider_count(&view), 1);
+        let soon = Instant::now() + rustcode_platform::render::SCROLLBAR_HIDE_DELAY / 2;
+        assert_eq!(view.scrollbar_slider_opacity(soon), 1.0);
+        assert!(view.is_scrollbar_fading(soon));
+
+        let mut short = EditorView::from_str("a\nb\nc\nd\n");
+        short.set_pointer_inside(true);
+        assert_eq!(slider_count(&short), 0, "a 4-line file does not overflow");
     }
 
     #[test]
@@ -20756,5 +21037,251 @@ mod tests {
         );
         assert_eq!(view.primary_position(), Position::new(0, 10));
     }
+
+    #[test]
+    fn multi_cursor_modifier_ctrl_and_column_selection_mode_change_the_gestures() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 300.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut view = EditorView::from_str("line one\nline two\nline three");
+        view.is_focused = true;
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let gw = view.gutter_width(&font);
+        let at = Point::new(gw + 16.0, font.line_height * 1.5);
+        let click = |modifiers: Modifiers| {
+            InputEvent::MouseDown(MouseEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 1,
+            })
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        };
+
+        // `editor.multiCursorModifier: ctrlCmd`: Ctrl+Click adds a cursor, Alt+Click goes to
+        // the definition.
+        view.set_multi_cursor_modifier_ctrl(true);
+        view.set_primary_position(Position::new(0, 0));
+        view.last_action = None;
+        view.handle_event(&click(ctrl), bounds);
+        assert_eq!(view.cursor_state.selections.len(), 2);
+        assert!(!matches!(view.last_action, Some(EditorAction::GoToDefinition(_))));
+        view.handle_event(&click(alt), bounds);
+        assert_eq!(view.cursor_state.selections.len(), 1);
+        assert!(matches!(view.last_action, Some(EditorAction::GoToDefinition(_))));
+
+        // Column Selection Mode: a plain drag makes a box selection and Shift+Down extends
+        // it as a column.
+        view.set_multi_cursor_modifier_ctrl(false);
+        view.set_column_selection(true);
+        view.handle_event(&click(Modifiers::none()), bounds);
+        assert!(matches!(view.drag_mode, DragSelectionMode::Column(_)));
+        view.handle_event(
+            &InputEvent::MouseUp(MouseEvent::new(at, MouseButton::Left)),
+            bounds,
+        );
+        let shift_down = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::ArrowDown,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+        view.handle_event(&shift_down, bounds);
+        assert_eq!(view.cursor_state.selections.len(), 2);
+
+        view.set_column_selection(false);
+        view.cursor_state.clear_secondary_cursors();
+        view.set_primary_position(Position::new(0, 0));
+        view.handle_event(&shift_down, bounds);
+        assert_eq!(view.cursor_state.selections.len(), 1);
+    }
 }
 
+/// Hand-test note C3: in a 1.2 MB single-line file every cursor move re-read, re-copied and
+/// re-shaped the whole line, and `End` left the view at the start of the line.
+#[cfg(test)]
+mod long_line_tests {
+    use super::*;
+    use rustcode_platform::keybindings::Modifiers;
+    use rustcode_platform::render::{
+        HeadlessTextMeasurer, KeyEvent, SharedTextMeasurer, TextMeasureSpec, TextMeasurer,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the bytes handed to text measurement, like a desktop measurer that shapes them.
+    #[derive(Debug, Default)]
+    struct CountingMeasurer {
+        bytes: Arc<AtomicUsize>,
+    }
+
+    impl TextMeasurer for CountingMeasurer {
+        fn measure_text(&self, text: &str, font: &FontMetrics, spec: &TextMeasureSpec<'_>) -> f32 {
+            self.bytes.fetch_add(text.len(), Ordering::Relaxed);
+            HeadlessTextMeasurer.measure_text(text, font, spec)
+        }
+        fn measure_line_prefix_width(
+            &self,
+            line: &str,
+            byte_end: usize,
+            font: &FontMetrics,
+            tab_size: usize,
+        ) -> f32 {
+            self.bytes.fetch_add(line.len(), Ordering::Relaxed);
+            HeadlessTextMeasurer.measure_line_prefix_width(line, byte_end, font, tab_size)
+        }
+        fn measure_line_full_width(&self, line: &str, font: &FontMetrics, tab_size: usize) -> f32 {
+            self.bytes.fetch_add(line.len(), Ordering::Relaxed);
+            HeadlessTextMeasurer.measure_line_full_width(line, font, tab_size)
+        }
+        fn hit_test_line_utf16(
+            &self,
+            line: &str,
+            rel_x: f32,
+            font: &FontMetrics,
+            tab_size: usize,
+            round: bool,
+        ) -> usize {
+            self.bytes.fetch_add(line.len(), Ordering::Relaxed);
+            HeadlessTextMeasurer.hit_test_line_utf16(line, rel_x, font, tab_size, round)
+        }
+    }
+
+    fn key(view: &mut EditorView, code: KeyCode, bounds: Rect) {
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(code, Modifiers::none())),
+            bounds,
+        );
+    }
+
+    #[test]
+    fn cursor_moves_in_a_megabyte_line_are_cheap_and_the_view_follows() {
+        let mut text = String::from("[");
+        let mut i = 0;
+        let c3n: usize = 1_200_000;
+        while text.len() < c3n {
+            text.push_str(&format!("{{\"id\":{i},\"tags\":[\"a\",\"b\"]}},"));
+            i += 1;
+        }
+        text.push_str("{}]");
+        let line_len = text.len();
+        let mut view = EditorView::from_str(&text);
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let styles = WorkbenchThemeStyles::from_theme(&theme);
+        let measured = Arc::new(AtomicUsize::new(0));
+        let font = FontMetrics::default_monospace().with_measurer(SharedTextMeasurer::new(
+            CountingMeasurer {
+                bytes: Arc::clone(&measured),
+            },
+        ));
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+        view.render(bounds, &styles, &font, &mut Scene::new());
+
+        let started = Instant::now();
+        measured.store(0, Ordering::Relaxed);
+        key(&mut view, KeyCode::End, bounds);
+        view.render(bounds, &styles, &font, &mut Scene::new());
+        assert_eq!(view.primary_position().column, line_len);
+        // The caret is drawn inside the text area: the view scrolled to the end.
+        let caret = view.primary_cursor_rect(bounds, &font).unwrap();
+        let (code_min_x, code_max_x) = view.code_horizontal_span(bounds, view.gutter_width(&font));
+        assert!(
+            view.scroll_left > c3n as f32 * 0.8,
+            "scroll_left {}",
+            view.scroll_left
+        );
+        assert!(
+            caret.min_x() > code_min_x && caret.max_x() <= code_max_x,
+            "caret {caret:?} outside {code_min_x}..{code_max_x}"
+        );
+
+        for _ in 0..20 {
+            key(&mut view, KeyCode::ArrowLeft, bounds);
+            view.render(bounds, &styles, &font, &mut Scene::new());
+        }
+        for _ in 0..5 {
+            key(&mut view, KeyCode::ArrowRight, bounds);
+            view.render(bounds, &styles, &font, &mut Scene::new());
+        }
+        assert_eq!(view.primary_position().column, line_len - 15);
+        // Work per move no longer grows with the line: each move and frame measures at most a
+        // few times the 10,000 bytes that are shaped exactly, not the 1.2 MB line.
+        let per_step = measured.load(Ordering::Relaxed) / 26;
+        assert!(
+            per_step < 200_000,
+            "measured {per_step} bytes per cursor move"
+        );
+        key(&mut view, KeyCode::Home, bounds);
+        assert_eq!(view.scroll_left, 0.0);
+        // Generous: was minutes in a debug build, now well under a second per move.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Iteration 2 note E10: the line Go to Line previews is drawn highlighted, also while
+    /// the editor does not have focus.
+    #[test]
+    fn range_highlight_draws_whole_lines() {
+        let text: String = (0..50).map(|i| format!("line {i}\n")).collect();
+        let mut view = EditorView::from_str(&text);
+        view.is_focused = false;
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let styles = WorkbenchThemeStyles::from_theme(&theme);
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let bg = styles.editor_extra.range_highlight_bg;
+        let count = |view: &mut EditorView| {
+            let mut scene = Scene::new();
+            view.render(bounds, &styles, &font, &mut scene);
+            scene
+                .quads()
+                .iter()
+                .filter(|q| q.background == Some(bg))
+                .map(|q| q.bounds)
+                .collect::<Vec<_>>()
+        };
+        assert!(count(&mut view).is_empty());
+        view.range_highlight = Some((3, 4));
+        let quads = count(&mut view);
+        assert_eq!(quads.len(), 2);
+        assert!((quads[0].min_y() - 3.0 * font.line_height).abs() < 0.5);
+        assert!(quads[0].width() > 600.0);
+    }
+
+    #[test]
+    fn keyboard_moves_keep_the_cursor_in_view() {
+        let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let mut view = EditorView::from_str(&text);
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let styles = WorkbenchThemeStyles::from_theme(&theme);
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        view.render(bounds, &styles, &font, &mut Scene::new());
+        for _ in 0..100 {
+            key(&mut view, KeyCode::ArrowDown, bounds);
+        }
+        let rows = bounds.height() / font.line_height;
+        assert!(
+            view.scroll_top > 100.0 - rows && view.scroll_top <= 100.0,
+            "{}",
+            view.scroll_top
+        );
+        // Scrolling away with the wheel does not move the view back until the cursor moves.
+        view.scroll_top = 0.0;
+        key(&mut view, KeyCode::Escape, bounds);
+        assert_eq!(view.scroll_top, 0.0);
+        key(&mut view, KeyCode::ArrowUp, bounds);
+        assert!(view.scroll_top > 90.0 - rows);
+    }
+}

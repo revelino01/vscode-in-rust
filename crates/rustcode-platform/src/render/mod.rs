@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod markdown;
 pub mod png_diff;
 pub mod scene;
+pub mod scrollbar_fade;
 pub mod surface;
 pub mod svg;
 pub mod theme_style;
@@ -40,7 +41,7 @@ pub use font::{
 };
 pub use file_icons::{
     decode_png_bytes, load_png_cached, FileIcons, IconThemeRenderer, ResolvedIcon,
-    FILE_ICON_ADVANCE,
+    FILE_ICON_ADVANCE, FILE_ICON_BOX,
 };
 pub use geometry::{Corners, Edges, Point, Rect, Size, Transform2D};
 pub use markdown::{
@@ -55,6 +56,10 @@ pub use png_diff::{
 pub use scene::{
     GlyphRun, ImageData, ImageQuad, LineCap, LineJoin, Quad, RoundedShadow, Scene, SceneNode,
     Shadow, StrokeStyle, VectorPath,
+};
+pub use scrollbar_fade::{
+    scrollbar_opacity, scrollbar_pointer, scrollbar_pointer_moved, scrollbar_pointer_moved_at,
+    scrollbars_animating, ScrollbarFade, SCROLLBAR_FADE, SCROLLBAR_HIDE_DELAY,
 };
 pub use surface::{MockRenderSurface, RenderSurface};
 pub use svg::{

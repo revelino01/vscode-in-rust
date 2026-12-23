@@ -470,11 +470,52 @@ impl TextEncoding {
                 .chars()
                 .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
                 .collect(),
-            other => {
-                let (cow, _, _) = other.to_encoding_rs().encode(text);
-                cow.into_owned()
-            }
+            other => encode_without_entities(other.to_encoding_rs(), text, |_| {}),
         }
+    }
+
+    /// Encode `text`, or report the characters this encoding cannot store.
+    ///
+    /// Saving must never change the text silently: [`Self::encode`] writes `?` for such
+    /// characters (never HTML numeric entities), so callers that save use this instead.
+    pub fn try_encode(&self, text: &str) -> Result<Vec<u8>, UnencodableText> {
+        let mut first = None;
+        let mut count = 0usize;
+        let mut note = |c: char| {
+            first.get_or_insert(c);
+            count += 1;
+        };
+        let bytes = match self {
+            Self::Iso8859_1 => {
+                text.chars().filter(|c| (*c as u32) > 0xFF).for_each(&mut note);
+                self.encode(text)
+            }
+            Self::Ascii => {
+                text.chars().filter(|c| !c.is_ascii()).for_each(&mut note);
+                self.encode(text)
+            }
+            Self::Utf8
+            | Self::Utf8Bom
+            | Self::Utf16Le
+            | Self::Utf16Be
+            | Self::Utf16LeNoBom
+            | Self::Utf16BeNoBom => self.encode(text),
+            other => encode_without_entities(other.to_encoding_rs(), text, &mut note),
+        };
+        match first {
+            None => Ok(bytes),
+            Some(first) => Err(UnencodableText {
+                encoding: *self,
+                first,
+                count,
+                path: None,
+            }),
+        }
+    }
+
+    /// Whether every character of `text` can be stored in this encoding.
+    pub fn can_encode(&self, text: &str) -> bool {
+        self.try_encode(text).is_ok()
     }
 
     /// Decode raw file bytes into UTF-8 text and detected/applied `TextEncoding`.
@@ -1438,8 +1479,12 @@ impl TextDocument {
             self.next_alt_version_id = state_id.wrapping_add(1).max(1);
         }
         let was_dirty = self.is_dirty;
-        self.is_dirty =
-            self.alternative_version_id != self.saved_alternative_version_id || self.eol != self.saved_eol;
+        // A read-only document (the hex view of a binary file) never has unsaved changes
+        // (hand-test note N9).
+        self.is_dirty = !self.is_read_only
+            && !self.is_binary
+            && (self.alternative_version_id != self.saved_alternative_version_id
+                || self.eol != self.saved_eol);
 
         if was_dirty != self.is_dirty {
             self.on_did_change_dirty.fire(self.is_dirty);
@@ -1494,7 +1539,9 @@ impl TextDocument {
         let meta = if encoding == TextEncoding::Utf8 {
             fs.write_atomic_sync(&path, &content)?
         } else {
-            let bytes = encoding.encode(&content);
+            let bytes = encoding
+                .try_encode(&content)
+                .map_err(|e| e.into_save_error(&path))?;
             write_atomic_bytes_sync(fs, &path, &bytes, &content)?
         };
         self.encoding = encoding;
@@ -1519,7 +1566,10 @@ impl TextDocument {
         let meta = if self.encoding == TextEncoding::Utf8 {
             fs.write_atomic(&path, &content).await?
         } else {
-            let bytes = self.encoding.encode(&content);
+            let bytes = self
+                .encoding
+                .try_encode(&content)
+                .map_err(|e| e.into_save_error(&path))?;
             write_atomic_bytes_async(fs, &path, &bytes, &content).await?
         };
         self.mark_saved(meta.clone());
@@ -1552,6 +1602,82 @@ impl TextDocument {
             self.on_did_change_dirty.fire(false);
         }
         Ok(())
+    }
+}
+
+/// Encode `text` with `encoding`, writing `?` (through the encoder, so stateful encodings such
+/// as ISO-2022-JP stay consistent) for each character it cannot store, and calling
+/// `on_unmappable` for each one. Unlike `Encoding::encode`, this never emits HTML numeric
+/// character references such as `&#26085;`.
+fn encode_without_entities(
+    encoding: &'static Encoding,
+    text: &str,
+    mut on_unmappable: impl FnMut(char),
+) -> Vec<u8> {
+    use encoding_rs::EncoderResult;
+    let mut encoder = encoding.new_encoder();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() + 16);
+    let mut src = text;
+    loop {
+        let room = encoder
+            .max_buffer_length_from_utf8_without_replacement(src.len())
+            .unwrap_or(src.len().saturating_mul(4))
+            .max(16);
+        out.reserve(room);
+        let (result, read) = encoder.encode_from_utf8_to_vec_without_replacement(src, &mut out, true);
+        src = &src[read..];
+        match result {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => {}
+            EncoderResult::Unmappable(c) => {
+                on_unmappable(c);
+                out.reserve(16);
+                let _ = encoder.encode_from_utf8_to_vec_without_replacement("?", &mut out, false);
+            }
+        }
+    }
+    out
+}
+
+/// Characters a document holds that its encoding cannot store, found before saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnencodableText {
+    /// The encoding that cannot store them.
+    pub encoding: TextEncoding,
+    /// The first such character in the document.
+    pub first: char,
+    /// How many such characters the document holds.
+    pub count: usize,
+    /// The file the save was for, when known.
+    pub path: Option<PathBuf>,
+}
+
+impl std::fmt::Display for UnencodableText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The file contains characters that cannot be saved in {} (for example '{}').",
+            self.encoding.label(),
+            self.first
+        )
+    }
+}
+
+impl std::error::Error for UnencodableText {}
+
+impl UnencodableText {
+    /// Wrap as the error a save of `path` returns, so nothing reaches the disk.
+    pub fn into_save_error(mut self, path: &Path) -> FileSystemError {
+        self.path = Some(path.to_path_buf());
+        FileSystemError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, self))
+    }
+
+    /// The characters a failed save could not store, when that is why it failed.
+    pub fn from_save_error(err: &FileSystemError) -> Option<&UnencodableText> {
+        match err {
+            FileSystemError::Io(io) => io.get_ref()?.downcast_ref::<UnencodableText>(),
+            _ => None,
+        }
     }
 }
 
@@ -2099,5 +2225,86 @@ mod tests {
         assert_eq!(std::fs::read(&p_bin).unwrap(), raw);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn encoding_never_writes_html_entities_for_unstorable_characters() {
+        for enc in [
+            TextEncoding::Windows1252,
+            TextEncoding::Iso8859_1,
+            TextEncoding::Ascii,
+            TextEncoding::Windows1251,
+            TextEncoding::ShiftJis,
+            TextEncoding::Iso2022Jp,
+            TextEncoding::Big5,
+        ] {
+            let bytes = enc.encode("ab 日本 \u{1F980} cd");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("&#"), "{enc:?} wrote an HTML entity: {text}");
+        }
+        let err = TextEncoding::Windows1252.try_encode("café 日本").unwrap_err();
+        assert_eq!(err.first, '日');
+        assert_eq!(err.count, 2);
+        assert_eq!(err.encoding, TextEncoding::Windows1252);
+        assert!(TextEncoding::Windows1252.try_encode("café €").is_ok());
+        assert_eq!(TextEncoding::Ascii.try_encode("aé").unwrap_err().first, 'é');
+        assert_eq!(TextEncoding::Iso8859_1.try_encode("é€").unwrap_err().first, '€');
+        assert!(TextEncoding::Utf16Le.can_encode("日本 \u{1F980}"));
+        assert!(TextEncoding::ShiftJis.can_encode("日本語"));
+        // A stateful encoder stays decodable around the stand-in character.
+        let jis = TextEncoding::Iso2022Jp.encode("日\u{1F980}本");
+        let (decoded, _) =
+            TextEncoding::decode_with_options(&jis, Some(TextEncoding::Iso2022Jp), false).unwrap();
+        assert_eq!(decoded, "日?本");
+    }
+
+    #[test]
+    fn saving_characters_the_encoding_cannot_store_fails_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = FileSystemService::new();
+        let path = dir.path().join("latin1-crlf.txt");
+        std::fs::write(&path, b"caf\xE9\r\n").unwrap();
+        let mut doc = TextDocument::open_sync(&fs, &path).unwrap();
+        assert_eq!(doc.encoding, TextEncoding::Windows1252);
+        doc.buffer.write().insert(0, "日本");
+        doc.mark_edited();
+
+        let err = doc.save_sync(&fs).unwrap_err();
+        let unencodable = UnencodableText::from_save_error(&err).expect("unencodable error");
+        assert_eq!(unencodable.first, '日');
+        assert_eq!(unencodable.path.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"caf\xE9\r\n");
+        assert!(doc.is_dirty);
+        assert_eq!(doc.encoding, TextEncoding::Windows1252);
+
+        // Explicitly saving with another single-byte encoding is refused the same way.
+        assert!(doc
+            .save_with_encoding_sync(&fs, TextEncoding::Iso8859_1)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"caf\xE9\r\n");
+
+        // Saving as UTF-8 keeps every character.
+        doc.save_with_encoding_sync(&fs, TextEncoding::Utf8).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "日本café\r\n");
+        assert!(!doc.is_dirty);
+        assert_eq!(doc.encoding, TextEncoding::Utf8);
+
+        // Auto-save goes through the same check.
+        let path2 = dir.path().join("auto.txt");
+        std::fs::write(&path2, b"caf\xE9").unwrap();
+        let doc2 = Arc::new(RwLock::new(TextDocument::open_sync(&fs, &path2).unwrap()));
+        doc2.write().buffer.write().insert(0, "日");
+        doc2.write().mark_edited();
+        let mut auto = AutoSaveService::new(AutoSaveConfig {
+            mode: AutoSaveMode::OnWindowChange,
+            ..Default::default()
+        });
+        auto.register(doc2.clone());
+        let results = auto.on_window_blur(&fs);
+        assert_eq!(results.len(), 1);
+        assert!(results[0]
+            .as_ref()
+            .is_err_and(|e| UnencodableText::from_save_error(e).is_some()));
+        assert_eq!(std::fs::read(&path2).unwrap(), b"caf\xE9");
     }
 }

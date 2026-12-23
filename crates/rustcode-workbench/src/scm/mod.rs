@@ -27,13 +27,16 @@ pub use gutter_peek::{GutterDiffPeekAction, GutterDiffPeekView, GutterPeekDiffLi
 pub use multi_repo::{ScmMultiRepoState, ScmRepoEntry};
 
 use input::{wrap_text_lines, CommitInputKeyOutcome, CommitInputState};
+use crate::hover::{
+    is_hovered, push_list_hover, push_toolbar_hover, HoverTarget, TooltipPlacement,
+};
 use parking_lot::RwLock;
 use rustcode_ext_host::scm::ExtSourceControlState;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, render_ime_preedit, CursorShape, Edges,
-    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
-    View, WorkbenchThemeStyles,
+    EventResult, FileIcons, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect,
+    Rgba, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use rustcode_protocols::git::{
@@ -164,6 +167,15 @@ pub enum ScmTreeRow {
     },
 }
 
+/// Which resource group a Source Control file row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScmRowSection {
+    Merge,
+    Staged,
+    Changes,
+    Untracked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScmClickTarget {
     InitializeRepositoryButton,
@@ -274,10 +286,18 @@ pub struct ScmView {
     upstream_remote_name: Option<String>,
     input_state: RwLock<CommitInputState>,
     click_targets: RwLock<Vec<(Rect, ScmClickTarget)>>,
+    /// The file row last clicked (section and path): it stays selected and keeps its actions.
+    pub selected_row: Option<(ScmRowSection, PathBuf)>,
+    /// Rect of the selected row in the last frame, so its inline actions stay visible.
+    selected_row_rect: RwLock<Option<Rect>>,
     /// The file row, group header, or folder last right-clicked for SCM context-menu commands.
     context_target: Option<ScmContextHit>,
     last_tree_rect: RwLock<Rect>,
     last_tree_content_height: RwLock<f32>,
+    /// Pointer position while it rests over the view: lights the row and shows its actions.
+    pub hover_pos: Option<Point>,
+    /// File icons shown before each changed file (the active `workbench.iconTheme`).
+    pub file_icons: FileIcons,
 }
 
 impl Default for ScmView {
@@ -348,9 +368,13 @@ impl ScmView {
             upstream_remote_name: None,
             input_state: RwLock::new(CommitInputState::default()),
             click_targets: RwLock::new(Vec::new()),
+            selected_row: None,
+            selected_row_rect: RwLock::new(None),
             context_target: None,
             last_tree_rect: RwLock::new(Rect::zero()),
             last_tree_content_height: RwLock::new(0.0),
+            hover_pos: None,
+            file_icons: FileIcons::default(),
         }
     }
 
@@ -2212,6 +2236,7 @@ impl View for ScmView {
             return;
         }
         let mut targets = Vec::new();
+        *self.selected_row_rect.write() = None;
 
         // 1. Sidebar Background & Border
         scene.push_quad(
@@ -2228,11 +2253,11 @@ impl View for ScmView {
             match self.branch_name() {
                 Some(branch) => self
                     .localizer
-                    .localize("scm.titleBranch", "SOURCE CONTROL: {0}", &[branch]),
-                None => self.localizer.t("scm.title", "SOURCE CONTROL"),
+                    .localize("scm.titleBranch", "Source Control: {0}", &[branch]),
+                None => self.localizer.t("scm.title", "Source Control"),
             }
         } else {
-            self.localizer.t("scm.title", "SOURCE CONTROL")
+            self.localizer.t("scm.title", "Source Control")
         };
 
         let title_right_reserve = if is_active { 120.0 } else { 16.0 };
@@ -2289,33 +2314,33 @@ impl View for ScmView {
 
         let btn_view_mode = Rect::from_xywh(bounds.max_x() - 112.0, btn_y, 20.0, 20.0);
         targets.push((btn_view_mode, ScmClickTarget::ToggleViewModeButton));
-        push_centered_icon(
+        self.push_header_icon(
             scene,
             match self.view_mode {
-                ScmViewMode::List => "≡",
-                ScmViewMode::Tree => "⊢",
+                ScmViewMode::List => "$(list-tree)",
+                ScmViewMode::Tree => "$(list-flat)",
             },
             btn_view_mode,
-            theme.sidebar_header_fg,
+            theme,
             font,
             icon_size,
         );
 
         let btn_sync = Rect::from_xywh(bounds.max_x() - 90.0, btn_y, 20.0, 20.0);
         targets.push((btn_sync, ScmClickTarget::SyncButton));
-        push_centered_icon(scene, "⇅", btn_sync, theme.sidebar_header_fg, font, icon_size);
+        self.push_header_icon(scene, "$(sync)", btn_sync, theme, font, icon_size);
 
         let btn_refresh = Rect::from_xywh(bounds.max_x() - 68.0, btn_y, 20.0, 20.0);
         targets.push((btn_refresh, ScmClickTarget::RefreshButton));
-        push_centered_icon(scene, "$(refresh)", btn_refresh, theme.sidebar_header_fg, font, icon_size);
+        self.push_header_icon(scene, "$(refresh)", btn_refresh, theme, font, icon_size);
 
         let btn_stage_all = Rect::from_xywh(bounds.max_x() - 46.0, btn_y, 20.0, 20.0);
         targets.push((btn_stage_all, ScmClickTarget::StageAllButton));
-        push_centered_icon(scene, "$(add)", btn_stage_all, theme.sidebar_header_fg, font, icon_size);
+        self.push_header_icon(scene, "$(add)", btn_stage_all, theme, font, icon_size);
 
         let btn_unstage_all = Rect::from_xywh(bounds.max_x() - 24.0, btn_y, 20.0, 20.0);
         targets.push((btn_unstage_all, ScmClickTarget::UnstageAllButton));
-        push_centered_icon(scene, "$(remove)", btn_unstage_all, theme.sidebar_header_fg, font, icon_size);
+        self.push_header_icon(scene, "$(remove)", btn_unstage_all, theme, font, icon_size);
 
         let mut cur_y = bounds.min_y() + header_h + 8.0;
 
@@ -2823,18 +2848,12 @@ impl View for ScmView {
                             && row_rect.min_y() <= tree_rect.max_y()
                         {
                             push_tree_target(&mut targets, row_rect, ScmClickTarget::RowMerge(idx));
+                            self.push_row_hover(scene, row_rect, &ScmClickTarget::RowMerge(idx), theme);
                             let btn_stage =
                                 Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(&mut targets, btn_stage, ScmClickTarget::StageItem(idx));
-                            push_centered_icon(
-                                scene,
-                                "$(add)",
-                                btn_stage,
-                                theme.sidebar_header_fg,
-                                font,
-                                font.font_size * 0.85,
-                            );
-                            Self::render_file_row(row_rect, entry, 1, 0, theme, font, scene);
+                            self.push_row_action(scene, "$(add)", btn_stage, row_rect, theme, font);
+                            self.render_file_row(row_rect, entry, 1, 0, theme, font, scene);
                         }
                         y += row_h;
                     }
@@ -2864,6 +2883,7 @@ impl View for ScmView {
                                 && row_rect.min_y() <= tree_rect.max_y()
                             {
                                 push_tree_target(&mut targets, row_rect, ScmClickTarget::RowStaged(idx));
+                                self.push_row_hover(scene, row_rect, &ScmClickTarget::RowStaged(idx), theme);
                                 let btn_unstage =
                                     Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                                 push_tree_target(
@@ -2871,15 +2891,15 @@ impl View for ScmView {
                                     btn_unstage,
                                     ScmClickTarget::UnstageItem(idx),
                                 );
-                                push_centered_icon(
+                                self.push_row_action(
                                     scene,
                                     "$(remove)",
                                     btn_unstage,
-                                    theme.sidebar_header_fg,
+                                    row_rect,
+                                    theme,
                                     font,
-                                    font.font_size * 0.85,
                                 );
-                                Self::render_file_row(row_rect, entry, 1, 0, theme, font, scene);
+                                self.render_file_row(row_rect, entry, 1, 0, theme, font, scene);
                             }
                             y += row_h;
                         }
@@ -2917,6 +2937,7 @@ impl View for ScmView {
                                             row_rect,
                                             ScmClickTarget::RowStaged(entry_index),
                                         );
+                                        self.push_row_hover(scene, row_rect, &ScmClickTarget::RowStaged(entry_index), theme);
                                         let btn_unstage = Rect::from_xywh(
                                             bounds.max_x() - 24.0,
                                             y + 2.0,
@@ -2928,15 +2949,15 @@ impl View for ScmView {
                                             btn_unstage,
                                             ScmClickTarget::UnstageItem(entry_index),
                                         );
-                                        push_centered_icon(
+                                        self.push_row_action(
                                             scene,
                                             "$(remove)",
                                             btn_unstage,
-                                            theme.sidebar_header_fg,
+                                            row_rect,
+                                            theme,
                                             font,
-                                            font.font_size * 0.85,
                                         );
-                                        Self::render_file_row(
+                                        self.render_file_row(
                                             row_rect, entry, 1, depth, theme, font, scene,
                                         );
                                     }
@@ -2976,6 +2997,7 @@ impl View for ScmView {
                                     row_rect,
                                     ScmClickTarget::RowChanges(idx),
                                 );
+                                self.push_row_hover(scene, row_rect, &ScmClickTarget::RowChanges(idx), theme);
                                 let btn_stage =
                                     Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
                                 push_tree_target(
@@ -2983,13 +3005,13 @@ impl View for ScmView {
                                     btn_stage,
                                     ScmClickTarget::StageItem(idx),
                                 );
-                                push_centered_icon(
+                                self.push_row_action(
                                     scene,
                                     "$(add)",
                                     btn_stage,
-                                    theme.sidebar_header_fg,
+                                    row_rect,
+                                    theme,
                                     font,
-                                    font.font_size * 0.85,
                                 );
 
                                 let btn_discard =
@@ -2999,15 +3021,15 @@ impl View for ScmView {
                                     btn_discard,
                                     ScmClickTarget::DiscardItem(idx),
                                 );
-                                push_centered_icon(
+                                self.push_row_action(
                                     scene,
                                     "$(discard)",
                                     btn_discard,
-                                    theme.sidebar_header_fg,
+                                    row_rect,
+                                    theme,
                                     font,
-                                    font.font_size * 0.85,
                                 );
-                                Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
+                                self.render_file_row(row_rect, entry, 2, 0, theme, font, scene);
                             }
                             y += row_h;
                         }
@@ -3047,6 +3069,7 @@ impl View for ScmView {
                                             row_rect,
                                             ScmClickTarget::RowChanges(entry_index),
                                         );
+                                        self.push_row_hover(scene, row_rect, &ScmClickTarget::RowChanges(entry_index), theme);
                                         let btn_stage = Rect::from_xywh(
                                             bounds.max_x() - 44.0,
                                             y + 2.0,
@@ -3058,13 +3081,13 @@ impl View for ScmView {
                                             btn_stage,
                                             ScmClickTarget::StageItem(entry_index),
                                         );
-                                        push_centered_icon(
+                                        self.push_row_action(
                                             scene,
                                             "$(add)",
                                             btn_stage,
-                                            theme.sidebar_header_fg,
+                                            row_rect,
+                                            theme,
                                             font,
-                                            font.font_size * 0.85,
                                         );
                                         let btn_discard = Rect::from_xywh(
                                             bounds.max_x() - 24.0,
@@ -3077,15 +3100,15 @@ impl View for ScmView {
                                             btn_discard,
                                             ScmClickTarget::DiscardItem(entry_index),
                                         );
-                                        push_centered_icon(
+                                        self.push_row_action(
                                             scene,
                                             "$(discard)",
                                             btn_discard,
-                                            theme.sidebar_header_fg,
+                                            row_rect,
+                                            theme,
                                             font,
-                                            font.font_size * 0.85,
                                         );
-                                        Self::render_file_row(
+                                        self.render_file_row(
                                             row_rect, entry, 2, depth, theme, font, scene,
                                         );
                                     }
@@ -3118,35 +3141,29 @@ impl View for ScmView {
                         if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y()
                         {
                             push_tree_target(&mut targets, row_rect, ScmClickTarget::RowUntracked(idx));
+                            self.push_row_hover(scene, row_rect, &ScmClickTarget::RowUntracked(idx), theme);
                             let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(
                                 &mut targets,
                                 btn_stage,
                                 ScmClickTarget::StageUntrackedItem(idx),
                             );
-                            push_centered_icon(
-                                scene,
-                                "$(add)",
-                                btn_stage,
-                                theme.sidebar_header_fg,
-                                font,
-                                font.font_size * 0.85,
-                            );
+                            self.push_row_action(scene, "$(add)", btn_stage, row_rect, theme, font);
                             let btn_del = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(
                                 &mut targets,
                                 btn_del,
                                 ScmClickTarget::DiscardUntrackedItem(idx),
                             );
-                            push_centered_icon(
+                            self.push_row_action(
                                 scene,
                                 "$(discard)",
                                 btn_del,
-                                theme.sidebar_header_fg,
+                                row_rect,
+                                theme,
                                 font,
-                                font.font_size * 0.85,
                             );
-                            Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
+                            self.render_file_row(row_rect, entry, 2, 0, theme, font, scene);
                         }
                         y += row_h;
                     }
@@ -3357,12 +3374,12 @@ impl View for ScmView {
             }
 
             if max_scroll > 0.0 && tree_h > 20.0 {
-                let thumb_h = ((tree_h / total_content_h) * tree_h).clamp(24.0, tree_h);
-                let thumb_y = tree_top + (effective_scroll / max_scroll) * (tree_h - thumb_h);
-                scene.push_quad(
-                    Quad::new(Rect::from_xywh(bounds.max_x() - 5.0, thumb_y, 4.0, thumb_h))
-                        .with_background(theme.widgets.scrollbar_slider)
-                        .with_corner_radius(2.0),
+                // Shared overlay slider: shown on hover or scroll, faded out after.
+                theme.push_scrollbar(
+                    scene,
+                    tree_rect,
+                    total_content_h,
+                    effective_scroll,
                 );
             }
 
@@ -3545,6 +3562,8 @@ impl View for ScmView {
                             ScmClickTarget::RowMerge(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Merge, entry.path.clone()));
                                     self.last_action =
                                         Some(ScmAction::OpenMergeEditor(entry.path));
                                 }
@@ -3553,6 +3572,8 @@ impl View for ScmView {
                             ScmClickTarget::RowStaged(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.staged.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Staged, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -3560,6 +3581,8 @@ impl View for ScmView {
                             ScmClickTarget::RowChanges(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Changes, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -3567,6 +3590,8 @@ impl View for ScmView {
                             ScmClickTarget::RowUntracked(idx) => {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.untracked.get(idx).cloned() {
+                                    self.selected_row =
+                                        Some((ScmRowSection::Untracked, entry.path.clone()));
                                     self.open_diff_for_entry(&entry);
                                 }
                                 return EventResult::Consumed;
@@ -4098,7 +4123,9 @@ impl ScmView {
         h + 12.0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_file_row(
+        &self,
         row_rect: Rect,
         entry: &GitStatusEntry,
         action_button_count: usize,
@@ -4129,56 +4156,28 @@ impl ScmView {
             1 => 28.0,
             _ => 48.0,
         };
-        let badge_x = row_rect.max_x() - right_actions_w - 16.0;
-        let text_x = row_rect.min_x() + 20.0 + depth as f32 * 14.0;
+        // Actions show only on the hovered or selected row, so the letter sits at the edge
+        // otherwise.
+        let actions_w = if self.row_actions_visible(row_rect) {
+            right_actions_w
+        } else {
+            8.0
+        };
+        let badge_x = row_rect.max_x() - actions_w - 16.0;
+        let icon_x = row_rect.min_x() + 20.0 + depth as f32 * 14.0;
+        let icon_advance = self.file_icons.push(
+            scene,
+            &file_name,
+            Point::new(icon_x, row_rect.min_y()),
+            row_rect.height(),
+            font.font_size,
+            theme.sidebar_fg,
+        );
+        let text_x = icon_x + icon_advance;
         let max_text_right = (badge_x - 6.0).max(text_x);
-
-        let file_size = font.font_size * 0.85;
-        let file_w = font.text_width_sized(&file_name, file_size);
-        let avail_file_w = (max_text_right - text_x).max(0.0);
-
-        if avail_file_w > 0.0 {
-            scene.push_text(
-                GlyphRun::new(
-                    file_name,
-                    Point::new(text_x, row_rect.min_y() + 3.0),
-                    Rect::from_xywh(
-                        text_x,
-                        row_rect.min_y() + 3.0,
-                        file_w.min(avail_file_w),
-                        font.line_height.min(row_rect.height()),
-                    ),
-                    theme.editor_foreground,
-                    file_size,
-                )
-                .with_font_metrics(font),
-            );
-        }
-
-        if !dir_path.is_empty() {
-            let dir_x = text_x + file_w + 6.0;
-            let avail_dir_w = (max_text_right - dir_x).max(0.0);
-            if avail_dir_w > 8.0 {
-                let dir_size = font.font_size * 0.75;
-                let dir_w = font.text_width_sized(dir_path, dir_size);
-                scene.push_text(
-                    GlyphRun::new(
-                        dir_path.to_string(),
-                        Point::new(dir_x, row_rect.min_y() + 3.0),
-                        Rect::from_xywh(
-                            dir_x,
-                            row_rect.min_y() + 3.0,
-                            dir_w.min(avail_dir_w),
-                            font.line_height.min(row_rect.height()),
-                        ),
-                        theme.chrome.description_fg,
-                        dir_size,
-                    )
-                    .with_font_metrics(font),
-                );
-            }
-        }
-
+        // One line box centred on the row for name, folder and letter alike.
+        let text_y = row_rect.min_y() + (row_rect.height() - font.line_height) * 0.5;
+        let deleted = entry.status == GitStatusKind::Deleted;
         let badge = entry.status.badge_str();
         let badge_color = match (entry.status, entry.is_staged) {
             (GitStatusKind::Modified, true) => theme.git.stage_modified,
@@ -4191,21 +4190,206 @@ impl ScmView {
             (GitStatusKind::Renamed, true) => theme.git.stage_renamed,
             (GitStatusKind::Renamed, false) => theme.git.renamed,
         };
+
+        let file_size = font.font_size;
+        let file_w = font.text_width_sized(&file_name, file_size);
+        let avail_file_w = (max_text_right - text_x).max(0.0);
+
+        if avail_file_w > 0.0 {
+            scene.push_text(
+                GlyphRun::new(
+                    file_name,
+                    Point::new(text_x, text_y),
+                    Rect::from_xywh(
+                        text_x,
+                        text_y,
+                        file_w.min(avail_file_w),
+                        font.line_height.min(row_rect.height()),
+                    ),
+                    badge_color,
+                    file_size,
+                )
+                .with_font_metrics(font)
+                .with_strikethrough(deleted),
+            );
+        }
+
+        if !dir_path.is_empty() {
+            let dir_x = text_x + file_w + 6.0;
+            let avail_dir_w = (max_text_right - dir_x).max(0.0);
+            if avail_dir_w > 8.0 {
+                let dir_size = font.font_size * 0.9;
+                let dir_w = font.text_width_sized(dir_path, dir_size);
+                scene.push_text(
+                    GlyphRun::new(
+                        dir_path.to_string(),
+                        Point::new(dir_x, text_y),
+                        Rect::from_xywh(
+                            dir_x,
+                            text_y,
+                            dir_w.min(avail_dir_w),
+                            font.line_height.min(row_rect.height()),
+                        ),
+                        theme.chrome.description_fg,
+                        dir_size,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
+        }
+
         scene.push_text(
             GlyphRun::new(
                 badge.to_string(),
-                Point::new(badge_x, row_rect.min_y() + 3.0),
+                Point::new(badge_x, text_y),
                 Rect::from_xywh(
                     badge_x,
-                    row_rect.min_y() + 3.0,
+                    text_y,
                     16.0,
                     font.line_height.min(row_rect.height()),
                 ),
                 badge_color,
-                font.font_size * 0.85,
+                font.font_size * 0.9,
             )
             .with_font_metrics(font),
         );
+    }
+
+    /// Whether `row` is the selected file row.
+    fn row_is_selected(&self, row: &ScmClickTarget) -> bool {
+        let Some((section, path)) = &self.selected_row else {
+            return false;
+        };
+        let (row_section, entry) = match row {
+            ScmClickTarget::RowMerge(i) => (ScmRowSection::Merge, self.repo.changes.get(*i)),
+            ScmClickTarget::RowStaged(i) => (ScmRowSection::Staged, self.repo.staged.get(*i)),
+            ScmClickTarget::RowChanges(i) => (ScmRowSection::Changes, self.repo.changes.get(*i)),
+            ScmClickTarget::RowUntracked(i) => {
+                (ScmRowSection::Untracked, self.repo.untracked.get(*i))
+            }
+            _ => return false,
+        };
+        row_section == *section && entry.is_some_and(|e| &e.path == path)
+    }
+
+    /// Whether a row's inline actions show: on the hovered row and on the selected row.
+    fn row_actions_visible(&self, row_rect: Rect) -> bool {
+        is_hovered(self.hover_pos, row_rect) || *self.selected_row_rect.read() == Some(row_rect)
+    }
+
+    /// Light the selected row (`list.inactiveSelectionBackground`) or the row under the
+    /// pointer (`list.hoverBackground`).
+    fn push_row_hover(
+        &self,
+        scene: &mut Scene,
+        row_rect: Rect,
+        row: &ScmClickTarget,
+        theme: &WorkbenchThemeStyles,
+    ) {
+        if self.row_is_selected(row) {
+            *self.selected_row_rect.write() = Some(row_rect);
+            scene.push_finite_quad(
+                Quad::new(row_rect).with_background(theme.interactive.list_inactive_selection_bg),
+            );
+        } else if is_hovered(self.hover_pos, row_rect) {
+            push_list_hover(scene, row_rect, theme);
+        }
+    }
+
+    /// A row's inline action (stage, unstage, discard): shown only while its row is hovered.
+    fn push_row_action(
+        &self,
+        scene: &mut Scene,
+        icon: &str,
+        button: Rect,
+        row_rect: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+    ) {
+        if !self.row_actions_visible(row_rect) {
+            return;
+        }
+        if is_hovered(self.hover_pos, button) {
+            push_toolbar_hover(scene, button, theme);
+        }
+        push_centered_icon(
+            scene,
+            icon,
+            button,
+            theme.interactive.icon_foreground,
+            font,
+            font.font_size * 1.2,
+        );
+    }
+
+    /// A title bar action with the toolbar hover square behind it.
+    fn push_header_icon(
+        &self,
+        scene: &mut Scene,
+        icon: &str,
+        button: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        icon_size: f32,
+    ) {
+        if is_hovered(self.hover_pos, button) {
+            push_toolbar_hover(scene, button, theme);
+        }
+        push_centered_icon(scene, icon, button, theme.sidebar_header_fg, font, icon_size);
+    }
+
+    /// The row or button under `pos` with its tooltip (file rows show path and status).
+    pub(crate) fn hover_target_at(&self, pos: Point) -> Option<HoverTarget> {
+        let targets = self.click_targets.read();
+        let below = TooltipPlacement::Below;
+        // Buttons are recorded after their row, so the last hit is the most specific.
+        let (rect, target) = targets.iter().rev().find(|(r, _)| r.contains(pos))?;
+        let tip = match target {
+            ScmClickTarget::StageItem(_) | ScmClickTarget::StageUntrackedItem(_) => {
+                Some("Stage Changes".to_string())
+            }
+            ScmClickTarget::UnstageItem(_) => Some("Unstage Changes".to_string()),
+            ScmClickTarget::DiscardItem(_) | ScmClickTarget::DiscardUntrackedItem(_) => {
+                Some("Discard Changes".to_string())
+            }
+            ScmClickTarget::RefreshButton => Some("Refresh".to_string()),
+            ScmClickTarget::SyncButton => Some("Sync Changes".to_string()),
+            ScmClickTarget::StageAllButton => Some("Stage All Changes".to_string()),
+            ScmClickTarget::UnstageAllButton => Some("Unstage All Changes".to_string()),
+            ScmClickTarget::ToggleViewModeButton => Some(match self.view_mode {
+                ScmViewMode::List => "View as Tree".to_string(),
+                ScmViewMode::Tree => "View as List".to_string(),
+            }),
+            ScmClickTarget::RowStaged(i) => self.repo.staged.get(*i).map(|e| self.row_tooltip(e)),
+            ScmClickTarget::RowChanges(i) | ScmClickTarget::RowMerge(i) => {
+                self.repo.changes.get(*i).map(|e| self.row_tooltip(e))
+            }
+            ScmClickTarget::RowUntracked(i) => {
+                self.repo.untracked.get(*i).map(|e| self.row_tooltip(e))
+            }
+            _ => None,
+        };
+        let mut hit = HoverTarget::new(format!("scm:{target:?}"), *rect);
+        if let Some(tip) = tip {
+            hit = hit.with_tooltip(tip, below);
+        }
+        Some(hit)
+    }
+
+    fn row_tooltip(&self, entry: &GitStatusEntry) -> String {
+        let path = match &self.workspace_root {
+            Some(root) if entry.path.is_relative() => root.join(&entry.path),
+            _ => entry.path.clone(),
+        };
+        let status = match entry.status {
+            GitStatusKind::Modified => "Modified",
+            GitStatusKind::Added => "Index Added",
+            GitStatusKind::Untracked => "Untracked",
+            GitStatusKind::Deleted => "Deleted",
+            GitStatusKind::Conflicted => "Conflict",
+            GitStatusKind::Renamed => "Renamed",
+        };
+        format!("{} \u{2022} {status}", path.display())
     }
 
     fn file_diff_contents(&self, entry: &GitStatusEntry) -> (String, String) {
@@ -4694,17 +4878,24 @@ fn render_tree_dir_row(
     font: &FontMetrics,
     scene: &mut Scene,
 ) {
-    let arrow = if collapsed { "▸" } else { "▾" };
-    let label = format!("{} {} ({})", arrow, dir_name, file_count);
-    scene.push_text(
-        GlyphRun::new(
-            label,
-            Point::new(row_rect.min_x() + 14.0, row_rect.min_y() + 3.0),
-            row_rect,
-            theme.sidebar_header_fg,
-            font.font_size * 0.82,
-        )
-        .with_font_metrics(font),
+    let chevron = if collapsed {
+        "chevron-right"
+    } else {
+        "chevron-down"
+    };
+    let label = format!("$({chevron}) {} ({})", dir_name, file_count);
+    let y = row_rect.min_y() + (row_rect.height() - font.line_height) * 0.5;
+    let _ = push_label_glyph_runs(
+        scene,
+        &label,
+        Point::new(row_rect.min_x() + 14.0, y),
+        row_rect,
+        font,
+        font.font_size,
+        theme.sidebar_fg,
+        false,
+        false,
+        false,
     );
 }
 
@@ -4751,7 +4942,8 @@ fn push_centered_icon(
 ) {
     let w = measure_label_width(icon_label, font, font_size);
     let x = rect.min_x() + ((rect.width() - w) * 0.5).max(0.0);
-    let y = rect.min_y() + ((rect.height() - font_size) * 0.5).max(0.0);
+    // Glyphs sit in the middle of a `line_height` box: centre that box on the rect.
+    let y = rect.min_y() + (rect.height() - font.line_height) * 0.5;
     let _ = push_label_glyph_runs(
         scene,
         icon_label,
@@ -4966,7 +5158,7 @@ mod tests {
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("SOURCE CONTROL"));
+        assert!(scene.contains_text("Source Control"));
         assert!(scene.contains_text("Open Folder"));
         assert!(!scene.contains_text("Message (Ctrl+Enter to commit)"));
         assert!(!scene.contains_text("STAGED CHANGES"));
@@ -4989,7 +5181,7 @@ mod tests {
 
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("SOURCE CONTROL: main"));
+        assert!(scene.contains_text("Source Control: main"));
         assert!(scene.contains_text("STAGED CHANGES (1)"));
 
         // Focus and type multiline message using Enter for newline and Ctrl+Enter to commit
@@ -5517,6 +5709,88 @@ mod tests {
         assert!(files.iter().any(|p| p.ends_with("app.rs")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scm_row_actions_show_only_on_hover_with_icons_and_strike_through_deletes() {
+        let mut repo = ScmRepository::empty(PathBuf::from("/repo"));
+        repo.current_branch.name = "main".to_string();
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("src/app.py"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("gone.rs"),
+            status: GitStatusKind::Deleted,
+            is_staged: false,
+        });
+        let mut scm = ScmView::new(repo);
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 640.0);
+        let font = FontMetrics::default_ui();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let add = rustcode_platform::render::codicon("add").unwrap().to_string();
+        let discard = rustcode_platform::render::codicon("discard").unwrap().to_string();
+        let count = |scene: &Scene, glyph: &str| {
+            scene.glyph_runs().iter().filter(|r| r.text == glyph).count()
+        };
+
+        let mut idle = Scene::new();
+        scm.render(bounds, &theme, &font, &mut idle);
+        // Only the title bar's Stage All "+" is drawn; no row shows its actions.
+        assert_eq!(count(&idle, &add), 1);
+        assert_eq!(count(&idle, &discard), 0);
+        let deleted = idle
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text == "gone.rs")
+            .expect("deleted row");
+        assert!(deleted.strikethrough);
+        // Each row has a file icon before its name.
+        assert!(idle.glyph_runs().iter().any(|r| r.font_family == "seti"));
+
+        let row = scm.target_rect(ScmClickTarget::RowChanges(0)).expect("row");
+        scm.hover_pos = Some(Point::new(row.min_x() + 40.0, row.min_y() + 5.0));
+        let mut hovered = Scene::new();
+        scm.render(bounds, &theme, &font, &mut hovered);
+        assert_eq!(count(&hovered, &add), 2);
+        assert_eq!(count(&hovered, &discard), 1);
+        assert!(hovered
+            .quads()
+            .iter()
+            .any(|q| q.bounds == row && q.background == Some(theme.list_hover_bg)));
+
+        // The "+" and the status letter share the row's vertical centre.
+        let plus = hovered
+            .glyph_runs()
+            .into_iter()
+            .rfind(|r| r.text == add)
+            .cloned()
+            .expect("row +");
+        let letter = hovered
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text == "M" && r.origin.y >= row.min_y() - 1.0 && r.origin.y < row.max_y())
+            .cloned()
+            .expect("M letter");
+        let centre = |r: &GlyphRun| r.origin.y + r.line_height.unwrap_or(0.0) * 0.5;
+        assert!((centre(&plus) - centre(&letter)).abs() < 0.51);
+        assert!((centre(&letter) - (row.min_y() + row.height() * 0.5)).abs() < 0.51);
+
+        let tip = scm
+            .hover_target_at(Point::new(row.min_x() + 40.0, row.min_y() + 5.0))
+            .and_then(|t| t.tooltip)
+            .expect("row tooltip");
+        assert!(tip.contains("app.py") && tip.ends_with("Modified"));
+
+        // The selected row keeps its actions after the pointer leaves.
+        scm.selected_row = Some((ScmRowSection::Changes, PathBuf::from("src/app.py")));
+        scm.hover_pos = None;
+        let mut selected = Scene::new();
+        scm.render(bounds, &theme, &font, &mut selected);
+        assert_eq!(count(&selected, &add), 2);
+        assert!(selected.quads().iter().any(|q| q.bounds == row
+            && q.background == Some(theme.interactive.list_inactive_selection_bg)));
     }
 
     #[test]

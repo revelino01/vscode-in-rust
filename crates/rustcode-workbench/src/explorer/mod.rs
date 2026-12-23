@@ -15,6 +15,10 @@ pub use outline::{
     symbol_kind_codicon, OutlineRow, OutlineSectionState, OutlineSortOrder, OutlineSymbolNode,
 };
 
+use crate::hover::{
+    is_hovered, push_list_hover, push_toolbar_hover, toolbar_hover_rect, HoverTarget,
+    TooltipPlacement,
+};
 use crate::text_input::{TextInputRenderStyle, TextInputState};
 use parking_lot::RwLock;
 use rustcode_base::context_key::ContextKeyService;
@@ -1311,6 +1315,10 @@ fn row_indent(depth: usize) -> f32 {
     }
 }
 
+/// Path of the layout-only row that holds the name box of a new file or folder. No real
+/// path holds a NUL.
+const NEW_ENTRY_ROW_PATH: &str = "\0explorer-new-entry";
+
 const CONTRIB_CHEVRON_WIDTH: f32 = 16.0;
 const CONTRIB_CHECKBOX_SIZE: f32 = 14.0;
 const CONTRIB_CHECKBOX_GAP: f32 = 6.0;
@@ -1374,6 +1382,9 @@ pub struct TimelineSectionState {
     pub selected_history_id: Option<String>,
     pub show_local_history: bool,
     pub show_git_history: bool,
+    /// Set by Open Timeline: the file shown, and the active editor's URI at that moment.
+    /// The Timeline follows the active editor again once that changes.
+    pub opened_for: Option<(PathBuf, Option<String>)>,
 }
 
 impl Default for TimelineSectionState {
@@ -1387,6 +1398,7 @@ impl Default for TimelineSectionState {
             selected_history_id: None,
             show_local_history: true,
             show_git_history: true,
+            opened_for: None,
         }
     }
 }
@@ -1850,6 +1862,8 @@ pub struct FileExplorerView {
     pub render_indent_guides: IndentGuidesMode,
     /// Whether the pointer is currently hovering the file tree (used by `IndentGuidesMode::OnHover`).
     pub tree_hovered: bool,
+    /// Pointer position while it rests over the Explorer (row and toolbar hover).
+    pub hover_pos: Option<Point>,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
     /// `workbench.tree.enableStickyScroll`: keep parent folders at the top while scrolling.
@@ -1915,6 +1929,7 @@ impl FileExplorerView {
             auto_reveal: AutoRevealMode::True,
             render_indent_guides: IndentGuidesMode::Always,
             tree_hovered: false,
+            hover_pos: None,
             compact_folders: false,
             sticky_scroll: true,
             sticky_scroll_max: 7,
@@ -2429,6 +2444,85 @@ impl FileExplorerView {
         })
     }
 
+    /// Where the row of a new file or folder goes in `rows`, with its depth. VS Code puts a
+    /// new folder first among its folder's children and a new file first among the files.
+    fn new_entry_row_index(&self, rows: &[ExplorerRow]) -> Option<(usize, usize)> {
+        let (target_dir, is_folder) = match &self.input_mode {
+            ExplorerInputMode::NewFile { target_dir, .. } => (target_dir, false),
+            ExplorerInputMode::NewFolder { target_dir, .. } => (target_dir, true),
+            _ => return None,
+        };
+        let dir_index = rows.iter().position(|row| {
+            row.is_dir
+                && row.is_expanded
+                && rustcode_platform::paths_equivalent(&row.path, target_dir)
+        })?;
+        let depth = rows[dir_index].depth;
+        let files_first = matches!(
+            self.model.sort_order,
+            ExplorerSortOrder::Mixed | ExplorerSortOrder::FilesFirst
+        );
+        let mut index = dir_index + 1;
+        if !is_folder && !files_first {
+            while rows
+                .get(index)
+                .is_some_and(|row| row.depth > depth && (row.depth > depth + 1 || row.is_dir))
+            {
+                index += 1;
+            }
+        }
+        Some((index, depth + 1))
+    }
+
+    /// X offset of a row's label from the row's left edge: indent, twistie and file icon.
+    fn row_label_offset(&self, depth: usize) -> f32 {
+        let arrows = if self.file_icons.hides_explorer_arrows() {
+            4.0
+        } else {
+            18.0
+        };
+        let icon = if self.file_icons.enabled() {
+            rustcode_platform::render::FILE_ICON_ADVANCE
+        } else {
+            0.0
+        };
+        row_indent(depth) + arrows + icon
+    }
+
+    /// Scroll so the row being edited (`row_index` in [`Self::flattened_rows`]) shows.
+    fn scroll_row_into_view(&mut self, row_index: usize) {
+        let view_h = {
+            let b = *self.last_bounds.read();
+            if b.is_finite_positive() {
+                (b.height() - 60.0).max(ROW_HEIGHT)
+            } else {
+                300.0
+            }
+        };
+        let top = row_index as f32 * ROW_HEIGHT;
+        if top < self.scroll_top {
+            self.scroll_top = top;
+        } else if top + ROW_HEIGHT > self.scroll_top + view_h {
+            self.scroll_top = (top + ROW_HEIGHT - view_h).max(0.0);
+        }
+    }
+
+    /// Expand the folder a new entry goes in and bring its row into view.
+    fn reveal_new_entry_row(&mut self) {
+        let (ExplorerInputMode::NewFile { target_dir, .. }
+        | ExplorerInputMode::NewFolder { target_dir, .. }) = &self.input_mode
+        else {
+            return;
+        };
+        let target_dir = target_dir.clone();
+        self.model.expanded_paths.insert(target_dir.clone());
+        self.model.load_lazy_children(&target_dir);
+        let rows = self.flattened_rows();
+        if let Some((index, _)) = self.new_entry_row_index(&rows) {
+            self.scroll_row_into_view(index);
+        }
+    }
+
     pub fn start_new_file(&mut self) -> bool {
         let Some(target_dir) = self.resolve_target_dir() else {
             return false;
@@ -2439,6 +2533,7 @@ impl FileExplorerView {
             buffer: String::new(),
             error: None,
         };
+        self.reveal_new_entry_row();
         true
     }
 
@@ -2452,6 +2547,7 @@ impl FileExplorerView {
             buffer: String::new(),
             error: None,
         };
+        self.reveal_new_entry_row();
         true
     }
 
@@ -2689,6 +2785,29 @@ impl FileExplorerView {
 
     pub fn cancel_permanent_delete_fallback(&mut self) {
         self.pending_permanent_delete_fallback = None;
+    }
+
+    /// The name box lost focus: create or rename with a valid name, otherwise cancel, as
+    /// VS Code does. Returns whether something was created or renamed.
+    pub fn blur_inline_input(&mut self) -> bool {
+        let buffer = match &self.input_mode {
+            ExplorerInputMode::NewFile { buffer, .. }
+            | ExplorerInputMode::NewFolder { buffer, .. }
+            | ExplorerInputMode::Rename { buffer, .. } => buffer.clone(),
+            _ => {
+                self.input_mode = ExplorerInputMode::None;
+                return false;
+            }
+        };
+        if !buffer.trim().is_empty() && self.validate_inline_input().is_none() {
+            let before = self.last_action.clone();
+            self.submit_inline_input();
+            if matches!(self.input_mode, ExplorerInputMode::None) {
+                return self.last_action != before;
+            }
+        }
+        self.input_mode = ExplorerInputMode::None;
+        false
     }
 
     fn submit_inline_input(&mut self) {
@@ -2973,6 +3092,49 @@ impl FileExplorerView {
         CursorShape::Default
     }
 
+    /// The row or toolbar button under `pos`, with its tooltip (a row shows its full path).
+    pub fn hover_target_at(&self, pos: Point, bounds: Rect) -> Option<HoverTarget> {
+        if !bounds.contains(pos) || self.drag_state.is_some() {
+            return None;
+        }
+        let font = self.last_font.read().clone();
+        let layout = self.compute_layout(bounds, &font);
+        let below = TooltipPlacement::Below;
+        for (rect, key, tip) in [
+            (layout.menu_rect, "menu", "Views and More Actions..."),
+            (layout.new_file_rect, "new-file", "New File..."),
+            (layout.new_folder_rect, "new-folder", "New Folder..."),
+            (layout.refresh_rect, "refresh", "Refresh Explorer"),
+            (layout.collapse_rect, "collapse", "Collapse Folders in Explorer"),
+        ] {
+            if rect.is_finite_positive() && rect.contains(pos) {
+                return Some(
+                    HoverTarget::new(format!("explorer:tool:{key}"), toolbar_hover_rect(rect))
+                        .with_tooltip(tip, below),
+                );
+            }
+        }
+        if let Some((entry, rect)) = layout.open_rows.iter().find(|(_, r)| r.contains(pos)) {
+            let mut target = HoverTarget::new(format!("explorer:open:{}", entry.uri), *rect);
+            let path = rustcode_platform::file_uri_to_path(&entry.uri);
+            if path.is_absolute() {
+                target = target.with_tooltip(path.display().to_string(), below);
+            }
+            return Some(target);
+        }
+        if !layout.file_tree_rect.contains(pos) {
+            return None;
+        }
+        layout
+            .file_rows
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(row, rect)| {
+                HoverTarget::new(format!("explorer:row:{}", row.path.display()), *rect)
+                    .with_tooltip(row.path.display().to_string(), below)
+            })
+    }
+
     fn compute_layout(&self, bounds: Rect, _font: &FontMetrics) -> ExplorerLayout {
         let safe_bounds = if bounds.is_finite_positive() {
             bounds
@@ -3049,23 +3211,10 @@ impl FileExplorerView {
         }
 
         match &self.input_mode {
-            ExplorerInputMode::NewFile { error, .. }
-            | ExplorerInputMode::NewFolder { error, .. }
-            | ExplorerInputMode::Rename { error, .. } => {
-                let ih = 24.0f32.min((safe_bounds.max_y() - cur_y).max(0.0));
-                let r = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), ih)
-                    .clamp_to_bounds(safe_bounds);
-                inline_input_rect = Some(r);
-                cur_y = r.max_y();
-
-                if error.is_some() && cur_y < safe_bounds.max_y() {
-                    let eh = 20.0f32.min((safe_bounds.max_y() - cur_y).max(0.0));
-                    let er = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), eh)
-                        .clamp_to_bounds(safe_bounds);
-                    inline_error_rect = Some(er);
-                    cur_y = er.max_y();
-                }
-            }
+            // New File, New Folder and Rename edit on the tree row itself; see below.
+            ExplorerInputMode::NewFile { .. }
+            | ExplorerInputMode::NewFolder { .. }
+            | ExplorerInputMode::Rename { .. } => {}
             ExplorerInputMode::ConfirmDelete { .. } => {
                 let ch = 44.0f32.min((safe_bounds.max_y() - cur_y).max(0.0));
                 let cr = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), ch)
@@ -3127,11 +3276,30 @@ impl FileExplorerView {
         )
         .clamp_to_bounds(safe_bounds);
 
-        let all_file_rows = if self.show_folders {
+        let mut all_file_rows = if self.show_folders {
             self.flattened_rows()
         } else {
             Vec::new()
         };
+        // A new file or folder gets a row of its own under its folder, as in VS Code.
+        let new_entry_index = self.new_entry_row_index(&all_file_rows);
+        if let Some((index, depth)) = new_entry_index {
+            all_file_rows.insert(
+                index,
+                ExplorerRow {
+                    path: PathBuf::from(NEW_ENTRY_ROW_PATH),
+                    name: String::new(),
+                    is_dir: matches!(self.input_mode, ExplorerInputMode::NewFolder { .. }),
+                    depth,
+                    is_expanded: false,
+                    is_selected: false,
+                    has_nested: false,
+                    is_symlink: false,
+                    is_broken_symlink: false,
+                    is_filter_match: false,
+                },
+            );
+        }
         let row_h = ROW_HEIGHT;
 
         type ContribSnapshot = (
@@ -3240,11 +3408,9 @@ impl FileExplorerView {
             ));
         }
 
-        if self.show_timeline
-            && (self.timeline.file_path.is_some()
-                || !self.timeline.commits.is_empty()
-                || !self.timeline.local_history.is_empty())
-        {
+        // Like Outline, the Timeline pane stays in place when the active editor has no file
+        // (e.g. Settings), so the side bar layout does not jump.
+        if self.show_timeline {
             let flat_items = if self.timeline.collapsed {
                 Vec::new()
             } else {
@@ -3294,11 +3460,16 @@ impl FileExplorerView {
                     }
                 }
                 if entries.is_empty() {
+                    let label = if self.timeline.file_path.is_some() {
+                        "No commits yet"
+                    } else {
+                        "The active editor cannot provide timeline information."
+                    };
                     entries.push((
                         ContributedTreeNode {
                             node_id: "__empty__".to_string(),
                             rpc_element_id: "__empty__".to_string(),
-                            label: "No commits yet".to_string(),
+                            label: label.to_string(),
                             description: None,
                             tooltip: None,
                             collapsible_state: TreeItemCollapsibleState::None,
@@ -3478,6 +3649,56 @@ impl FileExplorerView {
             }
             file_rows.push((row, band(row_y.max(scroll_rect.min_y()), row_y + row_h)));
             row_tops.push(row_y);
+        }
+
+        // The edited row: the placeholder for a new entry, or the row being renamed.
+        let edited_row = match &self.input_mode {
+            ExplorerInputMode::NewFile { .. } | ExplorerInputMode::NewFolder { .. } => file_rows
+                .iter()
+                .position(|(row, _)| row.path.as_os_str() == NEW_ENTRY_ROW_PATH),
+            ExplorerInputMode::Rename { target_path, .. } => file_rows
+                .iter()
+                .position(|(row, _)| rustcode_platform::paths_equivalent(&row.path, target_path)),
+            _ => None,
+        };
+        if !matches!(
+            self.input_mode,
+            ExplorerInputMode::None | ExplorerInputMode::ConfirmDelete { .. }
+        ) {
+            let (row_x, row_top, depth) = match edited_row {
+                Some(i) => (file_rows[i].1.min_x(), row_tops[i], file_rows[i].0.depth),
+                // Not on screen (a filter hides it): edit over the top of the tree instead.
+                None => (scroll_rect.min_x(), scroll_rect.min_y(), 1),
+            };
+            let input_x = (row_x + self.row_label_offset(depth) - 3.0)
+                .min(file_tree_rect.max_x())
+                .max(file_tree_rect.min_x());
+            let input = Rect::from_xywh(
+                input_x,
+                row_top,
+                (file_tree_rect.max_x() - 4.0 - input_x).max(0.0),
+                row_h,
+            );
+            inline_input_rect = Some(input);
+            let has_error = matches!(
+                &self.input_mode,
+                ExplorerInputMode::NewFile { error: Some(_), .. }
+                    | ExplorerInputMode::NewFolder { error: Some(_), .. }
+                    | ExplorerInputMode::Rename { error: Some(_), .. }
+            );
+            if has_error {
+                // The message hangs under the box, over the rows below it.
+                inline_error_rect = Some(Rect::from_xywh(
+                    input.min_x(),
+                    input.max_y(),
+                    input.width(),
+                    20.0,
+                ));
+            }
+        }
+        if let Some(i) = edited_row.filter(|_| new_entry_index.is_some()) {
+            file_rows.remove(i);
+            row_tops.remove(i);
         }
 
         let mut contrib_sections = Vec::with_capacity(contrib_snapshots.len());
@@ -3747,6 +3968,123 @@ impl FileExplorerView {
     }
 }
 
+impl FileExplorerView {
+    /// The name box of New File, New Folder and Rename, on the edited row, with any
+    /// validation message under it.
+    fn render_inline_name_box(
+        &self,
+        input_rect: Option<Rect>,
+        error_rect: Option<Rect>,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        let (buffer, error) = match &self.input_mode {
+            ExplorerInputMode::NewFile { buffer, error, .. }
+            | ExplorerInputMode::NewFolder { buffer, error, .. }
+            | ExplorerInputMode::Rename { buffer, error, .. } => (buffer, error),
+            _ => return,
+        };
+        let Some(ir) = input_rect.filter(|r| r.width() > 0.0 && r.height() > 0.0) else {
+            return;
+        };
+        // A new entry's row shows the icon its name will get, as VS Code does.
+        if let ExplorerInputMode::NewFile { .. } | ExplorerInputMode::NewFolder { .. } =
+            &self.input_mode
+        {
+            if self.file_icons.enabled() {
+                let icon_x = ir.min_x() + 3.0 - rustcode_platform::render::FILE_ICON_ADVANCE;
+                let origin = Point::new(icon_x, ir.min_y());
+                if matches!(self.input_mode, ExplorerInputMode::NewFolder { .. }) {
+                    self.file_icons.push_folder(
+                        scene,
+                        buffer,
+                        false,
+                        false,
+                        origin,
+                        ir.height(),
+                        font.font_size,
+                        theme.sidebar_fg,
+                    );
+                } else {
+                    self.file_icons.push(
+                        scene,
+                        buffer,
+                        origin,
+                        ir.height(),
+                        font.font_size,
+                        theme.sidebar_fg,
+                    );
+                }
+            }
+        }
+        let border_col = if error.is_some() {
+            theme.editor_error_foreground
+        } else {
+            theme.focus_border
+        };
+        scene.push_finite_quad(
+            Quad::new(ir)
+                .with_background(theme.command_palette_bg)
+                .with_border(border_col, 1.0),
+        );
+        let field_rect = Rect::from_xywh(
+            ir.min_x() + 3.0,
+            ir.min_y() + 1.0,
+            (ir.width() - 6.0).max(0.0),
+            (ir.height() - 2.0).max(0.0),
+        );
+        let style = TextInputRenderStyle {
+            placeholder: "",
+            font_size: font.font_size,
+            text_color: theme.sidebar_fg,
+            placeholder_color: theme.breadcrumb_fg,
+            selection_bg: theme.list_active_selection_bg,
+            selection_fg: theme.sidebar_fg,
+            caret_color: theme.sidebar_fg,
+            focused: true,
+            caret_visible: true,
+        };
+        if buffer.contains('\0') {
+            let display = buffer.replace('\0', "\u{2400}");
+            self.inline_input_state
+                .render(&display, field_rect, font, &style, scene);
+        } else {
+            self.inline_input_state
+                .render(buffer, field_rect, font, &style, scene);
+        }
+
+        if let (Some(err), Some(er)) = (error, error_rect) {
+            if er.width() > 0.0 && er.height() > 0.0 {
+                scene.push_finite_quad(
+                    Quad::new(er)
+                        .with_background(theme.command_palette_bg)
+                        .with_border(theme.editor_error_foreground, 1.0),
+                );
+                let ex = (er.min_x() + 4.0).min(er.max_x());
+                let ey = er.min_y() + ((er.height() - font.line_height) * 0.5).max(0.0);
+                let clamped = Rect::from_xywh(
+                    ex,
+                    ey,
+                    (er.max_x() - ex - 4.0).max(0.0),
+                    font.line_height.min(er.height()),
+                )
+                .clamp_to_bounds(er);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        err.clone(),
+                        Point::new(ex, ey),
+                        clamped,
+                        theme.sidebar_fg,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
+        }
+    }
+}
+
 impl View for FileExplorerView {
     fn render(
         &self,
@@ -3768,7 +4106,7 @@ impl View for FileExplorerView {
 
         let layout = self.compute_layout(bounds, font);
 
-        // Header ("EXPLORER" + "+F" + "+D")
+        // Header ("Explorer" + "+F" + "+D")
         if layout.header_rect.width() > 0.0 && layout.header_rect.height() > 0.0 {
             let title_x = (layout.header_rect.min_x() + 12.0).min(layout.header_rect.max_x());
             let title_y = layout.header_rect.min_y()
@@ -3784,7 +4122,7 @@ impl View for FileExplorerView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        self.localizer.t("explorer.title", "EXPLORER").to_uppercase(),
+                        self.localizer.t("explorer.title", "Explorer"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
@@ -3794,6 +4132,9 @@ impl View for FileExplorerView {
                 );
             }
 
+            if is_hovered(self.hover_pos, layout.menu_rect) {
+                push_toolbar_hover(scene, toolbar_hover_rect(layout.menu_rect), theme);
+            }
             draw_icon(scene, "ellipsis", layout.menu_rect, theme, font);
         }
 
@@ -3835,6 +4176,8 @@ impl View for FileExplorerView {
                     q = q.with_border_edges(theme.activity_bar_active_border, Edges::all(1.0));
                 }
                 scene.push_finite_quad(q);
+            } else if is_hovered(self.hover_pos, *rect) {
+                push_list_hover(scene, *rect, theme);
             }
             let mark = if entry.dirty {
                 "circle-filled"
@@ -3914,104 +4257,12 @@ impl View for FileExplorerView {
             }
         }
 
-        // Inline input or ConfirmDelete / Trash Fallback banner
+        // ConfirmDelete / Trash Fallback banner
         match &self.input_mode {
-            ExplorerInputMode::NewFile { buffer, error, .. }
-            | ExplorerInputMode::NewFolder { buffer, error, .. }
-            | ExplorerInputMode::Rename { buffer, error, .. } => {
-                if let Some(ir) = layout.inline_input_rect {
-                    if ir.width() > 0.0 && ir.height() > 0.0 {
-                        let prefix = match &self.input_mode {
-                            ExplorerInputMode::NewFile { .. } => "New File: ",
-                            ExplorerInputMode::NewFolder { .. } => "New Folder: ",
-                            ExplorerInputMode::Rename { .. } => "Rename: ",
-                            _ => "",
-                        };
-                        let border_col = if error.is_some() {
-                            theme.editor_error_foreground
-                        } else {
-                            theme.activity_bar_active_border
-                        };
-                        scene.push_finite_quad(
-                            Quad::new(ir)
-                                .with_background(theme.command_palette_bg)
-                                .with_border(border_col, 1.0),
-                        );
-                        let tx = (ir.min_x() + 8.0).min(ir.max_x());
-                        let ty = ir.min_y() + ((ir.height() - font.line_height) * 0.5).max(0.0);
-                        let prefix_w = font.text_width_sized(prefix, font.font_size * 0.9);
-                        let prefix_rect = Rect::from_xywh(
-                            tx,
-                            ty,
-                            prefix_w.min((ir.max_x() - tx - 4.0).max(0.0)),
-                            font.line_height.min(ir.height()),
-                        )
-                        .clamp_to_bounds(ir);
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                prefix.to_string(),
-                                Point::new(tx, ty),
-                                prefix_rect,
-                                theme.breadcrumb_fg,
-                                font.font_size * 0.9,
-                            )
-                            .with_font_metrics(font),
-                        );
-                        let field_x = (tx + prefix_w).min(ir.max_x());
-                        let field_rect = Rect::from_xywh(
-                            field_x,
-                            ir.min_y() + 1.0,
-                            (ir.max_x() - field_x - 4.0).max(0.0),
-                            (ir.height() - 2.0).max(0.0),
-                        );
-                        let style = TextInputRenderStyle {
-                            placeholder: "",
-                            font_size: font.font_size * 0.9,
-                            text_color: theme.sidebar_fg,
-                            placeholder_color: theme.breadcrumb_fg,
-                            selection_bg: theme.list_active_selection_bg,
-                            selection_fg: theme.sidebar_fg,
-                            caret_color: theme.sidebar_fg,
-                            focused: true,
-                            caret_visible: true,
-                        };
-                        if buffer.contains('\0') {
-                            let display = buffer.replace('\0', "\u{2400}");
-                            self.inline_input_state
-                                .render(&display, field_rect, font, &style, scene);
-                        } else {
-                            self.inline_input_state
-                                .render(buffer, field_rect, font, &style, scene);
-                        }
-                    }
-                }
-                if let (Some(err), Some(er)) = (error, layout.inline_error_rect) {
-                    if er.width() > 0.0 && er.height() > 0.0 {
-                        scene.push_finite_quad(
-                            Quad::new(er).with_background(theme.editor_background),
-                        );
-                        let ex = (er.min_x() + 8.0).min(er.max_x());
-                        let ey = er.min_y() + ((er.height() - font.line_height) * 0.5).max(0.0);
-                        let clamped = Rect::from_xywh(
-                            ex,
-                            ey,
-                            (er.max_x() - ex - 4.0).max(0.0),
-                            font.line_height.min(er.height()),
-                        )
-                        .clamp_to_bounds(er);
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                err.clone(),
-                                Point::new(ex, ey),
-                                clamped,
-                                theme.editor_error_foreground,
-                                font.font_size * 0.85,
-                            )
-                            .with_font_metrics(font),
-                        );
-                    }
-                }
-            }
+            // Drawn over the tree rows, below.
+            ExplorerInputMode::NewFile { .. }
+            | ExplorerInputMode::NewFolder { .. }
+            | ExplorerInputMode::Rename { .. } => {}
             ExplorerInputMode::None if self.pending_permanent_delete_fallback.is_some() => {
                 if let (Some(fb), Some(cr)) =
                     (&self.pending_permanent_delete_fallback, layout.confirm_rect)
@@ -4198,6 +4449,8 @@ impl View for FileExplorerView {
                 scene.push_finite_quad(
                     Quad::new(row_rect).with_background(theme.list_active_selection_bg),
                 );
+            } else if self.drag_state.is_none() && is_hovered(self.hover_pos, visible) {
+                push_list_hover(scene, row_rect, theme);
             }
             if self
                 .hovered_drop_dir
@@ -4211,6 +4464,8 @@ impl View for FileExplorerView {
                 );
             }
 
+            // Text, chevrons and badges share one line box centred on the row.
+            let text_y = row_rect.min_y() + (row_rect.height() - font.line_height) * 0.5;
             let max_indent = (row_rect.width() - 48.0).max(0.0);
             let indent_offset = row_indent(row.depth).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
@@ -4253,7 +4508,7 @@ impl View for FileExplorerView {
                 let _ = push_label_glyph_runs(
                     scene,
                     chevron,
-                    Point::new(indent_x, row_rect.min_y()),
+                    Point::new(indent_x, text_y),
                     row_rect,
                     font,
                     font.font_size,
@@ -4273,7 +4528,7 @@ impl View for FileExplorerView {
                     let _ = push_label_glyph_runs(
                         scene,
                         chevron,
-                        Point::new(indent_x, row_rect.min_y()),
+                        Point::new(indent_x, text_y),
                         row_rect,
                         font,
                         font.font_size,
@@ -4324,7 +4579,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         badge.to_string(),
-                        Point::new(badge_x, row_rect.min_y()),
+                        Point::new(badge_x, text_y),
                         Rect::from_xywh(badge_x, row_rect.min_y(), 14.0, row_rect.height()),
                         git_color(status, theme),
                         font.font_size * 0.9,
@@ -4353,7 +4608,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         count_str,
-                        Point::new(dx, row_rect.min_y()),
+                        Point::new(dx, text_y),
                         Rect::from_xywh(dx, row_rect.min_y(), 18.0, row_rect.height()),
                         diag_color,
                         font.font_size * 0.85,
@@ -4368,7 +4623,7 @@ impl View for FileExplorerView {
                 scene.push_finite_text(
                     GlyphRun::new(
                         sym_marker.to_string(),
-                        Point::new(sx, row_rect.min_y()),
+                        Point::new(sx, text_y),
                         Rect::from_xywh(sx, row_rect.min_y(), 18.0, row_rect.height()),
                         if row.is_broken_symlink {
                             theme.editor_error_foreground
@@ -4397,7 +4652,7 @@ impl View for FileExplorerView {
                 .min((row_rect.max_x() - label_x).max(0.0));
             let text_rect = Rect::from_xywh(
                 label_x,
-                row_rect.min_y(),
+                text_y,
                 label_w,
                 font.line_height.min(row_rect.height()),
             )
@@ -4405,7 +4660,7 @@ impl View for FileExplorerView {
             scene.push_finite_text(
                 GlyphRun::new(
                     display_name,
-                    Point::new(label_x, row_rect.min_y()),
+                    Point::new(label_x, text_y),
                     text_rect,
                     label_color,
                     font.font_size,
@@ -4421,6 +4676,13 @@ impl View for FileExplorerView {
         if scrolling {
             scene.pop_clip();
         }
+        self.render_inline_name_box(
+            layout.inline_input_rect,
+            layout.inline_error_rect,
+            theme,
+            font,
+            scene,
+        );
         // The edge of the pinned folders.
         if layout.pinned_rows > layout.header_rows {
             scene.push_finite_quad(
@@ -4439,6 +4701,9 @@ impl View for FileExplorerView {
             (layout.refresh_rect, "refresh"),
             (layout.collapse_rect, "collapse-all"),
         ] {
+            if is_hovered(self.hover_pos, rect) {
+                push_toolbar_hover(scene, toolbar_hover_rect(rect), theme);
+            }
             draw_icon(scene, name, rect, theme, font);
         }
 
@@ -4755,7 +5020,10 @@ impl View for FileExplorerView {
                     {
                         return EventResult::Consumed;
                     }
-                    self.input_mode = ExplorerInputMode::None;
+                    // Clicking away keeps a valid name, as VS Code does on blur.
+                    if self.blur_inline_input() {
+                        return EventResult::Consumed;
+                    }
                 }
 
                 // Contributed TreeView, Outline & Timeline sections
@@ -5614,7 +5882,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("main.rs"));
 
         // Click row 2 (main.rs) -> OpenFile action
@@ -6119,6 +6387,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_dir);
     }
 
+    /// Hand-test note P10: the Timeline pane stays while the active editor has no file
+    /// (Settings), so the side bar does not jump.
+    #[test]
+    fn timeline_section_stays_without_a_file() {
+        let mut view = FileExplorerView::default();
+        view.set_timeline(None, Vec::new());
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(Rect::from_xywh(0.0, 0.0, 300.0, 700.0), &theme, &font, &mut scene);
+        assert!(scene.contains_text("TIMELINE"));
+    }
+
     #[test]
     fn test_explorer_timeline_renders_and_emits_select_commit() {
         use rustcode_platform::render::{codicon, CODICON_FONT_FAMILY};
@@ -6601,6 +6882,123 @@ mod tests {
     }
 
     #[test]
+    fn test_explorer_name_box_edits_on_the_row_itself() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_inline_row_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src").join("lib.rs"), "").unwrap();
+        std::fs::write(tmp.join("b.txt"), "b").unwrap();
+        std::fs::write(tmp.join("z.txt"), "z").unwrap();
+
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![FileTreeNode::from_path(tmp.clone())]);
+        let mut view = FileExplorerView::new(explorer);
+        view.model.expanded_paths.insert(tmp.clone());
+        view.model.refresh_from_disk();
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let key = |v: &mut FileExplorerView, code: KeyCode| {
+            v.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(code, Modifiers::none())),
+                bounds,
+            );
+        };
+        let type_text = |v: &mut FileExplorerView, s: &str| {
+            for ch in s.chars() {
+                v.handle_event(
+                    &InputEvent::KeyDown(
+                        KeyEvent::new(KeyCode::Char(ch), Modifiers::none())
+                            .with_text(ch.to_string()),
+                    ),
+                    bounds,
+                );
+            }
+        };
+        let row_top = |v: &FileExplorerView, path: &Path| {
+            let layout = v.compute_layout(bounds, &font);
+            layout
+                .file_rows
+                .iter()
+                .zip(&layout.row_tops)
+                .find(|((row, _), _)| rustcode_platform::paths_equivalent(&row.path, path))
+                .map(|(_, top)| *top)
+        };
+
+        // Rename: the box sits on the file's own row, with the name's stem selected.
+        let b_top = row_top(&view, &tmp.join("b.txt")).unwrap();
+        view.model.select_single(tmp.join("b.txt"));
+        assert!(view.start_rename());
+        let layout = view.compute_layout(bounds, &font);
+        let input = layout.inline_input_rect.unwrap();
+        assert_eq!(input.min_y(), b_top);
+        assert_eq!(input.height(), ROW_HEIGHT);
+        assert!(input.min_x() > row_indent(1));
+        assert_eq!(view.inline_input_state.selection_range("b.txt"), (0, 1));
+        assert_eq!(row_top(&view, &tmp.join("z.txt")), Some(b_top + ROW_HEIGHT));
+
+        // A name that exists shows its message under the box; Escape cancels.
+        type_text(&mut view, "z");
+        let layout = view.compute_layout(bounds, &font);
+        let error = layout.inline_error_rect.unwrap();
+        assert_eq!(error.min_y(), input.max_y());
+        assert!(matches!(
+            &view.input_mode,
+            ExplorerInputMode::Rename { error: Some(e), .. } if e == "Already exists"
+        ));
+        key(&mut view, KeyCode::Escape);
+        assert_eq!(view.input_mode, ExplorerInputMode::None);
+        assert!(tmp.join("b.txt").exists());
+
+        // Enter commits a valid name.
+        assert!(view.start_rename());
+        type_text(&mut view, "c");
+        key(&mut view, KeyCode::Enter);
+        assert_eq!(view.input_mode, ExplorerInputMode::None);
+        assert!(tmp.join("c.txt").exists() && !tmp.join("b.txt").exists());
+
+        // New File under the workspace folder: a row of its own after the folders, so the
+        // files below move down one row.
+        let src_top = row_top(&view, &tmp.join("src")).unwrap();
+        view.model.select_single(tmp.clone());
+        assert!(view.start_new_file());
+        let layout = view.compute_layout(bounds, &font);
+        let input = layout.inline_input_rect.unwrap();
+        assert_eq!(input.min_y(), src_top + ROW_HEIGHT);
+        assert!(layout
+            .file_rows
+            .iter()
+            .all(|(row, _)| row.path.as_os_str() != NEW_ENTRY_ROW_PATH));
+        assert_eq!(row_top(&view, &tmp.join("c.txt")), Some(input.max_y()));
+        key(&mut view, KeyCode::Escape);
+        assert_eq!(row_top(&view, &tmp.join("c.txt")), Some(src_top + ROW_HEIGHT));
+
+        // New Folder in a collapsed folder opens it and goes first, one level deeper.
+        view.model.select_single(tmp.join("src"));
+        assert!(view.start_new_folder());
+        let layout = view.compute_layout(bounds, &font);
+        let input = layout.inline_input_rect.unwrap();
+        assert_eq!(input.min_y(), src_top + ROW_HEIGHT);
+        assert!(input.min_x() > row_indent(2));
+        assert_eq!(
+            row_top(&view, &tmp.join("src").join("lib.rs")),
+            Some(input.max_y())
+        );
+
+        // Clicking away keeps a valid name; an empty one is dropped.
+        type_text(&mut view, "util");
+        assert!(view.blur_inline_input());
+        assert!(tmp.join("src").join("util").is_dir());
+        assert!(matches!(view.last_action, Some(ExplorerAction::CreateFolder(_))));
+        assert!(view.start_new_file());
+        assert!(!view.blur_inline_input());
+        assert_eq!(view.input_mode, ExplorerInputMode::None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_explorer_inline_crud_rejects_nul_byte_in_new_file_and_rename() {
         let tmp = std::env::temp_dir().join(format!(
             "rustcode_exp_nul_reject_{}",
@@ -6968,6 +7366,71 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_row_and_toolbar_hover_use_vscode_hover_colours_and_path_tooltip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.py");
+        std::fs::write(&file, "print(1)").unwrap();
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(root.clone())];
+        model.expanded_paths.insert(root.clone());
+        let mut view = FileExplorerView::new(model);
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        let layout = view.compute_layout(bounds, &font);
+        let (_, row_rect) = layout
+            .file_rows
+            .iter()
+            .find(|(r, _)| r.path == file)
+            .cloned()
+            .expect("file row");
+        let pos = Point::new(row_rect.min_x() + 30.0, row_rect.min_y() + 4.0);
+        let target = view.hover_target_at(pos, bounds).expect("row target");
+        assert_eq!(target.tooltip.as_deref(), Some(file.display().to_string().as_str()));
+
+        view.hover_pos = Some(pos);
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.quads().iter().any(|q| q.bounds.min_y() == row_rect.min_y()
+            && q.background == Some(theme.list_hover_bg)));
+
+        // Icon and name share the row's centre: the icon's line box is the row, the name's
+        // line box is centred in it.
+        let label = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.text == "app.py")
+            .cloned()
+            .expect("label");
+        let icon = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|r| r.font_family == "seti" && r.origin.y >= row_rect.min_y() - 0.5)
+            .cloned()
+            .expect("icon");
+        let centre = |r: &GlyphRun| r.origin.y + r.line_height.unwrap_or(0.0) * 0.5;
+        let row_centre = row_rect.min_y() + ROW_HEIGHT * 0.5;
+        assert!((centre(&label) - row_centre).abs() < 0.01);
+        assert!((centre(&icon) - row_centre).abs() < 0.01);
+
+        let tool = layout.refresh_rect;
+        let on_tool = Point::new(tool.min_x() + 5.0, tool.min_y() + 5.0);
+        let tip = view.hover_target_at(on_tool, bounds).and_then(|t| t.tooltip);
+        assert_eq!(tip.as_deref(), Some("Refresh Explorer"));
+        view.hover_pos = Some(on_tool);
+        let mut tool_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut tool_scene);
+        assert!(tool_scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.interactive.toolbar_hover_bg)));
     }
 
     #[test]
@@ -7450,7 +7913,7 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        assert!(scene.contains_text("EXPLORER"));
+        assert!(scene.contains_text("Explorer"));
         assert!(scene.contains_text("OPEN EDITORS"));
         assert!(!scene.contains_text("Open Editors"));
         assert!(scene.contains_text("VSCODE-IN-RUST"));

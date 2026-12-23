@@ -891,9 +891,13 @@ impl View for StatusBarView {
         }
         *self.last_font.write() = font.clone();
 
-        // Status bar background quad + optional High Contrast top edge border
+        // Status bar background quad + `statusBar.border` (or `contrastBorder`) top edge
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
-        theme.push_contrast_edges(scene, bounds, Edges::new(1.0, 0.0, 0.0, 0.0));
+        if let Some(border) = theme.statusbar_border {
+            scene.push_quad(
+                Quad::new(bounds).with_border_edges(border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+            );
+        }
 
         let focused_id = if self.is_focused {
             let ordered = self.ordered_visible_items();
@@ -1013,7 +1017,37 @@ impl View for StatusBarView {
 mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
-    use rustcode_platform::render::{KeyEvent, MouseEvent};
+    use rustcode_platform::render::{KeyEvent, MouseEvent, Rgba};
+
+    fn top_border_colors(scene: &Scene, bounds: Rect) -> Vec<Rgba> {
+        scene
+            .quads()
+            .into_iter()
+            .filter(|q| q.bounds == bounds && q.border_width.top > 0.0)
+            .filter_map(|q| q.border_color)
+            .collect()
+    }
+
+    #[test]
+    fn test_status_bar_draws_theme_top_border_only_when_set() {
+        let themes = rustcode_platform::ThemeService::new();
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 578.0, 800.0, 22.0);
+
+        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        let mut scene = Scene::new();
+        StatusBarView::new(StatusBar::new()).render(bounds, &modern, &font, &mut scene);
+        assert_eq!(
+            top_border_colors(&scene, bounds),
+            vec![Rgba::from_hex("#2B2B2B").unwrap()]
+        );
+
+        let plus =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark+").unwrap());
+        let mut scene = Scene::new();
+        StatusBarView::new(StatusBar::new()).render(bounds, &plus, &font, &mut scene);
+        assert!(top_border_colors(&scene, bounds).is_empty());
+    }
 
     #[test]
     fn test_status_bar_priority_ordering() {

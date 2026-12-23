@@ -266,8 +266,15 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     // Verify squiggly waves rendered in editor
     let editor_theme = window.theme.current();
     let theme_styles = rustcode_platform::render::WorkbenchThemeStyles::from_theme(editor_theme);
-    let has_error_wave = scene.quads().iter().any(|q| q.background == Some(theme_styles.editor_error_foreground));
-    let has_warning_wave = scene.quads().iter().any(|q| q.background == Some(theme_styles.editor_warning_foreground));
+    // Squiggles are wavy stroke paths in the diagnostic colours.
+    let has_wave = |color| {
+        scene.paths().iter().any(|p| {
+            p.color == color
+                && matches!(p.style, rustcode_platform::render::StrokeStyle::Wavy { .. })
+        })
+    };
+    let has_error_wave = has_wave(theme_styles.editor_error_foreground);
+    let has_warning_wave = has_wave(theme_styles.editor_warning_foreground);
     assert!(has_error_wave, "Red squiggly underline must be rendered in editor");
     assert!(has_warning_wave, "Yellow squiggly underline must be rendered in editor");
 

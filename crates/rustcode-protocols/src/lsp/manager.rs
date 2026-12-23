@@ -289,8 +289,17 @@ impl LspClientManager {
             capabilities: ClientCapabilities::default_lsp_3_17(),
             ..Default::default()
         };
-        arc_client.initialize(init_params).await?;
-        arc_client.initialized().await?;
+        let handshake = match arc_client.initialize(init_params).await {
+            Ok(_) => arc_client.initialized().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = handshake {
+            // "LSP client not running" says nothing; report what the program itself said.
+            return Err(match arc_client.startup_failure_detail().await {
+                Some(detail) => LspError::StartFailed(detail),
+                None => err,
+            });
+        }
 
         self.attach_client(language_id, arc_client.clone());
         Ok(arc_client)
@@ -1070,6 +1079,37 @@ mod tests {
             path_to_file_uri(Path::new(r"\\?\C:\Users\dev\project")),
             "file:///C:/Users/dev/project"
         );
+    }
+
+    /// Hand-test note N8: a server that exits while starting (rustup's shim without the
+    /// rust-analyzer component) is reported in its own words, not "LSP client not running".
+    #[tokio::test]
+    async fn server_that_exits_while_starting_reports_its_own_error_text() {
+        let message = "error: Unknown binary 'rust-analyzer' in official toolchain 'stable'.";
+        #[cfg(windows)]
+        let (command, args) = (
+            "cmd",
+            vec!["/C".to_string(), format!("echo {message} 1>&2 & exit 1")],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "sh",
+            vec!["-c".to_string(), format!("echo \"{message}\" >&2; exit 1")],
+        );
+        let manager = LspClientManager::new();
+        manager.register_config(LspServerConfig::new("rust", command, args, vec!['.']));
+
+        let started = manager
+            .ensure_server_for_language("rust", &std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(started.is_none());
+        let reason = manager.get_failure_reason("rust").unwrap();
+        assert!(
+            reason.contains("Unknown binary 'rust-analyzer' in official toolchain 'stable'"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not running"), "{reason}");
     }
 
     #[tokio::test]

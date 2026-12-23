@@ -14116,17 +14116,41 @@ fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &s
     }])
 }
 
-/// Readable title for a command with no registered title, instead of its raw id
-/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
-/// `workbench.view.debug` -> "View: Show Debug".
-/// Output line for a language server that didn't start, with a hint when it isn't installed.
+/// Output line for a language server that didn't start: the program's own reason (what it
+/// printed, such as rustup's "Unknown binary 'rust-analyzer'"), with a hint when it isn't
+/// installed. For rust-analyzer missing from the rustup toolchain the hint is
+/// `rustup component add rust-analyzer`.
 fn lsp_start_failure_message(command: &str, reason: &str) -> String {
+    let reason = reason
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reason = reason.trim_end_matches('.');
     let lower = reason.to_ascii_lowercase();
+    let is_rust_analyzer = Path::new(command)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("rust-analyzer"));
+    let rustup_component_missing = is_rust_analyzer
+        && (lower.contains("unknown binary")
+            || lower.contains("rustup component add")
+            || (lower.contains("not installed") && lower.contains("toolchain")));
     let not_found = lower.contains("not found")
         || lower.contains("cannot find")
         || lower.contains("os error 2")
         || lower.contains("no such file");
-    if not_found {
+    if rustup_component_missing {
+        if lower.contains("rustup component add") {
+            format!("[error] Couldn't start {command}: {reason}.")
+        } else {
+            format!(
+                "[error] Couldn't start {command}: {reason}. Install it with \
+                 `rustup component add rust-analyzer`, then reopen the file."
+            )
+        }
+    } else if not_found {
         format!(
             "[error] Couldn't start {command}: {reason}. Install {command} or add it to PATH, \
              then reopen the file."
@@ -14136,6 +14160,9 @@ fn lsp_start_failure_message(command: &str, reason: &str) -> String {
     }
 }
 
+/// Readable title for a command with no registered title, instead of its raw id
+/// (hand-test note U1): `undoWorkspaceEdit` -> "Undo Workspace Edit",
+/// `workbench.view.debug` -> "View: Show Debug".
 pub(crate) fn humanize_command_id(cmd_id: &str) -> String {
     let words = |segment: &str| -> String {
         let mut out = String::new();
@@ -14881,6 +14908,36 @@ mod tests {
         assert_eq!(main_name, "RustCode");
         assert!(main_text.contains("RustCode"));
         assert!(main_text.contains("Couldn't start rustcode-test-missing-analyzer"));
+    }
+
+    /// Hand-test note N8: the log shows the program's own reason, and for rust-analyzer
+    /// missing from the rustup toolchain, how to install it.
+    #[test]
+    fn lsp_start_failure_message_shows_the_programs_own_reason() {
+        let old_rustup = "error: Unknown binary 'rust-analyzer' in official toolchain \
+                          'stable-x86_64-pc-windows-msvc'.";
+        assert_eq!(
+            lsp_start_failure_message("rust-analyzer", old_rustup),
+            "[error] Couldn't start rust-analyzer: Unknown binary 'rust-analyzer' in official \
+             toolchain 'stable-x86_64-pc-windows-msvc'. Install it with \
+             `rustup component add rust-analyzer`, then reopen the file."
+        );
+        // Newer rustup already says how to install it: no second hint.
+        let new_rustup = "error: 'rust-analyzer' is not installed for the toolchain 'stable'.\n\
+                          To install, run `rustup component add rust-analyzer`";
+        let message = lsp_start_failure_message("rust-analyzer", new_rustup);
+        assert_eq!(
+            message,
+            "[error] Couldn't start rust-analyzer: 'rust-analyzer' is not installed for the \
+             toolchain 'stable'. To install, run `rustup component add rust-analyzer`."
+        );
+        // A missing program keeps the PATH hint; anything else is shown as the program said it.
+        assert!(lsp_start_failure_message("gopls", "program not found")
+            .ends_with("Install gopls or add it to PATH, then reopen the file."));
+        assert_eq!(
+            lsp_start_failure_message("pyright-langserver", "the program exited with code 3"),
+            "[error] Couldn't start pyright-langserver: the program exited with code 3"
+        );
     }
 
     #[tokio::test]

@@ -57,13 +57,11 @@ impl FileEditorKind {
 }
 
 fn is_markdown_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            ["md", "markdown", "mdown", "mkd", "mkdn"]
-                .iter()
-                .any(|m| e.eq_ignore_ascii_case(m))
-        })
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["md", "markdown", "mdown", "mkd", "mkdn"]
+            .iter()
+            .any(|m| e.eq_ignore_ascii_case(m))
+    })
 }
 
 /// The editors that can open `path`, in the order Open With lists them.
@@ -132,7 +130,11 @@ impl WorkbenchWindow {
                 })
             })
             .collect();
-        self.show_pick(OPEN_WITH_PICK, &format!("Select editor for '{name}'"), items);
+        self.show_pick(
+            OPEN_WITH_PICK,
+            &format!("Select editor for '{name}'"),
+            items,
+        );
     }
 
     pub(super) fn apply_open_with_pick(&mut self, value: &Value) {
@@ -227,8 +229,7 @@ impl WorkbenchWindow {
                     .config
                     .get_for_resource::<bool>("files.autoGuessEncoding", Some(path))
                     .unwrap_or(false);
-                match TextDocument::open_or_binary_sync(&self.file_system, path, None, auto_guess)
-                {
+                match TextDocument::open_or_binary_sync(&self.file_system, path, None, auto_guess) {
                     // A binary file has no text to show: the hex dump is the safe view.
                     Ok(doc) if doc.is_binary => {
                         self.open_binary_document_viewer(&uri, &title, doc, false);
@@ -237,11 +238,13 @@ impl WorkbenchWindow {
                         let content = doc.text();
                         let encoding = doc.encoding();
                         self.open_file(&uri, &title, &content, false);
-                        self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
-                            if let Some(d) = &ed.document {
-                                d.write().encoding = encoding;
-                            }
-                        });
+                        self.view
+                            .editor_area
+                            .for_each_editor_for_uri_mut(&uri, |ed| {
+                                if let Some(d) = &ed.document {
+                                    d.write().encoding = encoding;
+                                }
+                            });
                     }
                     Err(err) => {
                         self.view.notifications.push_builtin_info(
@@ -364,7 +367,9 @@ mod tests {
         assert_eq!(group.active_tab().unwrap().uri, uri);
         let editor = window.view.editor_area.any_editor_for_uri(&uri).unwrap();
         assert!(editor.is_read_only);
-        assert!(editor.text().contains("68 65 6c 6c 6f") || editor.text().contains("68 65 6C 6C 6F"));
+        assert!(
+            editor.text().contains("68 65 6c 6c 6f") || editor.text().contains("68 65 6C 6C 6F")
+        );
 
         assert!(window.open_path_with(&file, FileEditorKind::Text));
         let editor = window.view.editor_area.any_editor_for_uri(&uri).unwrap();
@@ -389,13 +394,19 @@ mod tests {
         window.handle_builtin_command_effects("files.openTimeline");
         assert!(window.view.explorer.show_timeline);
         assert!(!window.view.explorer.timeline.collapsed);
-        assert_eq!(window.view.explorer.timeline.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(
+            window.view.explorer.timeline.file_path.as_deref(),
+            Some(b.as_path())
+        );
         assert_eq!(
             window.view.layout.active_sidebar_view,
             "workbench.view.explorer"
         );
         window.sync_git_blame_and_timeline();
-        assert_eq!(window.view.explorer.timeline.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(
+            window.view.explorer.timeline.file_path.as_deref(),
+            Some(b.as_path())
+        );
 
         // Another editor takes over: the Timeline follows it again.
         let other = dir.path().join("c.txt");

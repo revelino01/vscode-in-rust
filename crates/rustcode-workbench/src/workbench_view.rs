@@ -2569,7 +2569,7 @@ impl WorkbenchView {
         &self,
         group_id: usize,
         group_rect: Rect,
-        ui_font: &FontMetrics,
+        _ui_font: &FontMetrics,
         pos: Point,
     ) -> bool {
         const TITLE_ACTIONS_W: f32 = 58.0;
@@ -2587,17 +2587,6 @@ impl WorkbenchView {
             .is_some_and(|r| r.contains(pos))
         {
             return true;
-        }
-        if let Some((left_btn, right_btn)) = self
-            .editor_area
-            .tab_scroll_button_rects(group_id, group_rect, ui_font)
-        {
-            if left_btn.contains(pos) || right_btn.contains(pos) {
-                return true;
-            }
-            if !self.editor_area.wrap_tabs && pos.x >= left_btn.min_x() {
-                return true;
-            }
         }
         let reserved_w = if group.is_locked {
             TITLE_ACTIONS_W + LOCK_BADGE_W
@@ -7559,19 +7548,12 @@ mod tests {
         let lock_pt = Point::new(lock_rect.min_x() + 4.0, lock_rect.min_y() + 8.0);
         assert!(wb.hit_test_tab_at(eff_editor_rect, lock_pt).is_none());
 
-        let (left_btn, right_btn) = wb
+        // Overflowing tabs get a thin scrollbar under the strip instead of arrow buttons.
+        let (track, _) = wb
             .editor_area
-            .tab_scroll_button_rects(gid, eff_editor_rect, &ui_font)
-            .expect("overflow tab scroll buttons");
-        let left_pt = Point::new(left_btn.min_x() + 4.0, left_btn.min_y() + 8.0);
-        let right_pt = Point::new(right_btn.min_x() + 4.0, right_btn.min_y() + 8.0);
-        assert!(wb.hit_test_tab_at(eff_editor_rect, left_pt).is_none());
-        assert!(wb.hit_test_tab_at(eff_editor_rect, right_pt).is_none());
-        wb.handle_event(
-            &InputEvent::MouseDown(MouseEvent::new(left_pt, MouseButton::Right)),
-            bounds,
-        );
-        assert!(!wb.context_menu.is_open);
+            .tab_scrollbar_rects(gid, eff_editor_rect, &ui_font)
+            .expect("overflow tab scrollbar");
+        assert!(track.max_x() <= lock_rect.min_x());
     }
 
     #[test]

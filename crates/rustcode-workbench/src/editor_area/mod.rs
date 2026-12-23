@@ -2333,6 +2333,13 @@ pub struct EditorAreaView {
     pub workspace_root: Option<PathBuf>,
     /// Manual horizontal tab-bar scroll offsets per group ID.
     pub group_tab_scroll: HashMap<usize, f32>,
+    /// Active tab index when a group's tab strip was last scrolled by hand: once another tab
+    /// becomes active, the strip scrolls just enough to show it whole.
+    group_tab_scroll_anchor: HashMap<usize, Option<usize>>,
+    /// Group whose tab strip is under the pointer: its thin scrollbar shows.
+    pub hovered_tab_bar: Option<usize>,
+    /// Tab strip scrollbar drag: group, pointer x and scroll offset when it started.
+    tab_scrollbar_drag: Option<(usize, f32, f32)>,
     /// Stack of closed editors for `Reopen Closed Editor` (`Ctrl+Shift+T`).
     pub closed_editors_stack: Vec<ClosedEditorState>,
     /// Active side-by-side Split-in-Group panes keyed by group ID.
@@ -2403,6 +2410,9 @@ impl EditorAreaView {
             editor_label_format: EditorLabelFormat::Default,
             workspace_root: None,
             group_tab_scroll: HashMap::new(),
+            group_tab_scroll_anchor: HashMap::new(),
+            hovered_tab_bar: None,
+            tab_scrollbar_drag: None,
             closed_editors_stack: Vec::new(),
             split_in_group: HashMap::new(),
             notebooks: HashMap::new(),
@@ -2457,7 +2467,19 @@ impl EditorAreaView {
             let uri = self.model.group_by_id(gid)?.active_tab()?.uri.clone();
             self.editor_for_group(gid, &uri).map(|e| e as *const EditorView)
         });
-        let mut changed = false;
+        let font = self.last_ui_font.read().clone();
+        let tab_bar = pos.and_then(|p| {
+            self.model
+                .compute_group_rects(bounds)
+                .into_iter()
+                .find(|(gid, r)| {
+                    r.contains(p)
+                        && p.y < r.min_y() + self.tab_bar_height_for_group(*gid, r.width(), &font)
+                })
+                .map(|(gid, _)| gid)
+        });
+        let mut changed = self.hovered_tab_bar != tab_bar;
+        self.hovered_tab_bar = tab_bar;
         for editor in self.editors.values_mut().chain(self.split_editors.values_mut()) {
             let inside = hovered.is_some_and(|h| std::ptr::eq(h, &*editor));
             changed |= editor.set_pointer_inside(inside);
@@ -2774,7 +2796,6 @@ impl EditorAreaView {
     }
 
     const TAB_ROW_HEIGHT: f32 = 35.0;
-    const TAB_SCROLL_BTN_W: f32 = 20.0;
     const COMPACT_PINNED_TAB_W: f32 = 38.0;
     const TAB_DESCRIPTION_GAP: f32 = 6.0;
     const TAB_DESCRIPTION_FONT_SCALE: f32 = 0.9;
@@ -3081,8 +3102,13 @@ impl EditorAreaView {
         )
     }
 
-    /// Returns `Some((left_btn, right_btn))` when `!wrap_tabs` and tabs overflow horizontally.
-    pub fn tab_scroll_button_rects(
+    /// Height of the thin scrollbar under an overflowing tab strip
+    /// (`workbench.editor.titleScrollbarSizing: default`).
+    const TAB_SCROLLBAR_H: f32 = 3.0;
+
+    /// Returns `Some((track, thumb))` for the thin scrollbar along the bottom of a tab strip
+    /// when `!wrap_tabs` and the tabs overflow horizontally.
+    pub fn tab_scrollbar_rects(
         &self,
         group_id: usize,
         group_rect: Rect,
@@ -3095,23 +3121,48 @@ impl EditorAreaView {
         let reserved_w = self.title_actions_width_for_group(group);
         let avail_w = (group_rect.width() - reserved_w).max(0.0);
         let total_w = self.total_tabs_width_for_group(group, avail_w, font);
-        if total_w <= avail_w + 1.0 || avail_w < Self::TAB_SCROLL_BTN_W * 3.0 {
+        if total_w <= avail_w + 1.0 || avail_w < 40.0 {
             return None;
         }
-        let right_edge = group_rect.max_x() - reserved_w;
-        let right_btn = Rect::from_xywh(
-            right_edge - Self::TAB_SCROLL_BTN_W,
-            group_rect.min_y(),
-            Self::TAB_SCROLL_BTN_W,
-            Self::TAB_ROW_HEIGHT,
+        let track = Rect::from_xywh(
+            group_rect.min_x(),
+            group_rect.min_y() + Self::TAB_ROW_HEIGHT - Self::TAB_SCROLLBAR_H,
+            avail_w,
+            Self::TAB_SCROLLBAR_H,
         );
-        let left_btn = Rect::from_xywh(
-            right_btn.min_x() - Self::TAB_SCROLL_BTN_W,
-            group_rect.min_y(),
-            Self::TAB_SCROLL_BTN_W,
-            Self::TAB_ROW_HEIGHT,
-        );
-        Some((left_btn, right_btn))
+        let thumb_w = (avail_w * avail_w / total_w).clamp(20.0_f32.min(avail_w), avail_w);
+        let max_scroll = (total_w - avail_w).max(1.0);
+        let offset = self.tab_scroll_offset(group_id, avail_w, font);
+        let thumb_x = track.min_x() + (offset / max_scroll).clamp(0.0, 1.0) * (avail_w - thumb_w);
+        let thumb = Rect::from_xywh(thumb_x, track.min_y(), thumb_w, track.height());
+        Some((track, thumb))
+    }
+
+    /// Drag the tab strip scrollbar of `group_id` so the thumb follows the pointer.
+    fn drag_tab_scrollbar(&mut self, group_id: usize, start_x: f32, start_offset: f32, x: f32, bounds: Rect) {
+        let font = self.last_ui_font.read().clone();
+        let Some((_, group_rect)) = self
+            .model
+            .compute_group_rects(bounds)
+            .into_iter()
+            .find(|(gid, _)| *gid == group_id)
+        else {
+            return;
+        };
+        let Some(group) = self.model.group_by_id(group_id) else {
+            return;
+        };
+        let avail_w = (group_rect.width() - self.title_actions_width_for_group(group)).max(0.0);
+        let total_w = self.total_tabs_width_for_group(group, avail_w, &font);
+        let max_scroll = (total_w - avail_w).max(0.0);
+        let Some((track, thumb)) = self.tab_scrollbar_rects(group_id, group_rect, &font) else {
+            return;
+        };
+        let travel = (track.width() - thumb.width()).max(1.0);
+        let next = (start_offset + (x - start_x) * max_scroll / travel).clamp(0.0, max_scroll);
+        let active = group.active_tab_index;
+        self.group_tab_scroll.insert(group_id, next);
+        self.group_tab_scroll_anchor.insert(group_id, active);
     }
 
     /// Horizontal scroll of a group's tab strip, honoring manual scroll offset when set
@@ -3130,19 +3181,38 @@ impl EditorAreaView {
             })
             .sum();
         let max_scroll = (total_w - group_width).max(0.0);
-        if let Some(&manual) = self.group_tab_scroll.get(&group_id) {
-            return manual.clamp(0.0, max_scroll);
+        let manual = self.group_tab_scroll.get(&group_id).copied();
+        if let Some(manual) = manual {
+            // A hand scroll holds until another tab becomes active.
+            if self.group_tab_scroll_anchor.get(&group_id).copied().flatten()
+                == group.active_tab_index
+            {
+                return manual.clamp(0.0, max_scroll);
+            }
         }
         let Some(active) = group.active_tab_index else {
-            return 0.0;
+            return manual.unwrap_or(0.0).clamp(0.0, max_scroll);
         };
-        let active_end: f32 = (0..group.tabs.len())
-            .take(active + 1)
+        let active_start: f32 = (0..active.min(group.tabs.len()))
             .map(|idx| {
                 self.compute_tab_width_for_group(group, idx, &descriptions, group_width, font)
             })
             .sum();
-        (active_end - group_width).clamp(0.0, max_scroll)
+        let active_end = active_start
+            + if active < group.tabs.len() {
+                self.compute_tab_width_for_group(group, active, &descriptions, group_width, font)
+            } else {
+                0.0
+            };
+        // Scroll just enough to show the whole active tab.
+        let mut offset = manual.unwrap_or(0.0);
+        if active_end > offset + group_width {
+            offset = active_end - group_width;
+        }
+        if active_start < offset {
+            offset = active_start;
+        }
+        offset.clamp(0.0, max_scroll)
     }
 
     /// Manually scroll a group's tab bar horizontally by `delta_px` (positive scrolls right).
@@ -3168,7 +3238,9 @@ impl EditorAreaView {
         }
         let current = self.tab_scroll_offset(group_id, avail_w, font);
         let next = (current + delta_px).clamp(0.0, max_scroll);
+        let active = group.active_tab_index;
         self.group_tab_scroll.insert(group_id, next);
+        self.group_tab_scroll_anchor.insert(group_id, active);
         (next - current).abs() > 0.01
     }
 
@@ -3302,13 +3374,6 @@ impl EditorAreaView {
             .is_some_and(|r| r.contains(pos))
         {
             return None;
-        }
-        if let Some((left_btn, right_btn)) =
-            self.tab_scroll_button_rects(group_id, group_rect, &font)
-        {
-            if left_btn.contains(pos) || right_btn.contains(pos) {
-                return None;
-            }
         }
         if !self.wrap_tabs {
             let reserved_w = self.title_actions_width_for_group(group);
@@ -3491,13 +3556,6 @@ impl EditorAreaView {
             }
             let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
             if pos.y < group_rect.min_y() + tab_bar_h {
-                if let Some((left_btn, right_btn)) =
-                    self.tab_scroll_button_rects(group_id, group_rect, &font)
-                {
-                    if left_btn.contains(pos) || right_btn.contains(pos) {
-                        return CursorShape::Pointer;
-                    }
-                }
                 let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
                 if tab_rects.iter().any(|(_, r, _)| r.contains(pos)) {
                     return CursorShape::Pointer;
@@ -6710,25 +6768,16 @@ impl EditorAreaView {
 
             // No outline around the active group (VS Code draws none; the active tab shows it).
 
-            if let Some((left_btn, right_btn)) =
-                self.tab_scroll_button_rects(group_id, group_rect, font)
-            {
-                for (btn, icon) in [(left_btn, "chevron-left"), (right_btn, "chevron-right")] {
-                    scene.push_finite_quad(
-                        Quad::new(btn).with_background(theme.chrome.tabs_header_bg),
-                    );
-                    let _ = push_label_glyph_runs(
-                        scene,
-                        &format!("$({icon})"),
-                        Point::new(btn.min_x() + 2.0, btn.min_y() + 8.0),
-                        btn,
-                        font,
-                        font.font_size,
-                        theme.tab_active_fg,
-                        false,
-                        false,
-                        false,
-                    );
+            // Thin scrollbar under an overflowing tab strip, shown while the strip is hovered.
+            let dragging_strip = self.tab_scrollbar_drag.is_some_and(|(g, _, _)| g == group_id);
+            if self.hovered_tab_bar == Some(group_id) || dragging_strip {
+                if let Some((_, thumb)) = self.tab_scrollbar_rects(group_id, group_rect, font) {
+                    let color = if dragging_strip {
+                        theme.interactive.scrollbar_slider_active_bg
+                    } else {
+                        theme.widgets.scrollbar_slider
+                    };
+                    scene.push_finite_quad(Quad::new(thumb).with_background(color));
                 }
             }
 
@@ -7034,15 +7083,26 @@ impl View for EditorAreaView {
                             self.last_action = Some(EditorAreaAction::TitleMenu);
                             return EventResult::Consumed;
                         }
-                        if let Some((left_btn, right_btn)) =
-                            self.tab_scroll_button_rects(group_id, group_rect, &font)
+                        if let Some((track, thumb)) =
+                            self.tab_scrollbar_rects(group_id, group_rect, &font)
                         {
-                            if left_btn.contains(mouse.position) {
-                                self.scroll_tab_bar(group_id, -120.0, group_rect.width(), &font);
-                                return EventResult::Consumed;
-                            }
-                            if right_btn.contains(mouse.position) {
-                                self.scroll_tab_bar(group_id, 120.0, group_rect.width(), &font);
+                            if mouse.button == MouseButton::Left && track.contains(mouse.position) {
+                                let avail_w = track.width();
+                                let mut offset = self.tab_scroll_offset(group_id, avail_w, &font);
+                                if !thumb.contains(mouse.position) {
+                                    // Clicking the track centres the thumb under the pointer.
+                                    let half = thumb.width() * 0.5;
+                                    self.drag_tab_scrollbar(
+                                        group_id,
+                                        thumb.min_x() + half,
+                                        offset,
+                                        mouse.position.x,
+                                        bounds,
+                                    );
+                                    offset = self.tab_scroll_offset(group_id, avail_w, &font);
+                                }
+                                self.tab_scrollbar_drag =
+                                    Some((group_id, mouse.position.x, offset));
                                 return EventResult::Consumed;
                             }
                         }
@@ -7201,6 +7261,10 @@ impl View for EditorAreaView {
                         .update_sash_ratio(&path, mouse.position, parent_bounds);
                     return EventResult::Consumed;
                 }
+                if let Some((gid, start_x, start_offset)) = self.tab_scrollbar_drag {
+                    self.drag_tab_scrollbar(gid, start_x, start_offset, mouse.position.x, bounds);
+                    return EventResult::Consumed;
+                }
 
                 let hover_changed = self.update_tab_hover(bounds, mouse.position);
 
@@ -7242,6 +7306,9 @@ impl View for EditorAreaView {
                 }
             }
             InputEvent::MouseUp(mouse) => {
+                if self.tab_scrollbar_drag.take().is_some() {
+                    return EventResult::Consumed;
+                }
                 if let Some(drag) = self.active_tab_drag.take() {
                     if drag.active {
                         self.active_tab_drag = Some(drag.clone());
@@ -8585,6 +8652,53 @@ mod tests {
         assert_eq!(ranges0, ranges1);
     }
 
+    /// Hand-test note P6: the active tab scrolls fully into view, also after a hand scroll,
+    /// and the strip shows a thin scrollbar on hover instead of arrow buttons.
+    #[test]
+    fn active_tab_scrolls_fully_into_view_and_strip_has_thin_scrollbar() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let font = FontMetrics::default_ui();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        for i in 0..12 {
+            view.open_file(
+                &format!("file:///demo/module_{i}.py"),
+                &format!("module_{i}.py"),
+                "x = 1\n",
+                false,
+            );
+        }
+        let strip_right = |view: &EditorAreaView| {
+            view.tab_scrollbar_rects(0, bounds, &font).expect("overflow").0.max_x()
+        };
+        let active_rect = |view: &EditorAreaView| {
+            let active = view.model.groups[0].active_tab_index.unwrap();
+            view.tab_rects_for_group(0, bounds, &font)[active].1
+        };
+        // The last tab is active and ends exactly at the strip's right edge.
+        assert!(active_rect(&view).max_x() <= strip_right(&view) + 0.01);
+        assert!(active_rect(&view).min_x() >= bounds.min_x());
+
+        // Scroll by hand to the start, then activate a tab that is out of view.
+        view.scroll_tab_bar(0, -10_000.0, bounds.width(), &font);
+        assert!(active_rect(&view).max_x() > strip_right(&view));
+        view.model.groups[0].active_tab_index = Some(10);
+        let r = active_rect(&view);
+        assert!(r.max_x() <= strip_right(&view) + 0.01 && r.min_x() >= bounds.min_x() - 0.01);
+
+        // The scrollbar thumb shows only while the strip is hovered.
+        let thumb_drawn = |view: &EditorAreaView| {
+            let (_, thumb) = view.tab_scrollbar_rects(0, bounds, &font).unwrap();
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            scene.quads().iter().any(|q| q.bounds == thumb)
+        };
+        assert!(!thumb_drawn(&view));
+        assert!(view.update_editor_pointer(Some(Point::new(50.0, 10.0)), bounds));
+        assert_eq!(view.hovered_tab_bar, Some(0));
+        assert!(thumb_drawn(&view));
+    }
+
     /// Hand-test note P4: split groups get no outline; the active tab marks the active group.
     #[test]
     fn active_split_group_has_no_outline() {
@@ -8989,7 +9103,7 @@ mod tests {
         assert_eq!(fixed_rects[0].1.width(), 150.0);
 
         // Manual horizontal scroll via ScrollWheel over overflowing tab bar
-        assert!(view.tab_scroll_button_rects(0, bounds, &font).is_some());
+        assert!(view.tab_scrollbar_rects(0, bounds, &font).is_some());
         view.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(100.0, 15.0), 0.0, 2.0)),
             bounds,
@@ -9230,26 +9344,26 @@ mod tests {
         view.lock_group(0);
         view.render(bounds, &theme, &font, &mut Scene::new());
 
-        let (left_btn, right_btn) = view
-            .tab_scroll_button_rects(0, bounds, &font)
-            .expect("overflowing locked group should have scroll buttons");
+        let (track, thumb) = view
+            .tab_scrollbar_rects(0, bounds, &font)
+            .expect("overflowing locked group should have a tab scrollbar");
         let lock_rect = view
             .lock_badge_rect_for_group(0, bounds)
             .expect("locked group badge rect");
         assert!(
-            right_btn.max_x() <= lock_rect.min_x(),
-            "right scroll button ({:?}) must not overlap lock badge ({:?})",
-            right_btn,
+            track.max_x() <= lock_rect.min_x(),
+            "tab scrollbar ({:?}) must not overlap lock badge ({:?})",
+            track,
             lock_rect
         );
-        assert!(left_btn.max_x() <= right_btn.min_x());
+        assert!(thumb.max_x() <= track.max_x() + 0.01);
 
-        // Clicking left_btn scrolls back left (active tab is at far right initially)
+        // Clicking the left end of the track scrolls back left (active tab is at far right)
         let before = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
         assert_eq!(
             view.handle_event(
                 &InputEvent::MouseDown(MouseEvent::new(
-                    Point::new(left_btn.min_x() + 5.0, left_btn.min_y() + 10.0),
+                    Point::new(track.min_x() + 2.0, track.min_y() + 1.0),
                     MouseButton::Left,
                 )),
                 bounds,

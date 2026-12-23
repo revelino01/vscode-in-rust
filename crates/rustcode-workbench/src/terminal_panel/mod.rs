@@ -1935,6 +1935,16 @@ impl TerminalPanelView {
         }
     }
 
+    /// Whether a terminal exists (`terminalIsOpen`). The headless placeholder that stands in
+    /// until the panel first starts a shell doesn't count.
+    pub fn has_open_terminal(&self) -> bool {
+        match self.manager.terminals() {
+            [] => false,
+            [only] => !(self.should_spawn_pty() && Self::is_untouched_headless_placeholder(only)),
+            _ => true,
+        }
+    }
+
     pub fn has_active_terminal(&self) -> bool {
         self.manager.active_terminal().is_some()
     }
@@ -5845,6 +5855,18 @@ mod tests {
             })
             .collect();
         assert_eq!(kill_targets, vec![&second]);
+    }
+
+    #[test]
+    fn terminal_is_open_ignores_the_startup_placeholder() {
+        let mut panel = TerminalPanelView::new();
+        panel.pty_mode = true;
+        // Only the placeholder that stands in until a shell starts: no terminal yet.
+        assert_eq!(panel.manager.terminals().len(), 1);
+        assert!(!panel.has_open_terminal());
+        panel.pty_mode = false;
+        assert!(panel.has_open_terminal());
+        assert!(!TerminalPanelView::empty().has_open_terminal());
     }
 
     #[test]

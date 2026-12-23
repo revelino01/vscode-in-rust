@@ -9309,6 +9309,7 @@ impl WorkbenchWindow {
         }
 
         self.sync_focus_context_keys();
+        self.sync_menu_preconditions();
 
         if self.editor_picker_quick_navigate && !self.is_recent_editors_picker_open() {
             self.editor_picker_quick_navigate = false;

@@ -528,6 +528,7 @@ impl WorkbenchWindow {
             has_workspace: !self.view.workspace.folders().is_empty(),
         };
         self.view.title_bar.sync_dynamic_state(&state);
+        self.sync_menu_preconditions();
 
         let recent = self.visible_recent_workspaces();
         self.view.title_bar.set_recent_workspaces(&recent);
@@ -551,6 +552,40 @@ impl WorkbenchWindow {
         for menu in &mut self.view.title_bar.menus {
             sync_shortcuts(&mut menu.items, &self.keybindings);
         }
+    }
+
+    /// The live state menu preconditions read (debug session active/paused, Back/Forward
+    /// history, an open terminal), so native menus can be rebuilt when it changes.
+    pub fn menu_precondition_inputs(&self) -> [bool; 5] {
+        let session = &self.view.debug_sidebar.session;
+        [
+            session.is_active,
+            session.is_paused,
+            self.navigation.can_go_back(),
+            self.navigation.can_go_forward(),
+            self.view.terminal_panel.has_open_terminal(),
+        ]
+    }
+
+    /// Grey out menu commands whose VS Code `precondition` is false right now (Run menu
+    /// debug actions with no session, Back/Forward with no history, Split Terminal with no
+    /// terminal), reading the same context keys `when` clauses use.
+    pub(super) fn sync_menu_preconditions(&mut self) {
+        let keys = &self.context_keys;
+        let session = &self.view.debug_sidebar.session;
+        keys.set_bool("inDebugMode", session.is_active);
+        let debug_state = match (session.is_active, session.is_paused) {
+            (false, _) => "inactive",
+            (true, true) => "stopped",
+            (true, false) => "running",
+        };
+        keys.set_string("debugState", debug_state);
+        keys.set_bool("canNavigateBack", self.navigation.can_go_back());
+        keys.set_bool("canNavigateForward", self.navigation.can_go_forward());
+        keys.set_bool("terminalIsOpen", self.view.terminal_panel.has_open_terminal());
+        self.view
+            .title_bar
+            .sync_command_preconditions(&|expr| keys.evaluate_expr(expr));
     }
 
     /// Borrow the live, synchronized top-level menu bar definitions (for Wave 3B dynamic native menus).
@@ -4029,5 +4064,49 @@ mod tests {
                 .as_deref(),
             Some(format!("crates{sep}rustcode-workbench{sep}src").as_str())
         );
+    }
+
+    #[test]
+    fn run_and_go_menu_items_follow_the_debug_session_and_history() {
+        fn enabled(win: &WorkbenchWindow, command: &str) -> bool {
+            fn walk(entries: &[crate::titlebar::MenuBarEntry], command: &str) -> Option<bool> {
+                entries.iter().find_map(|e| {
+                    if e.command_id == command {
+                        Some(e.enabled)
+                    } else {
+                        walk(&e.submenu, command)
+                    }
+                })
+            }
+            win.title_bar_menus()
+                .iter()
+                .find_map(|m| walk(&m.items, command))
+                .expect("menu entry")
+        }
+        let mut win = WorkbenchWindow::default();
+        win.view.title_bar.menus = crate::titlebar::TitleBarView::default_menus();
+        win.sync_title_bar_menus();
+        for cmd in [
+            "workbench.action.debug.stop",
+            "workbench.action.debug.restart",
+            "workbench.action.debug.stepOver",
+            "workbench.action.debug.continue",
+            "workbench.action.navigateBack",
+            "workbench.action.navigateForward",
+        ] {
+            assert!(!enabled(&win, cmd), "{cmd} must be greyed out with nothing running");
+        }
+
+        win.view.debug_sidebar.session.is_active = true;
+        win.view.debug_sidebar.session.is_paused = true;
+        win.sync_title_bar_menus();
+        assert!(enabled(&win, "workbench.action.debug.stop"));
+        assert!(enabled(&win, "workbench.action.debug.stepOver"));
+        assert!(enabled(&win, "workbench.action.debug.continue"));
+
+        win.view.debug_sidebar.session.is_paused = false;
+        win.sync_title_bar_menus();
+        assert!(enabled(&win, "workbench.action.debug.stop"));
+        assert!(!enabled(&win, "workbench.action.debug.stepOver"));
     }
 }

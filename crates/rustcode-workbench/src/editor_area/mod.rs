@@ -1,5 +1,6 @@
 //! Editor group and tab model mirroring VS Code's editor grid, and GPUI EditorAreaView component.
 
+pub mod session_plan;
 pub mod tabs_ext;
 
 pub use tabs_ext::{
@@ -2329,6 +2330,8 @@ pub struct EditorAreaView {
     pub custom_editor_contributions: Vec<CustomEditorContribution>,
     pub active_sash_drag: Option<(Vec<bool>, Rect)>,
     pub active_tab_drag: Option<TabDragState>,
+    /// Tab placement of the session being restored, applied again once backups are open.
+    pub pending_session_tab_plan: Option<session_plan::SessionTabPlan>,
     known_workspace: Option<Workspace>,
     last_ui_font: RwLock<FontMetrics>,
     last_bounds: RwLock<Rect>,
@@ -2395,6 +2398,7 @@ impl EditorAreaView {
             custom_editor_contributions: Vec::new(),
             active_sash_drag: None,
             active_tab_drag: None,
+            pending_session_tab_plan: None,
             known_workspace: None,
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_bounds: RwLock::new(Rect::zero()),

@@ -1605,6 +1605,7 @@ impl WorkbenchWindow {
     pub fn restore_workspace_backups(&mut self) -> usize {
         let entries = self.backup_service.load_workspace_backups();
         if entries.is_empty() {
+            self.view.editor_area.pending_session_tab_plan = None;
             return 0;
         }
         let count = entries.len();
@@ -1696,6 +1697,8 @@ impl WorkbenchWindow {
             self.backup_service.stage_dirty(entry);
         }
 
+        // Backups opened in the active group; put them back where the session had them.
+        self.view.editor_area.apply_pending_session_tab_plan();
         self.view.editor_area.sync_dirty_states();
         self.view
             .editor_area

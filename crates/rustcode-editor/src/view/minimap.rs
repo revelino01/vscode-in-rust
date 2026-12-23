@@ -11,7 +11,7 @@ use crate::syntax::SyntaxHighlighter;
 use crate::viewmodel::{DiagnosticSeverity, EditorDiagnostic};
 use parking_lot::Mutex;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
+    FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
 };
 use serde::{Deserialize, Serialize};
 
@@ -504,16 +504,10 @@ pub fn render_minimap_extended(
 
     scene.push_clip(layout.rect);
 
-    // 1. Background quad with side-appropriate separator border
-    let border_edges = match state.side {
-        MinimapSide::Right => Edges::new(0.0, 0.0, 0.0, 1.0),
-        MinimapSide::Left => Edges::new(0.0, 1.0, 0.0, 0.0),
-    };
+    // 1. Background (VS Code draws no line between the code and the minimap)
     push_finite_minimap_quad(
         scene,
-        Quad::new(layout.rect)
-            .with_background(theme.minimap_background)
-            .with_border_edges(theme.editor_gutter_border, border_edges),
+        Quad::new(layout.rect).with_background(theme.minimap_background),
     );
 
     // 2. Proportional viewport slider quad

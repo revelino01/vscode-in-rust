@@ -587,6 +587,12 @@ pub struct EditorView {
     /// Pointer is over this editor: its scrollbar sliders show (`scrollbar.vertical: auto`).
     /// Shared slider visibility: shown while hovered or just scrolled, then faded out.
     scrollbar_fade: rustcode_platform::render::ScrollbarFade,
+    /// `editor.showFoldingControls`
+    pub folding_controls: FoldingControls,
+    /// The pointer is over the gutter, which shows the fold arrows.
+    gutter_hovered: bool,
+    /// Gutter width of the last frame, for hover hit-testing.
+    last_gutter_w: Mutex<f32>,
     last_click_time: Option<Instant>,
     last_click_pos: Option<Point>,
     consecutive_clicks: u32,
@@ -749,6 +755,9 @@ impl EditorView {
             drag_mode: DragSelectionMode::None,
             scrollbar_dragging: None,
             scrollbar_fade: rustcode_platform::render::ScrollbarFade::new(),
+            folding_controls: FoldingControls::default(),
+            gutter_hovered: false,
+            last_gutter_w: Mutex::new(0.0),
             last_click_time: None,
             last_click_pos: None,
             consecutive_clicks: 0,
@@ -1198,6 +1207,7 @@ impl EditorView {
         }
         if !inside {
             self.minimap_state.hovered = false;
+            self.gutter_hovered = false;
         }
         true
     }
@@ -1548,7 +1558,8 @@ impl EditorView {
             return None;
         }
         let x = match self.minimap_state.side {
-            MinimapSide::Right => bounds.max_x() - self.minimap_width,
+            // The scrollbar and overview ruler keep the right edge, past the minimap.
+            MinimapSide::Right => bounds.max_x() - VERTICAL_SCROLLBAR_W - self.minimap_width,
             MinimapSide::Left => bounds.min_x() + gutter_w,
         };
         Some(Rect::from_xywh(
@@ -7879,18 +7890,17 @@ impl EditorView {
     }
 
     pub fn vertical_scrollbar_rect(&self, bounds: Rect, gutter_w: f32) -> Option<Rect> {
-        const SCROLLBAR_W: f32 = 12.0;
         if !bounds.is_finite_positive() || bounds.height() < 40.0 {
             return None;
         }
-        let (code_min_x, right_edge) = self.code_horizontal_span(bounds, gutter_w);
-        if right_edge - code_min_x < SCROLLBAR_W + 20.0 {
+        let (code_min_x, code_max_x) = self.code_horizontal_span(bounds, gutter_w);
+        if code_max_x - code_min_x < VERTICAL_SCROLLBAR_W + 20.0 {
             return None;
         }
         Some(Rect::from_xywh(
-            right_edge - SCROLLBAR_W,
+            bounds.max_x() - VERTICAL_SCROLLBAR_W,
             bounds.min_y(),
-            SCROLLBAR_W,
+            VERTICAL_SCROLLBAR_W,
             bounds.height(),
         ))
     }
@@ -7923,11 +7933,10 @@ impl EditorView {
         if max_sl <= 0.0 {
             return None;
         }
-        let vscroll_w = self
-            .vertical_scrollbar_rect(bounds, gutter_w)
-            .map_or(0.0, |r| r.width());
         let (track_x, code_right) = self.code_horizontal_span(bounds, gutter_w);
-        let right_edge = code_right - vscroll_w;
+        let right_edge = self
+            .vertical_scrollbar_rect(bounds, gutter_w)
+            .map_or(code_right, |r| code_right.min(r.min_x()));
         let track_w = (right_edge - track_x).max(0.0);
         if track_w < 24.0 {
             return None;
@@ -8184,7 +8193,8 @@ impl EditorView {
     fn vertical_thumb_rect(&self, track: Rect, total_rows: usize, font: &FontMetrics) -> Rect {
         let max_scroll = total_rows.saturating_sub(1) as f32;
         let vis_rows = (track.height() / font.line_height.max(1.0)).max(1.0);
-        let thumb_h = ((vis_rows / total_rows.max(1) as f32) * track.height())
+        // The last line can scroll to the top (`editor.scrollBeyondLastLine`).
+        let thumb_h = ((vis_rows / (max_scroll + vis_rows)) * track.height())
             .clamp(20.0_f32.min(track.height()), track.height());
         let travel = (track.height() - thumb_h).max(0.0);
         let ratio = if max_scroll > 0.0 {
@@ -8321,15 +8331,12 @@ impl View for EditorView {
             Quad::new(bounds).with_background(theme.editor_background),
         );
 
-        // 2. Gutter background and border
+        // 2. Gutter background (VS Code draws no line between the gutter and the code)
         let gutter_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), gutter_w, bounds.height());
+        *self.last_gutter_w.lock() = gutter_w;
         scene.push_finite_quad(
             Quad::new(gutter_rect)
-                .with_background(theme.editor_gutter_background)
-                .with_border_edges(
-                    theme.editor_gutter_border,
-                    Edges::new(0.0, 1.0, 0.0, 0.0),
-                ),
+                .with_background(theme.editor_gutter_background),
         );
 
         // 3. Minimap / clip geometry and ViewZones (above-line CodeLens + inline PeekView)
@@ -8590,22 +8597,30 @@ impl View for EditorView {
             }
 
             // Gutter fold chevron indicator in [min_x + gutter_w - 16.0, min_x + gutter_w)
-            if self.folding_model.is_foldable(line_idx) {
-                let fold_glyph = if self.folding_model.is_collapsed(line_idx) {
-                    "▸"
+            let is_collapsed = self.folding_model.is_collapsed(line_idx);
+            let show_fold_control = match self.folding_controls {
+                FoldingControls::Always => true,
+                FoldingControls::Never => false,
+                FoldingControls::Mouseover => is_collapsed || self.gutter_hovered,
+            };
+            if show_fold_control && self.folding_model.is_foldable(line_idx) {
+                let icon = if is_collapsed {
+                    "$(chevron-right)"
                 } else {
-                    "▾"
+                    "$(chevron-down)"
                 };
-                let fold_x = bounds.min_x() + gutter_w - 14.0;
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        fold_glyph.to_string(),
-                        Point::new(fold_x, line_y),
-                        Rect::from_xywh(fold_x, line_y, 12.0, font.line_height),
-                        theme.editor_extra.gutter_folding_control_fg,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
+                let fold_x = bounds.min_x() + gutter_w - 15.0;
+                let _ = rustcode_platform::render::push_label_glyph_runs(
+                    scene,
+                    icon,
+                    Point::new(fold_x, line_y),
+                    Rect::from_xywh(fold_x, line_y, 14.0, font.line_height),
+                    font,
+                    font.font_size.min(14.0),
+                    theme.editor_extra.gutter_folding_control_fg,
+                    false,
+                    false,
+                    false,
                 );
             }
 
@@ -11000,7 +11015,10 @@ impl View for EditorView {
                 }
             }
 
-            let denom = line_count.max(1) as f32;
+            // Ticks sit where the line is within the scrollable height, so that in a short file
+            // they line up with the text instead of spreading over the whole ruler.
+            let vis_rows = (vtrack.height() / font.line_height.max(1.0)).max(1.0);
+            let denom = line_count.saturating_sub(1) as f32 + vis_rows;
             let inner_x = vtrack.min_x() + 1.0;
             let inner_w = (vtrack.width() - 2.0).max(2.0);
             let lane_w = (inner_w / 3.0).max(2.0);
@@ -11538,10 +11556,16 @@ impl View for EditorView {
             self.inline_message = None;
         }
         let minimap_hover_before = self.minimap_state.hovered;
+        let gutter_hover_before = self.gutter_hovered;
+        if let InputEvent::MouseMove(mouse) = event {
+            self.gutter_hovered = bounds.contains(mouse.position)
+                && mouse.position.x < bounds.min_x() + *self.last_gutter_w.lock();
+        }
         let mut result = self.handle_editor_event(event, bounds);
         // The minimap slider shows only while the pointer is over the minimap: repaint on change.
         if matches!(event, InputEvent::MouseMove(_))
-            && self.minimap_state.hovered != minimap_hover_before
+            && (self.minimap_state.hovered != minimap_hover_before
+                || self.gutter_hovered != gutter_hover_before)
         {
             result = EventResult::Consumed;
         }
@@ -11564,6 +11588,29 @@ impl View for EditorView {
             self.push_selection_history(selections_before);
         }
         result
+    }
+}
+
+/// Width of the vertical scrollbar, which the overview ruler shares.
+const VERTICAL_SCROLLBAR_W: f32 = 12.0;
+
+/// `editor.showFoldingControls`: when the fold arrows in the gutter show. Collapsed regions
+/// always keep theirs unless it is `Never`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FoldingControls {
+    Always,
+    Never,
+    #[default]
+    Mouseover,
+}
+
+impl FoldingControls {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::Mouseover,
+        }
     }
 }
 
@@ -11965,8 +12012,7 @@ impl EditorView {
                     self.horizontal_scrollbar_rect_with_max_scroll(bounds, gutter_w, &font)
                 {
                     if htrack.contains(mouse.position) {
-                        let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-                        let code_right = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
+                        let (_, code_right) = self.code_horizontal_span(bounds, gutter_w);
                         let visible_cols = ((code_right - (bounds.min_x() + gutter_w + 8.0))
                             .max(0.0)
                             / font.char_width.max(1.0))
@@ -15341,8 +15387,9 @@ mod tests {
 
         assert!(view.minimap_enabled);
         let mm = view.minimap_rect(wide).unwrap();
-        assert_eq!(mm.min_x(), 716.0);
-        assert_eq!(mm.max_x(), 800.0);
+        // The minimap stops at the scrollbar, which holds the overview ruler.
+        assert_eq!(mm.min_x(), 704.0);
+        assert_eq!(mm.max_x(), 788.0);
         assert_eq!(mm.width(), 84.0);
         assert!(view.minimap_rect(narrow).is_none());
 
@@ -16059,10 +16106,22 @@ mod tests {
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();
 
-        // Render unfolded -> shows "▾" and hidden lines
+        let arrow = |name: &str| rustcode_platform::render::codicon(name).unwrap().to_string();
+        let (expanded, collapsed) = (arrow("chevron-down"), arrow("chevron-right"));
+
+        // Render unfolded -> the arrow shows only while the pointer is over the gutter
+        let mut resting = Scene::new();
+        view.render(bounds, &theme, &font, &mut resting);
+        assert!(!resting.contains_text(&expanded));
+        view.handle_event(
+            &InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+                position: Point::new(bounds.min_x() + 4.0, bounds.min_y() + font.line_height * 3.5),
+            }),
+            bounds,
+        );
         let mut scene1 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene1);
-        assert!(scene1.contains_text("▾"));
+        assert!(scene1.contains_text(&expanded));
         assert!(scene1.contains_text("let a = 1;"));
         assert!(scene1.contains_text("let b = 2;"));
 
@@ -16082,10 +16141,25 @@ mod tests {
         );
         assert!(view.folding_model.is_collapsed(0));
 
-        // Render folded -> shows "▸", " ...", hides lines 1..=3, keeps line 4 ("fn beta() {") visible
+        for (setting, shows) in
+            [(FoldingControls::Always, true), (FoldingControls::Never, false)]
+        {
+            let mut other = EditorView::from_str(src);
+            other.set_language(
+                "rust",
+                rustcode_platform::theme::ThemeService::default_dark_theme(),
+                &registry,
+            );
+            other.folding_controls = setting;
+            let mut scene = Scene::new();
+            other.render(bounds, &theme, &font, &mut scene);
+            assert_eq!(scene.contains_text(&expanded), shows, "{setting:?}");
+        }
+
+        // Render folded -> shows the arrow, " ...", hides lines 1..=3, keeps line 4 ("fn beta() {") visible
         let mut scene2 = Scene::new();
         view.render(bounds, &theme, &font, &mut scene2);
-        assert!(scene2.contains_text("▸"));
+        assert!(scene2.contains_text(&collapsed));
         assert!(scene2.contains_text(" ..."));
         assert!(!scene2.contains_text("let a = 1;"));
         assert!(!scene2.contains_text("let b = 2;"));

@@ -99,6 +99,9 @@ fn capture_specificity(name: &str) -> u8 {
         22
     } else if name.starts_with("property") || name.starts_with("constant") {
         20
+    } else if name.starts_with("constructor") {
+        // `Counter` in `class Counter:` is captured as both; the class name wins.
+        18
     } else if name.starts_with("variable") {
         15
     } else if name.starts_with("operator") || name.starts_with("punctuation") {

@@ -169,7 +169,12 @@ impl Grammar for PythonGrammar {
                     is_fn = true;
                 }
 
-                let scope = if is_fn {
+                let names_a_class = tokens.iter().rev().take(2).any(|t| {
+                    line.get(t.start..t.end) == Some("class") && line[t.end..start].trim().is_empty()
+                });
+                let scope = if names_a_class {
+                    SyntaxScope::EntityNameType
+                } else if is_fn {
                     SyntaxScope::Function
                 } else if is_py_keyword(word) {
                     match word {

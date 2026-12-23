@@ -1378,6 +1378,9 @@ pub struct TimelineSectionState {
     pub selected_history_id: Option<String>,
     pub show_local_history: bool,
     pub show_git_history: bool,
+    /// Set by Open Timeline: the file shown, and the active editor's URI at that moment.
+    /// The Timeline follows the active editor again once that changes.
+    pub opened_for: Option<(PathBuf, Option<String>)>,
 }
 
 impl Default for TimelineSectionState {
@@ -1391,6 +1394,7 @@ impl Default for TimelineSectionState {
             selected_history_id: None,
             show_local_history: true,
             show_git_history: true,
+            opened_for: None,
         }
     }
 }

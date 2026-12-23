@@ -2406,6 +2406,15 @@ impl EditorAreaView {
         }
     }
 
+    /// Drop the text and image views of `uri` in every group, keeping its tabs, so the file can
+    /// be shown again in another editor (Open With).
+    pub fn drop_views_for_uri(&mut self, uri: &str) {
+        self.image_previews.remove(uri);
+        self.editors.remove(uri);
+        self.primary_editor_group.remove(uri);
+        self.split_editors.retain(|(_, u), _| u != uri);
+    }
+
     pub fn editor_for_group(&self, group_id: usize, uri: &str) -> Option<&EditorView> {
         if let Some(&primary_gid) = self.primary_editor_group.get(uri) {
             if primary_gid == group_id {

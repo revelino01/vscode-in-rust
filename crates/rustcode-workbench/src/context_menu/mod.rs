@@ -759,6 +759,20 @@ impl ContextMenuRegistry {
         );
         for (command, label, shortcut, when, group) in [
             (
+                "explorer.openWith",
+                "Open With...",
+                None,
+                Some("explorerResourceSelected && !explorerResourceIsFolder"),
+                "navigation@20",
+            ),
+            (
+                "files.openTimeline",
+                "Open Timeline",
+                None,
+                Some("explorerResourceSelected && !explorerResourceIsFolder"),
+                "4_timeline@1",
+            ),
+            (
                 "openInTerminal",
                 "Open in Integrated Terminal",
                 None,

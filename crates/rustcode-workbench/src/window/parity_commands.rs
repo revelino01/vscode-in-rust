@@ -193,6 +193,12 @@ fn revert_selected_gutter_changes_in_text(
 /// Palette titles of all commands handled in this module.
 pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
     Some(match command_id {
+        // Menu commands (File, Selection, Run)
+        "workbench.profiles.actions.newWindowWithProfile" => "New Window with Profile...",
+        "workbench.action.duplicateWorkspaceInNewWindow" => "Duplicate As Workspace in New Window",
+        "workbench.action.toggleMultiCursorModifier" => "Toggle Multi-Cursor Modifier",
+        "editor.action.toggleColumnSelection" => "Toggle Column Selection Mode",
+        "debug.installAdditionalDebuggers" => "Debug: Install Additional Debuggers...",
         // Editor groups & directional focus
         "workbench.action.focusThirdEditorGroup" => "View: Focus Third Editor Group",
         "workbench.action.focusFourthEditorGroup" => "View: Focus Fourth Editor Group",
@@ -400,6 +406,11 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
 /// Canonical command IDs exported via `WorkbenchWindow::all_phase4_to_6_command_ids()` and
 /// registered in `WorkbenchWindow::register_phase_builtin_commands()`.
 pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
+    super::menu_commands::NEW_WINDOW_WITH_PROFILE,
+    super::menu_commands::DUPLICATE_WORKSPACE,
+    super::menu_commands::TOGGLE_MULTI_CURSOR_MODIFIER,
+    super::menu_commands::TOGGLE_COLUMN_SELECTION,
+    super::menu_commands::INSTALL_ADDITIONAL_DEBUGGERS,
     "workbench.action.focusThirdEditorGroup",
     "workbench.action.focusFourthEditorGroup",
     "workbench.action.focusFifthEditorGroup",

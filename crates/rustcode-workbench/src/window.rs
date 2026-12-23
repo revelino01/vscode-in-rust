@@ -233,6 +233,7 @@ mod close_editors;
 mod commands;
 mod git_jobs;
 mod marketplace_jobs;
+mod menu_commands;
 mod notebooks;
 mod open_with;
 mod palette_history;
@@ -244,6 +245,7 @@ mod remote_views;
 pub(crate) mod tasks_testing;
 pub(crate) mod terminal_wiring;
 pub(crate) mod webviews;
+pub use menu_commands::NewWindowRequest;
 pub use notebooks::{NotebookRun, PendingNotebookDebugCell};
 pub use tasks_testing::DispatchedTestRequest;
 pub use terminal_wiring::{
@@ -440,6 +442,9 @@ pub struct WorkbenchWindow {
     inline_blame_override: Option<bool>,
     pub blame_statusbar_enabled: bool,
     pub pending_new_window_request: bool,
+    /// New windows to open on a workspace or with a profile (File > Duplicate Workspace,
+    /// File > New Window with Profile).
+    pub pending_new_window_requests: Vec<NewWindowRequest>,
     pub pending_window_close_request: bool,
     pub pending_window_minimize_request: bool,
     pub pending_window_maximize_toggle_request: bool,
@@ -897,6 +902,7 @@ impl WorkbenchWindow {
             inline_blame_override: None,
             blame_statusbar_enabled: true,
             pending_new_window_request: false,
+            pending_new_window_requests: Vec::new(),
             pending_window_close_request: false,
             pending_window_minimize_request: false,
             pending_window_maximize_toggle_request: false,
@@ -10759,6 +10765,7 @@ impl WorkbenchWindow {
         if self.handle_terminal_wiring_command(command_id)
             || self.handle_testing_wiring_command(command_id)
             || self.handle_webview_wiring_command(command_id)
+            || self.handle_menu_command(command_id)
         {
             return;
         }

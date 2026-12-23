@@ -531,6 +531,7 @@ impl WorkbenchWindow {
 
         let recent = self.visible_recent_workspaces();
         self.view.title_bar.set_recent_workspaces(&recent);
+        self.sync_menu_command_state();
 
         // Update displayed shortcut labels from live KeybindingService so user rebindings show up.
         fn sync_shortcuts(

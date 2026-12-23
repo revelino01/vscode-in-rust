@@ -3167,7 +3167,9 @@ impl WorkbenchThemeStyles {
         styles
     }
 
-    /// Overlay scrollbar thumb along the right edge of `viewport` when the content overflows.
+    /// Overlay scrollbar thumb along the right edge of `viewport` when the content overflows,
+    /// shown while the pointer is over `viewport` or just after it scrolled, then faded out
+    /// (see [`super::scrollbar_fade`]).
     pub fn push_scrollbar(
         &self,
         scene: &mut Scene,
@@ -3175,10 +3177,16 @@ impl WorkbenchThemeStyles {
         content_height: f32,
         scroll_top: f32,
     ) {
-        if !viewport.is_finite_positive()
-            || !content_height.is_finite()
-            || content_height <= viewport.height()
-        {
+        let overflows = viewport.is_finite_positive()
+            && content_height.is_finite()
+            && content_height > viewport.height();
+        let opacity = super::scrollbar_fade::scrollbar_opacity(
+            viewport,
+            overflows,
+            (scroll_top, 0.0),
+            std::time::Instant::now(),
+        );
+        if !overflows || opacity <= 0.0 {
             return;
         }
         let max_scroll = content_height - viewport.height();
@@ -3191,9 +3199,15 @@ impl WorkbenchThemeStyles {
             0.0
         };
         let y = viewport.min_y() + progress * (viewport.height() - thumb_h);
+        let thumb = Rect::from_xywh(viewport.max_x() - 8.0, y, 8.0, thumb_h);
+        let color = if super::scrollbar_fade::scrollbar_pointer().is_some_and(|p| thumb.contains(p))
+        {
+            self.interactive.scrollbar_slider_hover_bg
+        } else {
+            self.widgets.scrollbar_slider
+        };
         scene.push_finite_quad(
-            Quad::new(Rect::from_xywh(viewport.max_x() - 8.0, y, 8.0, thumb_h))
-                .with_background(self.widgets.scrollbar_slider),
+            Quad::new(thumb).with_background(color.with_alpha(color.a * opacity)),
         );
     }
 

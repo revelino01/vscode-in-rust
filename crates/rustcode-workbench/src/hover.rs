@@ -291,14 +291,58 @@ fn tooltip_fg(theme: &WorkbenchThemeStyles) -> Rgba {
 #[derive(Debug, Clone, Default)]
 pub struct PointerHover {
     pub pos: Option<Point>,
-    /// Workbench sash under the pointer: it shows `sash.hoverBorder` while hovered.
+    /// Workbench sash under the pointer: it shows `sash.hoverBorder` once the pointer has rested
+    /// on it for [`Self::sash_hover_delay`].
     pub sash: Option<WorkbenchSash>,
+    /// `workbench.sash.hoverDelay` (`None`: VS Code's default, 300 ms).
+    pub sash_hover_delay: Option<Duration>,
+    /// Sash under the pointer whose hover border is still waiting for the delay, and when the
+    /// pointer reached it.
+    pending_sash: Option<(PendingSash, Instant)>,
+    /// Workbench bounds of the last pointer move (to re-run it when a sash delay passes).
+    bounds: Option<Rect>,
     key: Option<String>,
     revision: u64,
     pub tooltip: TooltipState,
 }
 
+/// A sash waiting to show its hover border.
+#[derive(Debug, Clone, PartialEq)]
+enum PendingSash {
+    Workbench(WorkbenchSash),
+    EditorGroup(Vec<bool>),
+}
+
+/// VS Code's `workbench.sash.hoverDelay` default.
+pub const SASH_HOVER_DELAY: Duration = Duration::from_millis(300);
+
 impl PointerHover {
+    fn sash_delay(&self) -> Duration {
+        self.sash_hover_delay.unwrap_or(SASH_HOVER_DELAY)
+    }
+
+    /// Rest the pointer on `sash` (or leave sashes with `None`): returns whether its hover
+    /// border shows yet.
+    fn rest_on_sash(&mut self, sash: Option<PendingSash>, now: Instant) -> bool {
+        let Some(sash) = sash else {
+            self.pending_sash = None;
+            return false;
+        };
+        let since = match &self.pending_sash {
+            Some((current, since)) if *current == sash => *since,
+            _ => now,
+        };
+        self.pending_sash = Some((sash, since));
+        now.saturating_duration_since(since) >= self.sash_delay()
+    }
+
+    /// When the hovered sash's border is due, if it is still waiting.
+    fn sash_deadline(&self, now: Instant) -> Option<Instant> {
+        let (_, since) = self.pending_sash.as_ref()?;
+        let due = *since + self.sash_delay();
+        (due > now).then_some(due)
+    }
+
     /// Changes whenever the hovered item or the visible tooltip changes (the window repaints).
     pub fn revision(&self) -> u64 {
         self.revision
@@ -319,12 +363,18 @@ impl WorkbenchView {
     /// Track the pointer over the workbench chrome: lights the item under it and arms its tooltip.
     pub fn update_pointer_hover(&mut self, pos: Point, bounds: Rect) {
         let now = Instant::now();
+        self.pointer_hover.bounds = Some(bounds);
         self.activity_bar.hover_pos = None;
         self.status_bar.hover_pos = None;
         self.explorer.hover_pos = None;
         self.scm_view.hover_pos = None;
         self.pointer_hover.sash = None;
         self.editor_area.hovered_sash = None;
+        // Lists and trees show their overlay scrollbar while the pointer is over them.
+        if rustcode_platform::render::scrollbar_pointer_moved(bounds.contains(pos).then_some(pos))
+        {
+            self.pointer_hover.revision = self.pointer_hover.revision.wrapping_add(1);
+        }
         let regions = self.compute_regions(bounds);
         let editor_pos = (bounds.contains(pos) && !self.chrome_hover_blocked()).then_some(pos);
         if self
@@ -344,19 +394,37 @@ impl WorkbenchView {
             .compute_sashes(regions.editor_area)
             .into_iter()
             .find(|s| s.rect.contains(pos));
-        if let Some((kind, rect)) = self
+        let workbench_sash = self
             .compute_sashes_for_bounds(bounds)
             .into_iter()
-            .find(|(_, r)| r.contains(pos))
-        {
-            self.pointer_hover.sash = Some(kind);
-            target = Some(HoverTarget::new(format!("sash:{kind:?}"), rect));
+            .find(|(_, r)| r.contains(pos));
+        let pending = match (&workbench_sash, &editor_sash) {
+            (Some((kind, _)), _) => Some(PendingSash::Workbench(*kind)),
+            (None, Some(sash)) => Some(PendingSash::EditorGroup(sash.split_path.clone())),
+            (None, None) => None,
+        };
+        // Sashes light up only after the pointer rests on them (`workbench.sash.hoverDelay`).
+        let sash_lit = self.pointer_hover.rest_on_sash(pending, now);
+        if let Some((kind, rect)) = workbench_sash {
+            if sash_lit {
+                self.pointer_hover.sash = Some(kind);
+            }
+            target = Some(HoverTarget::new(
+                format!("sash:{kind:?}:{}", if sash_lit { "lit" } else { "wait" }),
+                rect,
+            ));
         } else if let Some(sash) = editor_sash {
             target = Some(HoverTarget::new(
-                format!("editor-sash:{:?}", sash.split_path),
+                format!(
+                    "editor-sash:{:?}:{}",
+                    sash.split_path,
+                    if sash_lit { "lit" } else { "wait" }
+                ),
                 sash.rect,
             ));
-            self.editor_area.hovered_sash = Some(sash.split_path);
+            if sash_lit {
+                self.editor_area.hovered_sash = Some(sash.split_path);
+            }
         } else if self.layout.is_activity_bar_effectively_visible()
             && regions.activity_bar.contains(pos)
         {
@@ -418,16 +486,19 @@ impl WorkbenchView {
         self.explorer.hover_pos = None;
         self.scm_view.hover_pos = None;
         self.pointer_hover.sash = None;
+        self.pointer_hover.pending_sash = None;
         self.editor_area.hovered_sash = None;
         let editor_changed = self.editor_area.update_editor_pointer(None, Rect::zero());
+        let sliders_changed = rustcode_platform::render::scrollbar_pointer_moved(None);
         self.pointer_hover.set(None, None, Instant::now());
-        had_pos || editor_changed || before != self.pointer_hover.revision()
+        had_pos || editor_changed || sliders_changed || before != self.pointer_hover.revision()
     }
 
-    /// `true` while something animates on its own (editor scrollbar sliders fading out), so the
+    /// `true` while something animates on its own (scrollbar sliders fading out), so the
     /// window keeps repainting.
     pub fn is_animating(&self, now: Instant) -> bool {
         self.editor_area.is_scrollbar_fading(now)
+            || rustcode_platform::render::scrollbars_animating(now)
     }
 
     /// Hide the tooltip without moving the hover (a click, key press or scroll).
@@ -444,16 +515,34 @@ impl WorkbenchView {
 
     /// Show a tooltip whose delay has passed. Returns `true` when one just appeared.
     pub fn poll_tooltip(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if self.pointer_hover.tooltip.poll(now) {
             self.pointer_hover.revision = self.pointer_hover.revision.wrapping_add(1);
-            return true;
+            changed = true;
         }
-        false
+        // A sash the pointer rests on lights up once its hover delay has passed.
+        if self.pointer_hover.pending_sash.is_some()
+            && self.pointer_hover.sash_deadline(now).is_none()
+            && self.pointer_hover.sash.is_none()
+            && self.editor_area.hovered_sash.is_none()
+        {
+            if let Some(pos) = self.pointer_hover.pos {
+                if let Some(bounds) = self.pointer_hover.bounds {
+                    self.update_pointer_hover(pos, bounds);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
-    /// When a pending tooltip is due.
+    /// When a pending tooltip, or the hover border of the sash under the pointer, is due.
     pub fn tooltip_deadline(&self) -> Option<Instant> {
-        self.pointer_hover.tooltip.deadline()
+        let sash = self.pointer_hover.sash_deadline(Instant::now());
+        match (self.pointer_hover.tooltip.deadline(), sash) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Menus, pickers and dialogs take the pointer: chrome under them does not light up.
@@ -699,8 +788,19 @@ mod tests {
             Point::new(rect.min_x() + 2.0, rect.min_y() + 200.0),
             bounds,
         );
+        // The border waits for `workbench.sash.hoverDelay` (300 ms) before it shows.
+        assert_eq!(wb.pointer_hover.sash, None);
+        assert_eq!(sash_quads(&wb), 0);
+        let due = wb.tooltip_deadline().expect("sash border is scheduled");
+        let wait = due.saturating_duration_since(Instant::now());
+        assert!(wait <= SASH_HOVER_DELAY && wait >= SASH_HOVER_DELAY / 2, "{wait:?}");
+        assert!(!wb.poll_tooltip(Instant::now()));
+        assert_eq!(wb.pointer_hover.sash, None);
+
+        wb.pointer_hover.sash_hover_delay = Some(Duration::ZERO);
+        assert!(wb.poll_tooltip(Instant::now()));
         assert_eq!(wb.pointer_hover.sash, Some(kind));
-        assert_ne!(wb.hover_revision(), rev, "hovering the sash repaints");
+        assert_ne!(wb.hover_revision(), rev, "lighting the sash repaints");
         assert_eq!(sash_quads(&wb), 1);
         assert!(wb.clear_pointer_hover());
         assert_eq!(sash_quads(&wb), 0);

@@ -3374,12 +3374,12 @@ impl View for ScmView {
             }
 
             if max_scroll > 0.0 && tree_h > 20.0 {
-                let thumb_h = ((tree_h / total_content_h) * tree_h).clamp(24.0, tree_h);
-                let thumb_y = tree_top + (effective_scroll / max_scroll) * (tree_h - thumb_h);
-                scene.push_quad(
-                    Quad::new(Rect::from_xywh(bounds.max_x() - 5.0, thumb_y, 4.0, thumb_h))
-                        .with_background(theme.widgets.scrollbar_slider)
-                        .with_corner_radius(2.0),
+                // Shared overlay slider: shown on hover or scroll, faded out after.
+                theme.push_scrollbar(
+                    scene,
+                    tree_rect,
+                    total_content_h,
+                    effective_scroll,
                 );
             }
 

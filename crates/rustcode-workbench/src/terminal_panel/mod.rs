@@ -3149,9 +3149,11 @@ impl TerminalPanelView {
             false
         };
 
-        let (viewport_top_abs, visible_rows, pane_cols) = if use_vt_grid {
+        // `(top line, visible rows, columns, total lines)`; the total sizes the scrollbar.
+        let (viewport_top_abs, visible_rows, pane_cols, total_rows) = if use_vt_grid {
             let snapshot = term.grid_snapshot();
             let top_abs = snapshot.abs_line_for_viewport_row(0);
+            let total_abs = snapshot.history_size + snapshot.rows as usize;
             let vis_rows = snapshot.rows as usize;
             let cols = snapshot.cols as usize;
 
@@ -3194,7 +3196,7 @@ impl TerminalPanelView {
                 font,
                 scene,
             );
-            (top_abs, vis_rows, cols)
+            (top_abs, vis_rows, cols, total_abs)
         } else {
             let total_lines = term.lines.len() + if term.exited { 0 } else { 1 };
             let visible_rows = ((pane_rect.height() - pad_y * 2.0).max(line_h) / line_h)
@@ -3317,8 +3319,16 @@ impl TerminalPanelView {
                     }
                 }
             }
-            (start_row, visible_rows + 1, est_cols)
+            (start_row, visible_rows + 1, est_cols, total_lines)
         };
+        // Overlay scrollbar over the pane's right edge, shown on hover or scroll and faded
+        // after, like the other lists (VS Code's terminal scrollbar).
+        theme.push_scrollbar(
+            scene,
+            pane_rect,
+            total_rows as f32 * line_h + pad_y * 2.0,
+            viewport_top_abs as f32 * line_h,
+        );
         let _ = pane_cols;
 
         // Hovered hyperlink underline

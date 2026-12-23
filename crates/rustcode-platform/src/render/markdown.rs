@@ -2543,14 +2543,25 @@ pub fn render_markdown(
     let start_y = bounds.min_y() + pad - effective_scroll;
     let _ = ctx.render_blocks(&blocks, bounds.min_x() + pad, start_y, inner_w, scene);
 
-    if options.draw_scrollbar && max_scroll > 0.0 && bounds.height() > 24.0 {
+    let slider_opacity = if options.draw_scrollbar {
+        super::scrollbar_fade::scrollbar_opacity(
+            bounds,
+            max_scroll > 0.0,
+            (effective_scroll, 0.0),
+            std::time::Instant::now(),
+        )
+    } else {
+        0.0
+    };
+    if slider_opacity > 0.0 && max_scroll > 0.0 && bounds.height() > 24.0 {
+        let slider = theme.widgets.scrollbar_slider;
         let thumb_h = ((bounds.height() / content_height.max(1.0)) * bounds.height())
             .clamp(24.0, bounds.height());
         let thumb_y =
             bounds.min_y() + (effective_scroll / max_scroll) * (bounds.height() - thumb_h);
         scene.push_finite_quad(
             Quad::new(Rect::from_xywh(bounds.max_x() - 6.0, thumb_y, 4.0, thumb_h))
-                .with_background(theme.widgets.scrollbar_slider)
+                .with_background(slider.with_alpha(slider.a * slider_opacity))
                 .with_corner_radius(2.0),
         );
     }

@@ -2862,7 +2862,9 @@ impl View for SettingsUiView {
         let clamped_scroll = safe_scroll.clamp(0.0, max_scroll);
         let mut cur_y = list_rect.min_y() - clamped_scroll;
         let mut item_rows: Vec<(String, Rect)> = Vec::new();
-        let mut dropdown_anchor: Option<(String, Vec<String>, Vec<String>, String, Rect)> = None;
+        // Open dropdown: setting key, options, option descriptions, current value, anchor row.
+        type DropdownAnchor = (String, Vec<String>, Vec<String>, String, Rect);
+        let mut dropdown_anchor: Option<DropdownAnchor> = None;
         let mut gear_anchor: Option<(String, bool, Rect)> = None;
 
         if filtered.is_empty() {

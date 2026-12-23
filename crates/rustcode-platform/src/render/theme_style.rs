@@ -94,6 +94,16 @@ impl WidgetColors {
 
     fn from_theme(theme: &ColorTheme, base: &WorkbenchThemeStyles) -> Self {
         let fallback = Self::derived(base);
+        // VS Code's `editorWidget.border` default, which hover and suggest borders inherit.
+        let editor_widget_border = pick_token_opt(theme, &["editorWidget.border"])
+            .or(base.contrast_border)
+            .unwrap_or_else(|| {
+                if theme.kind.is_light() {
+                    hex("#c8c8c8")
+                } else {
+                    hex("#454545")
+                }
+            });
         Self {
             widget_bg: pick_token(theme, &["editorWidget.background"], fallback.widget_bg),
             widget_fg: pick_token(
@@ -112,15 +122,7 @@ impl WidgetColors {
                 &["editorHoverWidget.background", "editorWidget.background"],
                 fallback.hover_bg,
             ),
-            hover_border: pick_token(
-                theme,
-                &[
-                    "editorHoverWidget.border",
-                    "editorWidget.border",
-                    "widget.border",
-                ],
-                fallback.hover_border,
-            ),
+            hover_border: pick_token(theme, &["editorHoverWidget.border"], editor_widget_border),
             suggest_bg: pick_token(
                 theme,
                 &["editorSuggestWidget.background", "editorWidget.background"],
@@ -128,12 +130,8 @@ impl WidgetColors {
             ),
             suggest_border: pick_token(
                 theme,
-                &[
-                    "editorSuggestWidget.border",
-                    "editorWidget.border",
-                    "widget.border",
-                ],
-                fallback.suggest_border,
+                &["editorSuggestWidget.border"],
+                editor_widget_border,
             ),
             suggest_selected_bg: pick_token(
                 theme,
@@ -185,7 +183,13 @@ impl WidgetColors {
             scrollbar_slider: pick_token(
                 theme,
                 &["scrollbarSlider.background"],
-                fallback.scrollbar_slider,
+                if theme.kind.is_high_contrast() {
+                    fallback.scrollbar_slider
+                } else if theme.kind.is_light() {
+                    hex("#64646466")
+                } else {
+                    hex("#79797966")
+                },
             ),
         }
     }
@@ -250,6 +254,10 @@ pub struct ChromeColors {
     /// `editorGroup.border`: the 1 px line between split editor groups.
     #[serde(default)]
     pub editor_group_border: Rgba,
+    /// `activityBar.border` (or `contrastBorder`): the 1 px line between the activity bar and
+    /// the side bar. VS Code draws none when the theme leaves both unset.
+    #[serde(default)]
+    pub activity_bar_border: Option<Rgba>,
 }
 
 impl ChromeColors {
@@ -317,6 +325,7 @@ impl ChromeColors {
             } else {
                 hex("#444444")
             },
+            activity_bar_border: base.contrast_border,
         }
     }
 
@@ -460,6 +469,8 @@ impl ChromeColors {
                 &["settings.textInputBorder", "settings.numberInputBorder", "input.border"],
                 fallback.settings_input_border,
             ),
+            activity_bar_border: WorkbenchThemeStyles::resolve_opt(theme, "activityBar.border")
+                .or(fallback.activity_bar_border),
         }
     }
 }
@@ -2865,10 +2876,10 @@ impl WorkbenchThemeStyles {
             command_palette_bg: Rgba::from_hex("#252526").unwrap(),
             command_palette_fg: Rgba::from_hex("#cccccc").unwrap(),
             command_palette_border: Rgba::from_hex("#454545").unwrap(),
-            command_palette_selected_bg: Rgba::from_hex("#094771").unwrap(),
+            command_palette_selected_bg: Rgba::from_hex("#04395e").unwrap(),
 
             list_hover_bg: Rgba::from_hex("#2a2d2e").unwrap(),
-            list_active_selection_bg: Rgba::from_hex("#094771").unwrap(),
+            list_active_selection_bg: Rgba::from_hex("#04395e").unwrap(),
             panel_bg: Rgba::from_hex("#1e1e1e").unwrap(),
             panel_border: Rgba::from_hex("#333333").unwrap(),
             sash_hover: Rgba::from_hex("#007acc").unwrap(),
@@ -3032,8 +3043,12 @@ impl WorkbenchThemeStyles {
                 "editorGroup.border",
                 contrast_border.unwrap_or(d.editor_gutter_border),
             ),
-            editor_error_foreground: Self::resolve_opt(theme, "editorError.foreground").unwrap_or_else(
-                || Self::resolve(theme, "errorForeground", d.editor_error_foreground),
+            // VS Code's `editorError.foreground` has its own default; it does not follow
+            // `errorForeground` (Dark Modern sets only the latter).
+            editor_error_foreground: Self::resolve(
+                theme,
+                "editorError.foreground",
+                d.editor_error_foreground,
             ),
             editor_warning_foreground: Self::resolve(theme, "editorWarning.foreground", d.editor_warning_foreground),
             editor_info_foreground: Self::resolve(theme, "editorInfo.foreground", d.editor_info_foreground),
@@ -3092,11 +3107,9 @@ impl WorkbenchThemeStyles {
                 "widget.border",
                 contrast_border.unwrap_or(d.command_palette_border),
             ),
-            command_palette_selected_bg: Self::resolve(
-                theme,
-                "quickInputList.focusBackground",
-                d.command_palette_selected_bg,
-            ),
+            command_palette_selected_bg: Self::resolve_opt(theme, "quickInputList.focusBackground")
+                .or_else(|| Self::resolve_opt(theme, "list.activeSelectionBackground"))
+                .unwrap_or(d.command_palette_selected_bg),
 
             list_hover_bg: Self::resolve(theme, "list.hoverBackground", d.list_hover_bg),
             list_active_selection_bg: Self::resolve(
@@ -3574,5 +3587,69 @@ mod tests {
         let m_styles = WorkbenchThemeStyles::from_theme(monokai);
         assert_eq!(m_styles.editor_background, hex("#272822"));
         assert_eq!(m_styles.terminal.ansi_red, hex("#c4265e"));
+    }
+
+    #[test]
+    fn test_default_theme_resolves_dark_modern_workbench_chrome() {
+        let svc = ThemeService::new();
+        assert_eq!(svc.current().name, crate::theme::DEFAULT_DARK_COLOR_THEME);
+        let s = WorkbenchThemeStyles::from_theme(svc.current());
+
+        assert_eq!(s.statusbar_bg, hex("#181818"));
+        assert_eq!(s.statusbar_fg, hex("#CCCCCC"));
+        assert_eq!(s.statusbar_border, Some(hex("#2B2B2B")));
+        assert_eq!(s.chrome.title_bar_bg, hex("#181818"));
+        assert_eq!(s.chrome.title_bar_inactive_bg, hex("#1F1F1F"));
+        assert_eq!(s.titlebar_border, Some(hex("#2B2B2B")));
+        assert_eq!(s.activity_bar_bg, hex("#181818"));
+        assert_eq!(s.activity_bar_active_border, hex("#0078D4"));
+        assert_eq!(s.chrome.activity_bar_border, Some(hex("#2B2B2B")));
+        assert_eq!(s.sidebar_bg, hex("#181818"));
+        assert_eq!(s.sidebar_border, hex("#2B2B2B"));
+        assert_eq!(s.editor_background, hex("#1F1F1F"));
+        assert_eq!(s.editor_foreground, hex("#CCCCCC"));
+        assert_eq!(s.tab_active_bg, hex("#1F1F1F"));
+        assert_eq!(s.tab_inactive_bg, hex("#181818"));
+        assert_eq!(s.tab_border, hex("#2B2B2B"));
+        assert_eq!(s.chrome.tabs_header_bg, hex("#181818"));
+        assert_eq!(s.chrome.tab_active_border_top, hex("#0078D4"));
+        assert_eq!(s.panel_bg, hex("#181818"));
+        assert_eq!(s.panel_border, hex("#2B2B2B"));
+        assert_eq!(s.command_palette_bg, hex("#222222"));
+        assert_eq!(s.command_palette_selected_bg, hex("#04395E"));
+        assert_eq!(s.focus_border, hex("#0078D4"));
+        assert_eq!(s.widgets.menu_bg, hex("#1F1F1F"));
+        assert_eq!(s.widgets.menu_selection_bg, hex("#0078D4"));
+        assert_eq!(s.widgets.notification_bg, hex("#1F1F1F"));
+        assert_eq!(s.widgets.input_bg, hex("#313131"));
+        assert_eq!(s.widgets.button_bg, hex("#0078D4"));
+        assert_eq!(s.widgets.hover_border, hex("#454545"));
+        assert_eq!(s.widgets.suggest_border, hex("#454545"));
+        assert_eq!(s.widgets.scrollbar_slider, hex("#79797966"));
+        assert_eq!(s.chrome.badge_bg, hex("#616161"));
+        assert_eq!(s.chrome.link_fg, hex("#4daafc"));
+        assert_eq!(s.chrome.checkbox_bg, hex("#313131"));
+        assert_eq!(s.chrome.settings_header_fg, hex("#FFFFFF"));
+        assert_eq!(s.editor_error_foreground, hex("#F14C4C"));
+    }
+
+    #[test]
+    fn test_dark_plus_keeps_classic_chrome_without_modern_borders() {
+        let svc = ThemeService::new();
+        let s = WorkbenchThemeStyles::from_theme(svc.get_theme("Default Dark+").unwrap());
+        assert_eq!(s.statusbar_bg, hex("#007ACC"));
+        assert_eq!(s.statusbar_border, None);
+        assert_eq!(s.activity_bar_bg, hex("#333333"));
+        assert_eq!(s.chrome.activity_bar_border, None);
+        assert_eq!(s.chrome.title_bar_bg, hex("#3C3C3C"));
+        assert_eq!(s.editor_background, hex("#1E1E1E"));
+        assert_eq!(s.sidebar_bg, hex("#252526"));
+        assert_eq!(s.command_palette_selected_bg, hex("#04395E"));
+
+        let light = WorkbenchThemeStyles::from_theme(svc.get_theme("Default Light Modern").unwrap());
+        assert_eq!(light.editor_background, hex("#FFFFFF"));
+        assert_eq!(light.statusbar_bg, hex("#F8F8F8"));
+        assert_eq!(light.chrome.activity_bar_border, Some(hex("#E5E5E5")));
+        assert_eq!(light.widgets.hover_border, hex("#C8C8C8"));
     }
 }

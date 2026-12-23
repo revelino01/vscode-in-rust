@@ -1208,7 +1208,17 @@ pub fn restore_workbench_state(
         }
     });
 
-    if let Some(theme_name) = &state.active_theme_id {
+    // `workbench.colorTheme` decides the theme, as in VS Code; the saved name only
+    // stands in when the configured theme is not registered (yet).
+    let configured_theme_known = window
+        .config
+        .get::<String>("workbench.colorTheme")
+        .is_some_and(|name| window.theme.get_theme(&name).is_some());
+    if let Some(theme_name) = state
+        .active_theme_id
+        .as_ref()
+        .filter(|_| !configured_theme_known)
+    {
         if window.theme.set_theme_by_name(theme_name).is_ok() {
             let active_theme = window.theme.current().clone();
             window.view.editor_area.for_each_editor_mut(|_, ed| {
@@ -6057,6 +6067,30 @@ mod tests {
     }
 
     #[test]
+    fn test_restore_keeps_configured_theme_over_saved_session_theme() {
+        let tmp = TempDirGuard::new("rustcode_runtime_restore_theme");
+        let ws = tmp.path.join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(InMemoryStorageBackend::new());
+        let ctx = RustCodeContext::new();
+        {
+            // An older build saved Dark+ as the session theme with no theme in settings.
+            let mut win = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+            win.open_workspace(&ws);
+            let _ = win.theme.set_theme_by_name("Default Dark+");
+            save_workbench_state(&win).unwrap();
+        }
+        let mut restored = ctx.create_window().with_storage_backend(Arc::clone(&storage));
+        restored.open_workspace(&ws);
+        assert!(restore_workbench_state(&mut restored, Some(&ws)).unwrap());
+        assert_eq!(restored.theme.current().name, "Default Dark Modern");
+        assert_eq!(
+            restored.theme_styles().statusbar_bg,
+            rustcode_platform::render::Rgba::from_hex("#181818").unwrap()
+        );
+    }
+
+    #[test]
     fn test_workspace_state_persistence_and_restore_roundtrip() {
         let tmp = TempDirGuard::new("rustcode_runtime_persist");
         let ws = tmp.path.join("proj");
@@ -6089,7 +6123,16 @@ mod tests {
                 l.title_bar_visible = true;
                 l.zoom_in();
             });
-            let _ = win.theme.set_theme_by_name("Default Light+");
+            // The theme picker writes `workbench.colorTheme`, which the restored window follows.
+            win.config
+                .update(
+                    "workbench.colorTheme",
+                    serde_json::json!("Default Light+"),
+                    rustcode_platform::configuration::ConfigurationTarget::User,
+                )
+                .unwrap();
+            win.sync_configuration();
+            assert_eq!(win.theme.current().kind, rustcode_platform::ThemeKind::Light);
             save_workbench_state(&win).unwrap();
         }
 

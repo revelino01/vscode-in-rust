@@ -992,9 +992,9 @@ impl View for ActivityBarView {
         }
         *self.last_font.write() = font.clone();
 
-        // Background + optional High Contrast border edge
+        // Background + `activityBar.border` (or `contrastBorder`) edge towards the side bar
         scene.push_quad(Quad::new(bounds).with_background(theme.activity_bar_bg));
-        let contrast_edges = match self.location {
+        let border_edges = match self.location {
             ActivityBarLocation::Top => Edges::new(0.0, 0.0, 1.0, 0.0),
             ActivityBarLocation::Bottom => Edges::new(1.0, 0.0, 0.0, 0.0),
             ActivityBarLocation::Default => match self.sidebar_location {
@@ -1003,7 +1003,9 @@ impl View for ActivityBarView {
             },
             ActivityBarLocation::Hidden => Edges::all(0.0),
         };
-        theme.push_contrast_edges(scene, bounds, contrast_edges);
+        if let Some(border) = theme.chrome.activity_bar_border {
+            scene.push_quad(Quad::new(bounds).with_border_edges(border, border_edges));
+        }
 
         let is_compact = self.location.is_compact();
         let icon_size = if is_compact {
@@ -1215,6 +1217,28 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyEvent, MouseEvent, MouseMoveEvent};
+
+    #[test]
+    fn test_activity_bar_draws_theme_border_towards_side_bar() {
+        let themes = rustcode_platform::ThemeService::new();
+        let font = FontMetrics::default_monospace();
+        let bounds = Rect::from_xywh(0.0, 0.0, 48.0, 600.0);
+        let right_borders = |theme: &WorkbenchThemeStyles| {
+            let mut scene = Scene::new();
+            ActivityBarView::default().render(bounds, theme, &font, &mut scene);
+            scene
+                .quads()
+                .into_iter()
+                .filter(|q| q.bounds == bounds && q.border_width.right > 0.0)
+                .filter_map(|q| q.border_color)
+                .collect::<Vec<_>>()
+        };
+        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        assert_eq!(right_borders(&modern), vec![Rgba::from_hex("#2B2B2B").unwrap()]);
+        let plus =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark+").unwrap());
+        assert!(right_borders(&plus).is_empty());
+    }
 
     #[test]
     fn test_activity_bar_view_render_and_click() {

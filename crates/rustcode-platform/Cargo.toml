@@ -41,6 +41,8 @@ raw-window-handle = { workspace = true, optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 rfd = { version = "0.15", optional = true }
 png = "0.18"
+# JPEG and GIF decoding for web images in extension READMEs.
+image = { version = "0.25", default-features = false, features = ["jpeg", "gif"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

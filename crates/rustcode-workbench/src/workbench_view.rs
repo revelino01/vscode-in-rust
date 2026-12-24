@@ -4685,7 +4685,7 @@ impl View for WorkbenchView {
         if let Some(count) = self.os_drop_overlay.filter(|&c| c > 0) {
             scene.push_finite_quad(
                 Quad::new(bounds)
-                    .with_background(Rgba::new(0.0, 0.48, 0.8, 0.10))
+                    .with_background(theme.interactive.editor_group_drop_bg)
                     .with_border_edges(theme.focus_border, Edges::all(2.0)),
             );
             let label = if count == 1 {
@@ -4736,7 +4736,7 @@ impl View for WorkbenchView {
                     .unwrap_or(editors);
                 scene.push_finite_quad(
                     Quad::new(target)
-                        .with_background(Rgba::new(0.0, 0.48, 0.8, 0.14))
+                        .with_background(theme.interactive.editor_group_drop_bg)
                         .with_border_edges(theme.focus_border, Edges::all(1.0)),
                 );
             }

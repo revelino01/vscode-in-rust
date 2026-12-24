@@ -11275,7 +11275,7 @@ impl View for EditorView {
                         offset: Point::new(0.0, 4.0),
                         blur: 10.0,
                         spread: 0.0,
-                        color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+                        color: theme.widgets.widget_shadow,
                     },
                 );
 
@@ -11340,7 +11340,7 @@ impl View for EditorView {
                     offset: Point::new(0.0, 3.0),
                     blur: 8.0,
                     spread: 0.0,
-                    color: Rgba::new(0.0, 0.0, 0.0, 0.30),
+                    color: theme.widgets.widget_shadow,
                 });
                 scene.push_finite_quad(
                     Quad::new(card_rect)

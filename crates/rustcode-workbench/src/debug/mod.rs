@@ -402,7 +402,7 @@ impl View for DebugToolbarView {
             offset: Point::new(0.0, 3.0),
             blur: 8.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
 
         scene.push_quad(
@@ -2655,7 +2655,7 @@ impl View for DebugSidebarView {
                 offset: Point::new(0.0, 4.0),
                 blur: 10.0,
                 spread: 0.0,
-                color: Rgba::new(0.0, 0.0, 0.0, 0.45),
+                color: theme.widgets.widget_shadow,
             });
             scene.push_finite_quad(
                 Quad::new(popup_rect)

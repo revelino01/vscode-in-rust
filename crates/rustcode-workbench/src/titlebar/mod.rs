@@ -1441,7 +1441,7 @@ impl TitleBarView {
             offset: Point::new(0.0, 2.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+            color: theme.widgets.widget_shadow,
         });
         // VS Code menus: 5 px corners, rounded item highlights, codicon check and chevron.
         scene.push_finite_quad(

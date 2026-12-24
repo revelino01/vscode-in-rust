@@ -739,7 +739,7 @@ impl View for DebugConsoleView {
                     offset: Point::new(0.0, 2.0),
                     blur: 6.0,
                     spread: 0.0,
-                    color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+                    color: theme.widgets.widget_shadow,
                 });
                 scene.push_finite_quad(
                     Quad::new(popup_rect)

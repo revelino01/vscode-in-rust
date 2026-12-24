@@ -116,7 +116,18 @@ impl WidgetColors {
                 &["editorWidget.border", "widget.border"],
                 fallback.widget_border,
             ),
-            widget_shadow: pick_token(theme, &["widget.shadow"], fallback.widget_shadow),
+            // VS Code's `widget.shadow` defaults: dark #0000005c, light #00000029, none in high contrast.
+            widget_shadow: pick_token(
+                theme,
+                &["widget.shadow"],
+                if theme.kind.is_high_contrast() {
+                    Rgba::new(0.0, 0.0, 0.0, 0.0)
+                } else if theme.kind.is_light() {
+                    hex("#00000029")
+                } else {
+                    fallback.widget_shadow
+                },
+            ),
             hover_bg: pick_token(
                 theme,
                 &["editorHoverWidget.background", "editorWidget.background"],
@@ -2181,6 +2192,8 @@ pub struct InteractiveStateColors {
     pub toolbar_active_bg: Rgba,
     pub activity_bar_active_bg: Option<Rgba>,
     pub activity_bar_drop_border: Rgba,
+    /// `tab.dragAndDropBorder`: the bar between tabs while one is dragged.
+    pub tab_drag_and_drop_border: Rgba,
 
     // Text & Markdown rendering
     pub text_link_active_fg: Rgba,
@@ -2302,6 +2315,7 @@ impl InteractiveStateColors {
                 toolbar_active_bg: hex("#a6a6a650"),
                 activity_bar_active_bg: None,
                 activity_bar_drop_border: base.activity_bar_fg,
+                tab_drag_and_drop_border: base.tab_active_fg,
                 text_link_active_fg: base.chrome.link_fg,
                 text_blockquote_bg: hex("#f2f2f2"),
                 text_blockquote_border: hex("#007acc80"),
@@ -2414,6 +2428,7 @@ impl InteractiveStateColors {
                 toolbar_active_bg: hex("#63666750"),
                 activity_bar_active_bg: None,
                 activity_bar_drop_border: base.activity_bar_fg,
+                tab_drag_and_drop_border: base.tab_active_fg,
                 text_link_active_fg: base.chrome.link_fg,
                 text_blockquote_bg: hex("#222222"),
                 text_blockquote_border: hex("#007acc80"),
@@ -2708,6 +2723,15 @@ impl InteractiveStateColors {
                 theme,
                 &["activityBar.dropBorder"],
                 fb.activity_bar_drop_border,
+            ),
+            tab_drag_and_drop_border: pick_token(
+                theme,
+                &["tab.dragAndDropBorder"],
+                if theme.kind.is_high_contrast() {
+                    base.contrast_active_border.unwrap_or(fb.tab_drag_and_drop_border)
+                } else {
+                    fb.tab_drag_and_drop_border
+                },
             ),
             text_link_active_fg: pick_token(theme, &["textLink.activeForeground"], text_link_fg),
             text_blockquote_bg: pick_token(

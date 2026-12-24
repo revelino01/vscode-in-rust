@@ -9,7 +9,7 @@ use rustcode_base::context_key::{ContextKeyExpr, ContextKeyService};
 use rustcode_ext_host::manifest::{MenuContribution, SubmenuContribution};
 use rustcode_platform::render::{
     EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1822,7 +1822,7 @@ impl WorkbenchContextMenu {
             offset: Point::new(0.0, 2.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.45),
+            color: theme.widgets.widget_shadow,
         });
         // VS Code menus: 5 px corners, items inset 4 px with 3 px corners, labels after a
         // 2em check column, and a chevron-right codicon for submenus.

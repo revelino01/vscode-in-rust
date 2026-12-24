@@ -286,6 +286,7 @@ pub fn render_markdown_hover_popover_interactive(
         default_foreground: Some(theme.interactive.hover_widget_fg),
         draw_scrollbar: true,
         clip_to_bounds: true,
+        remote_images: None,
     };
     let content_h = measure_markdown(markdown, card_w, theme, font, &measure_opts);
     if content_h <= 0.0 {
@@ -343,6 +344,7 @@ pub fn render_markdown_hover_popover_interactive(
         default_foreground: Some(theme.interactive.hover_widget_fg),
         draw_scrollbar: content_h > card_h,
         clip_to_bounds: true,
+        remote_images: None,
     };
     let result = render_markdown(markdown, card_rect, theme, font, &render_opts, scene);
     surface_state.record_render(card_rect, result.clone());
@@ -574,7 +576,7 @@ impl SignatureHelpWidget {
             offset: Point::new(0.0, 3.0),
             blur: 8.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)
@@ -2091,7 +2093,7 @@ impl PeekViewWidget {
             offset: Point::new(0.0, 4.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)
@@ -2468,7 +2470,7 @@ impl RenameInputWidget {
             offset: Point::new(0.0, 2.0),
             blur: 6.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)

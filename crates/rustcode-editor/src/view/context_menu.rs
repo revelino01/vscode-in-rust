@@ -191,7 +191,7 @@ impl EditorContextMenu {
             offset: Point::new(0.0, 4.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
 
         scene.push_finite_quad(

@@ -289,6 +289,22 @@ impl MarketplaceClient {
         Ok((resp.body, resp.content_type))
     }
 
+    /// Download an image an extension's README or changelog points to. Only https is
+    /// fetched, as VS Code's extension page allows; the transport's size cap applies.
+    pub async fn download_readme_image(
+        &self,
+        url: &str,
+    ) -> Result<(Vec<u8>, Option<String>), MarketplaceError> {
+        let trimmed = url.trim();
+        if !trimmed.to_ascii_lowercase().starts_with("https://") {
+            return Err(MarketplaceError::Http(format!(
+                "README images load over https only: {trimmed}"
+            )));
+        }
+        let resp = self.transport.get_with_meta(trimmed).await?;
+        Ok((resp.body, resp.content_type))
+    }
+
     /// Resolve a SHA-256 reference into a 64-character hex digest.
     pub async fn resolve_sha256_digest(&self, sha_ref: &str) -> Result<String, MarketplaceError> {
         let trimmed = sha_ref.trim();

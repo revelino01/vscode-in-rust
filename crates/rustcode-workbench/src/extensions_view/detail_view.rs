@@ -13,12 +13,16 @@ use rustcode_ext_host::marketplace::{
     ExtensionMetadata, IconFormat,
 };
 use rustcode_platform::render::{
-    decode_png_bytes, push_label_glyph_runs, rasterize_svg, render_markdown, CursorShape, Edges,
-    EventResult, FontMetrics, GlyphRun, ImageData, ImageQuad, InputEvent, MarkdownRenderOptions,
-    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
+    decode_png_bytes, push_label_glyph_runs, rasterize_svg, remote_image_urls, render_markdown,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, ImageData, ImageQuad, InputEvent,
+    MarkdownRenderOptions, MouseButton, Point, Quad, Rect, RemoteImage, RemoteImages, Rgba, Scene,
+    View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 use std::path::PathBuf;
+
+/// README pages with more images than this show the rest as links.
+pub const MAX_REMOTE_IMAGES_PER_PAGE: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionDetailTab {
@@ -221,6 +225,10 @@ pub struct ExtensionDetailView {
     pub base_dir: Option<PathBuf>,
     /// Decoded PNG/SVG extension icon rendered in place of the monogram badge when loaded.
     pub icon_image: Option<ImageData>,
+    /// Web images of the README and changelog that have been downloaded.
+    pub remote_images: RemoteImages,
+    /// Addresses found in the README and changelog, with a hash of the text they came from.
+    remote_image_scan: Option<(u64, Vec<String>)>,
     /// Published versions sorted descending via strict SemVer 2.0 (for Install Specific Version / rollback).
     pub available_versions: Vec<String>,
     /// Pinned rollback version when auto-update is opted out.
@@ -303,6 +311,8 @@ impl ExtensionDetailView {
             color_theme: None,
             base_dir: None,
             icon_image: None,
+            remote_images: RemoteImages::new(),
+            remote_image_scan: None,
             available_versions: Vec::new(),
             pinned_version: None,
             workspace_enablement: None,
@@ -475,6 +485,45 @@ impl ExtensionDetailView {
         Some(out)
     }
 
+    /// Web images in the README and changelog, in page order (at most 40 per page).
+    pub fn remote_image_urls(&mut self) -> &[String] {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.readme_md.hash(&mut hasher);
+        self.changelog_md.hash(&mut hasher);
+        let key = hasher.finish();
+        if self.remote_image_scan.as_ref().map(|(k, _)| *k) != Some(key) {
+            let mut urls: Vec<String> = Vec::new();
+            for md in [self.readme_md.as_deref(), self.changelog_md.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                for url in remote_image_urls(md) {
+                    if !urls.contains(&url) {
+                        urls.push(url);
+                    }
+                }
+            }
+            urls.truncate(MAX_REMOTE_IMAGES_PER_PAGE);
+            self.remote_image_scan = Some((key, urls));
+        }
+        self.remote_image_scan
+            .as_ref()
+            .map(|(_, urls)| urls.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Keep a downloaded image if this page shows it. Returns whether it was kept.
+    pub fn accept_remote_image(&mut self, url: &str, image: &RemoteImage) -> bool {
+        if self.remote_images.contains_key(url)
+            || !self.remote_image_urls().iter().any(|u| u == url)
+        {
+            return false;
+        }
+        self.remote_images.insert(url.to_string(), image.clone());
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_markdown_body(
         &self,
@@ -503,6 +552,7 @@ impl ExtensionDetailView {
             default_foreground: Some(ctx.theme.editor_foreground),
             draw_scrollbar: false,
             clip_to_bounds: false,
+            remote_images: Some(&self.remote_images),
         };
         let result = render_markdown(markdown, md_rect, ctx.theme, ctx.font, &opts, scene);
         for hit in result.link_hits {
@@ -2021,6 +2071,44 @@ mod tests {
             DetailClickTarget::Action(ExtensionDetailAction::OpenExternalUrl(url))
                 if url == "https://example.com/images/shot.png"
         )));
+    }
+
+    #[test]
+    fn readme_images_from_the_web_are_drawn_once_downloaded() {
+        let mut view = ExtensionDetailView::new(
+            "demo.shots",
+            "Screenshots Demo",
+            "demo",
+            "1.0.0",
+            "Demo extension",
+        );
+        view.readme_md =
+            Some("# Shots\n\n![Screenshot](https://example.com/images/shot.png)\n".to_string());
+        view.changelog_md = Some("![Old](https://example.com/images/old.svg)\n".to_string());
+        assert_eq!(
+            view.remote_image_urls(),
+            &[
+                "https://example.com/images/shot.png".to_string(),
+                "https://example.com/images/old.svg".to_string(),
+            ]
+        );
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#08f"/></svg>"##;
+        let image = rustcode_platform::render::decode_remote_image(svg, Some("image/svg+xml")).unwrap();
+        assert!(!view.accept_remote_image("https://example.com/other.png", &image));
+        assert!(view.accept_remote_image("https://example.com/images/shot.png", &image));
+        assert!(!view.accept_remote_image("https://example.com/images/shot.png", &image));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 960.0, 720.0);
+        let mut scene = Scene::new();
+        view.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_ui(),
+            &mut scene,
+        );
+        // The header icon is a monogram, so the only image is the screenshot.
+        assert_eq!(scene.images().len(), 1);
+        assert!(!scene.glyph_runs().iter().any(|r| r.text == "Screenshot"));
     }
 
     #[test]

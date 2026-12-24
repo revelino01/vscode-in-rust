@@ -110,6 +110,7 @@ impl View for MarkdownPreviewView {
             default_foreground: Some(theme.editor_foreground),
             draw_scrollbar: true,
             clip_to_bounds: true,
+            remote_images: None,
         };
         let result = render_markdown(&self.markdown, bounds, theme, font, &opts, scene);
         self.surface.write().record_render(bounds, result);

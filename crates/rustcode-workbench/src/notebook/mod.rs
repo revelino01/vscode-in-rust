@@ -1587,6 +1587,7 @@ impl NotebookEditorView {
             default_foreground: Some(theme.editor_foreground),
             draw_scrollbar: false,
             clip_to_bounds: true,
+            remote_images: None,
         }
     }
 

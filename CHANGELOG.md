@@ -32,6 +32,8 @@ Compared side by side with VS Code 1.151.1.
 - Source Control: long file names no longer run into the status letter.
 - Settings: long values stay inside their input box.
 - Accessibility: activity bar and panel tab nodes match what is drawn.
+- Popup shadows and drag-and-drop highlights use the theme's colors (`widget.shadow`, `editorGroup.dropBackground`, `list.dropBackground`, `tab.dragAndDropBorder`), so Light 2026 popups have no shadow, as in VS Code.
+- Extension pages draw the PNG, JPEG, GIF and SVG images their README and changelog load from the web. An animated GIF shows its first frame, and other formats still link to the image.
 
 ## [2.1.2] - 2026-12-10
 

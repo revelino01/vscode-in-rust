@@ -45,9 +45,9 @@ pub use file_icons::{
 };
 pub use geometry::{Corners, Edges, Point, Rect, Size, Transform2D};
 pub use markdown::{
-    measure_markdown, parse_markdown, render_markdown, InlineStyle, MarkdownLinkHit,
-    MarkdownRenderOptions, MarkdownRenderResult, MarkdownSurfaceState, MdBlock, MdInline,
-    MdListItem, TableAlign,
+    decode_remote_image, is_remote_image_url, measure_markdown, parse_markdown, remote_image_urls,
+    render_markdown, InlineStyle, MarkdownLinkHit, MarkdownRenderOptions, MarkdownRenderResult,
+    MarkdownSurfaceState, MdBlock, MdInline, MdListItem, RemoteImage, RemoteImages, TableAlign,
 };
 pub use png_diff::{
     compare_or_update_golden, diff_rgba, read_png_rgba, write_png_rgba, GoldenOutcome,

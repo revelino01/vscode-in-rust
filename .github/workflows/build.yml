@@ -79,55 +79,6 @@ jobs:
           RUSTCODE_BINARY_BUDGET_MB: "80"
         run: pwsh -File scripts/package.ps1 -Build -Desktop -Jobs 4
 
-      - name: Download the main build to compare (temporary)
-        continue-on-error: true
-        uses: actions/download-artifact@v5
-        with:
-          name: rustcode-windows-x64
-          path: baseline
-          run-id: 51499447203
-          github-token: ${{ github.token }}
-
-      - name: Measure startup (temporary)
-        continue-on-error: true
-        timeout-minutes: 14
-        shell: pwsh
-        run: |
-          function Measure-Startup([string]$label, [string]$exe) {
-            foreach ($run in 1..5) {
-              $tag = "$label-$run"
-              $trace = Join-Path $env:RUNNER_TEMP "startup-$tag.txt"
-              $env:RUSTCODE_STARTUP_TRACE = $trace
-              $data = Join-Path $env:RUNNER_TEMP "rc-data-$tag"
-              $ext = Join-Path $env:RUNNER_TEMP "rc-ext-$tag"
-              $sw = [System.Diagnostics.Stopwatch]::StartNew()
-              $p = Start-Process -FilePath $exe -PassThru -ArgumentList @("--new-window", "--user-data-dir", $data, "--extensions-dir", $ext, $env:GITHUB_WORKSPACE)
-              $windowMs = -1
-              while ($sw.ElapsedMilliseconds -lt 20000) {
-                $p.Refresh()
-                if ($p.MainWindowHandle -ne 0) { $windowMs = $sw.ElapsedMilliseconds; break }
-                Start-Sleep -Milliseconds 20
-              }
-              Start-Sleep -Seconds 25
-              $p.Refresh()
-              $ws = [math]::Round($p.WorkingSet64 / 1MB)
-              $priv = [math]::Round($p.PrivateMemorySize64 / 1MB)
-              $peak = [math]::Round($p.PeakWorkingSet64 / 1MB)
-              Write-Host ("=== {0}: window after {1} ms; at 25 s: working set {2} MB, private {3} MB, peak working set {4} MB, threads {5}" -f $tag, $windowMs, $ws, $priv, $peak, $p.Threads.Count)
-              Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | ForEach-Object { Write-Host ("  child: {0} ws {1} MB" -f $_.Name, [math]::Round($_.WorkingSetSize / 1MB)) }
-              if ($run -eq 1) {
-                $p.Modules | Sort-Object ModuleMemorySize -Descending | Select-Object -First 12 | ForEach-Object { Write-Host ("  dll: {0} {1} MB" -f $_.ModuleName, [math]::Round($_.ModuleMemorySize / 1MB, 1)) }
-              }
-              Stop-Process -Id $p.Id -Force
-              Start-Sleep -Seconds 2
-              if (Test-Path $trace) { Get-Content $trace }
-            }
-          }
-          $bundle = Get-ChildItem -Path dist -Directory -Filter "rustcode-*-windows-*" | Select-Object -First 1
-          Measure-Startup "new" "$($bundle.FullName)\bin\rustcode.exe"
-          $old = Get-ChildItem -Path baseline -Recurse -Filter rustcode.exe | Select-Object -First 1
-          if ($old) { Measure-Startup "main" $old.FullName } else { Write-Host "no baseline build" }
-
       - name: Upload Windows build
         uses: actions/upload-artifact@v6
         with:

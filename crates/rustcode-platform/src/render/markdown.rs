@@ -96,12 +96,39 @@ pub enum RemoteImage {
 /// Downloaded web images by the address written in the Markdown.
 pub type RemoteImages = std::collections::HashMap<String, RemoteImage>;
 
-/// Decode a downloaded image. PNG and SVG are drawn; other formats return `None`, and the
-/// Markdown keeps showing the image's alt text as a link to it.
+/// Largest side, in pixels, a downloaded raster image is kept at. Bigger ones are scaled down
+/// (README pages draw them at most a page wide).
+pub const REMOTE_IMAGE_MAX_SIDE: u32 = 1600;
+
+/// Decode a downloaded image. PNG, JPEG, GIF (its first frame) and SVG are drawn; other
+/// formats return `None`, and the Markdown keeps showing the image's alt text as a link to it.
 pub fn decode_remote_image(bytes: &[u8], content_type: Option<&str>) -> Option<RemoteImage> {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if bytes.starts_with(PNG_SIGNATURE) {
-        return decode_png_bytes(bytes).ok().map(RemoteImage::Raster);
+        return decode_png_bytes(bytes)
+            .ok()
+            .and_then(fit_remote_raster)
+            .map(RemoteImage::Raster);
+    }
+    let format = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(image::ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(image::ImageFormat::Gif)
+    } else {
+        None
+    };
+    if let Some(format) = format {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        reader.limits(limits);
+        let rgba = reader.decode().ok()?.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        return ImageData::from_rgba8(width, height, rgba.into_raw())
+            .and_then(fit_remote_raster)
+            .map(RemoteImage::Raster);
     }
     let declared_svg = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("svg"));
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
@@ -113,6 +140,21 @@ pub fn decode_remote_image(bytes: &[u8], content_type: Option<&str>) -> Option<R
         return Some(RemoteImage::Svg(std::sync::Arc::new(bytes.to_vec())));
     }
     None
+}
+
+/// Scale a straight-alpha image down so neither side is over [`REMOTE_IMAGE_MAX_SIDE`].
+fn fit_remote_raster(image: ImageData) -> Option<ImageData> {
+    let longest = image.width.max(image.height);
+    if longest <= REMOTE_IMAGE_MAX_SIDE || image.premultiplied {
+        return Some(image);
+    }
+    let scale = REMOTE_IMAGE_MAX_SIDE as f64 / longest as f64;
+    let width = ((image.width as f64 * scale).round() as u32).max(1);
+    let height = ((image.height as f64 * scale).round() as u32).max(1);
+    let source =
+        image::RgbaImage::from_raw(image.width, image.height, image.pixels.as_ref().clone())?;
+    let scaled = image::imageops::thumbnail(&source, width, height);
+    ImageData::from_rgba8(width, height, scaled.into_raw())
 }
 
 /// Whether a Markdown image address is one a view downloads (https only, as VS Code's
@@ -2957,7 +2999,7 @@ pub fn answer() -> i32 {
             "https://img.example.com/badge.svg".to_string(),
             decode_remote_image(svg, None).unwrap(),
         );
-        // GIF isn't decoded here: it keeps the alt-text link.
+        // A broken download keeps the alt-text link.
         assert!(decode_remote_image(b"GIF89a....", Some("image/gif")).is_none());
         assert!(decode_remote_image(b"<html>not found</html>", Some("text/html")).is_none());
 
@@ -2988,5 +3030,40 @@ pub fn answer() -> i32 {
         assert!(!is_remote_image_url("images/a.png"));
         assert!(!is_remote_image_url("data:image/png;base64,AAAA"));
         assert!(remote_image_urls("![a](http://example.com/a.png)").is_empty());
+    }
+
+    #[test]
+    fn downloaded_jpeg_and_gif_images_decode() {
+        let rgb: Vec<u8> = (0..4 * 2).flat_map(|i| [i as u8 * 30, 120, 200]).collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&rgb, 4, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        match decode_remote_image(&jpeg, Some("image/jpeg")) {
+            Some(RemoteImage::Raster(img)) => assert_eq!((img.width, img.height), (4, 2)),
+            other => panic!("JPEG did not decode: {other:?}"),
+        }
+
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            let frame = image::RgbaImage::from_pixel(3, 5, image::Rgba([10, 200, 30, 255]));
+            encoder.encode_frame(image::Frame::new(frame.clone())).unwrap();
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+        // No content type: the signature decides, and an animation shows its first frame.
+        match decode_remote_image(&gif, None) {
+            Some(RemoteImage::Raster(img)) => assert_eq!((img.width, img.height), (3, 5)),
+            other => panic!("GIF did not decode: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_downloaded_images_are_scaled_down() {
+        let big = ImageData::from_rgba8(3200, 40, vec![255; 3200 * 40 * 4]).unwrap();
+        let fitted = fit_remote_raster(big).unwrap();
+        assert_eq!((fitted.width, fitted.height), (REMOTE_IMAGE_MAX_SIDE, 20));
+        let small = ImageData::from_rgba8(8, 8, vec![0; 8 * 8 * 4]).unwrap();
+        assert_eq!(fit_remote_raster(small).unwrap().width, 8);
     }
 }

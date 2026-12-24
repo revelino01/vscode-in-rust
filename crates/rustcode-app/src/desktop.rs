@@ -4929,6 +4929,8 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     };
 
     startup_trace::mark("single-instance check done");
+    // The system font scan has no inputs, so let it run while the services start.
+    rustcode_platform::render::prewarm_system_fonts();
     let bootstrapped = bootstrap_app(&opts, true)?;
     startup_trace::mark("services started");
     if opts.smoke_screenshot.is_some() {

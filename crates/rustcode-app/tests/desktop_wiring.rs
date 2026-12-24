@@ -106,6 +106,9 @@ fn test_p46_1_scan_code_dispatch_layout_independent_and_record_keys() {
         "physical scan code 'Slash' must trigger ctrl+[Slash] even when logical key is '-'"
     );
 
+    // Opening the panel moved the focus to the terminal, which keeps Ctrl+Q for the shell.
+    win.view.focused_region = rustcode_workbench::FocusedRegion::Editor;
+
     // French AZERTY keyboard produces logical 'q' when pressing physical KeyA key.
     let sidebar_before = win.view.layout.sidebar_visible;
     let azerty_ev = InputEvent::KeyDown(KeyEvent::new(

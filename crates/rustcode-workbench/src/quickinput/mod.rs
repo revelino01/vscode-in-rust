@@ -981,6 +981,14 @@ impl CommandPalette {
             return;
         }
 
+        if detected_mode == QuickInputMode::Command && target_query.is_empty() {
+            // Before anything is typed, VS Code lists the commands by name.
+            ranked_pairs.sort_by_cached_key(|(idx, _)| {
+                let item = &self.items[*idx];
+                (item.item_kind != PaletteItemKind::Command, item.display_text().to_lowercase())
+            });
+        }
+
         if detected_mode == QuickInputMode::Command && !self.recent_commands.is_empty() {
             let recent_rank = |item: &PaletteItem| {
                 (item.item_kind == PaletteItemKind::Command)
@@ -1787,7 +1795,11 @@ impl View for CommandPaletteView {
                             kb.clone(),
                             Point::new(kb_x, item_y),
                             Rect::from_xywh(kb_x, item_y, kb_w, item_h),
-                            theme.chrome.keybinding_label_fg,
+                            if is_selected {
+                                theme.chrome.quick_selection_fg
+                            } else {
+                                theme.chrome.keybinding_label_fg
+                            },
                             kb_size,
                         )
                         .with_font_metrics(font),
@@ -1830,7 +1842,7 @@ impl View for CommandPaletteView {
                     font,
                     font.font_size,
                     normal_fg,
-                    theme.activity_bar_active_border,
+                    theme.interactive.list_highlight_fg,
                 );
             }
         }
@@ -2527,14 +2539,14 @@ mod tests {
             PaletteItem::command("c.prefix", "foobar_action", None, None),
         ]);
 
-        // Empty query preserves original/MRU ordering
+        // Without a query the commands are listed by name, as in VS Code.
         cmd_palette.set_query(">");
         let empty_order: Vec<&str> = cmd_palette
             .results()
             .into_iter()
             .map(|i| i.command_id.as_str())
             .collect();
-        assert_eq!(empty_order, vec!["c.scattered", "c.camel", "c.prefix"]);
+        assert_eq!(empty_order, vec!["c.scattered", "c.prefix", "c.camel"]);
 
         // Ranked order: prefix > camelCase boundary > scattered
         cmd_palette.set_query(">foobar");
@@ -2592,7 +2604,7 @@ mod tests {
 
         let mut palette = CommandPalette::new();
         let items: Vec<PaletteItem> = (0..550)
-            .map(|i| PaletteItem::command(format!("cmd.{i}"), format!("Command Item {i}"), None, None))
+            .map(|i| PaletteItem::command(format!("cmd.{i}"), format!("Command Item {i:03}"), None, None))
             .collect();
         palette.set_items(items);
         palette.set_query(">");
@@ -2614,8 +2626,8 @@ mod tests {
 
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("Command Item 25"));
-        assert!(!scene.contains_text("Command Item 0"));
+        assert!(scene.contains_text("Command Item 025"));
+        assert!(!scene.contains_text("Command Item 000"));
 
         // Mouse wheel scrolls list further down and clicking row activates scrolled item
         view.handle_event(
@@ -2710,7 +2722,7 @@ mod tests {
         assert!(scene
             .glyph_runs()
             .iter()
-            .any(|r| r.bold && r.color == theme.activity_bar_active_border));
+            .any(|r| r.bold && r.color == theme.interactive.list_highlight_fg));
 
         // Click Back button
         let back_r = view.back_button_rect.read().expect("back button rect");

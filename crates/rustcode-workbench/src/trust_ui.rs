@@ -255,7 +255,7 @@ impl View for TrustManagerView {
                 .with_background(theme.panel_bg)
                 .with_border_edges(
                     if self.input_focused {
-                        theme.activity_bar_active_border
+                        theme.focus_border
                     } else {
                         theme.panel_border
                     },

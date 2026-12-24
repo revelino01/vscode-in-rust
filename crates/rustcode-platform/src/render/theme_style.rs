@@ -195,6 +195,191 @@ impl WidgetColors {
     }
 }
 
+/// VS Code's "Modern UI" look (`workbench.experimental.modernUI`): the side bars, editor area
+/// and panel are rounded cards on a flat shell, headers use title case, and tabs are connected
+/// to the surface below them. `enabled` is off until the window applies the setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModernUi {
+    pub enabled: bool,
+    /// `window.density.layout: compact`: cards meet edge to edge with square corners.
+    pub compact: bool,
+    /// `workbench.experimental.modernUIUppercaseViewHeaders`
+    pub uppercase_headers: bool,
+    /// Editor and panel tabs are drawn as separate pills instead of connected to the surface.
+    pub pill_tabs: bool,
+    /// Colour around the cards (`modernUI.shellBackground`, else `titleBar.activeBackground`).
+    pub shell_bg: Rgba,
+    /// Border of the side bar, panel and activity bar cards (`surface.border`).
+    pub card_border: Rgba,
+    /// Border of the editor card (`editor.border`, else `surface.border`).
+    pub editor_border: Rgba,
+    /// Background of the tab strip behind connected editor tabs.
+    pub tab_strip_bg: Rgba,
+    /// Active activity bar item and pill tab (`modernTab.activeBackground`).
+    pub item_active_bg: Rgba,
+    pub item_active_fg: Rgba,
+    pub item_hover_bg: Rgba,
+    pub item_hover_fg: Rgba,
+    /// The three dots that mark a resizable boundary (`modernSash.gripForeground`).
+    pub sash_grip: Rgba,
+}
+
+impl ModernUi {
+    /// Corner radius of a card (`cornerRadius.large`).
+    pub const CARD_RADIUS: f32 = 8.0;
+    /// Corner radius of rows, inputs, buttons and activity bar items (`cornerRadius.small`).
+    pub const ITEM_RADIUS: f32 = 4.0;
+
+    fn from_theme(theme: &ColorTheme, base: &WorkbenchThemeStyles) -> Self {
+        let is_hc = theme.kind.is_high_contrast();
+        let foreground = pick_token(theme, &["foreground"], base.sidebar_fg);
+        let surface = pick_token(
+            theme,
+            &["surface.background"],
+            if theme.kind == crate::theme::ThemeKind::Light {
+                base.editor_background
+            } else {
+                base.sidebar_bg
+            },
+        );
+        let card_border = pick_token(
+            theme,
+            &["surface.border"],
+            if is_hc {
+                base.contrast_border.unwrap_or(foreground)
+            } else {
+                mix(surface, foreground, 0.15)
+            },
+        );
+        let item_active_bg = pick_token(
+            theme,
+            &[
+                "modernActivityBarItem.activeBackground",
+                "modernTab.activeBackground",
+                "list.inactiveSelectionBackground",
+            ],
+            base.interactive.list_inactive_selection_bg,
+        );
+        let item_hover_bg = pick_token(
+            theme,
+            &[
+                "modernActivityBarItem.hoverBackground",
+                "modernTab.hoverBackground",
+                "list.hoverBackground",
+            ],
+            base.list_hover_bg,
+        );
+        Self {
+            enabled: false,
+            compact: false,
+            uppercase_headers: false,
+            pill_tabs: false,
+            shell_bg: pick_token(
+                theme,
+                &["modernUI.shellBackground", "titleBar.activeBackground"],
+                base.chrome.title_bar_bg,
+            ),
+            card_border: pick_token(theme, &["modernPanel.border"], card_border),
+            editor_border: pick_token(theme, &["editor.border"], card_border),
+            tab_strip_bg: pick_token(
+                theme,
+                &[
+                    "editorGroupHeader.connectedTabsBackground",
+                    "editorGroupHeader.tabsBackground",
+                ],
+                base.chrome.tabs_header_bg,
+            ),
+            item_active_bg,
+            item_active_fg: pick_token(
+                theme,
+                &[
+                    "modernActivityBarItem.activeForeground",
+                    "modernTab.activeForeground",
+                    "list.inactiveSelectionForeground",
+                ],
+                foreground,
+            ),
+            item_hover_bg,
+            item_hover_fg: pick_token(
+                theme,
+                &[
+                    "modernActivityBarItem.hoverForeground",
+                    "modernTab.hoverForeground",
+                    "list.hoverForeground",
+                ],
+                foreground,
+            ),
+            sash_grip: pick_token(
+                theme,
+                &["modernSash.gripForeground"],
+                if is_hc {
+                    foreground
+                } else {
+                    foreground.with_alpha(foreground.a * 0.4)
+                },
+            ),
+        }
+    }
+
+    /// Title of a view, section or panel tab in the casing the look asks for.
+    pub fn header_case(&self, title: &str) -> String {
+        if self.enabled && !self.uppercase_headers {
+            title.to_string()
+        } else {
+            title.to_uppercase()
+        }
+    }
+
+    /// Font size of a view title such as "Explorer" for a UI font of `font_size`.
+    pub fn title_size(&self, font_size: f32) -> f32 {
+        font_size * if self.enabled { 0.92 } else { 0.85 }
+    }
+
+    /// Corner radius of rows and small controls: rounded in the modern look, square otherwise.
+    pub fn item_radius(&self) -> f32 {
+        if self.enabled {
+            Self::ITEM_RADIUS
+        } else {
+            0.0
+        }
+    }
+
+    /// Corner radius of the workbench cards.
+    pub fn card_radius(&self) -> f32 {
+        if self.enabled && !self.compact {
+            Self::CARD_RADIUS
+        } else {
+            0.0
+        }
+    }
+
+    /// Selection and hover rectangle of a list row: inset from the side bar edges and rounded.
+    pub fn row_rect(&self, row: Rect) -> Rect {
+        if !self.enabled {
+            return row;
+        }
+        let inset = if self.compact { 2.0 } else { 4.0 };
+        Rect::from_xywh(
+            row.min_x() + inset,
+            row.min_y(),
+            (row.width() - inset * 2.0).max(0.0),
+            row.height(),
+        )
+    }
+}
+
+/// `over` painted on opaque `under` with `amount` opacity.
+fn mix(under: Rgba, over: Rgba, amount: f32) -> Rgba {
+    let k = (over.a * amount).clamp(0.0, 1.0);
+    Rgba::new(
+        under.r + (over.r - under.r) * k,
+        under.g + (over.g - under.g) * k,
+        under.b + (over.b - under.b) * k,
+        1.0,
+    )
+}
+
 /// Colours of workbench chrome and editor decorations. Themes that leave a token unset
 /// keep the colour the surface used before.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -214,6 +399,21 @@ pub struct ChromeColors {
     pub tab_unfocused_border_top: Rgba,
     pub side_section_bg: Rgba,
     pub side_section_border: Rgba,
+    /// `sideBarSectionHeader.foreground`
+    #[serde(default)]
+    pub side_section_fg: Rgba,
+    /// `commandCenter.*`: the box with the folder name in the title bar.
+    #[serde(default)]
+    pub command_center_bg: Rgba,
+    #[serde(default)]
+    pub command_center_fg: Rgba,
+    #[serde(default)]
+    pub command_center_border: Rgba,
+    /// `menubar.selection*`: the menu the pointer is on, or whose drop-down is open.
+    #[serde(default)]
+    pub menubar_selection_bg: Rgba,
+    #[serde(default)]
+    pub menubar_selection_fg: Rgba,
     pub panel_title_active_fg: Rgba,
     pub panel_title_inactive_fg: Rgba,
     pub panel_title_active_border: Rgba,
@@ -278,6 +478,12 @@ impl ChromeColors {
             tab_unfocused_border_top: base.tab_border,
             side_section_bg: base.panel_bg,
             side_section_border: base.panel_border,
+            side_section_fg: base.sidebar_header_fg,
+            command_center_bg: base.command_palette_bg,
+            command_center_fg: base.sidebar_header_fg,
+            command_center_border: base.command_palette_border,
+            menubar_selection_bg: base.list_hover_bg,
+            menubar_selection_fg: base.sidebar_header_fg,
             panel_title_active_fg: base.tab_active_fg,
             panel_title_inactive_fg: base.tab_inactive_fg,
             panel_title_active_border: base.activity_bar_active_border,
@@ -370,6 +576,30 @@ impl ChromeColors {
             side_section_border: pick(
                 &["sideBarSectionHeader.border"],
                 fallback.side_section_border,
+            ),
+            side_section_fg: pick(
+                &["sideBarSectionHeader.foreground"],
+                fallback.side_section_fg,
+            ),
+            command_center_bg: pick(
+                &["commandCenter.background", "input.background"],
+                fallback.command_center_bg,
+            ),
+            command_center_fg: pick(
+                &["commandCenter.foreground", "titleBar.activeForeground"],
+                fallback.command_center_fg,
+            ),
+            command_center_border: pick(
+                &["commandCenter.border", "widget.border"],
+                fallback.command_center_border,
+            ),
+            menubar_selection_bg: pick(
+                &["menubar.selectionBackground", "toolbar.hoverBackground"],
+                fallback.menubar_selection_bg,
+            ),
+            menubar_selection_fg: pick(
+                &["menubar.selectionForeground", "titleBar.activeForeground"],
+                fallback.menubar_selection_fg,
             ),
             panel_title_active_fg: pick(
                 &["panelTitle.activeForeground"],
@@ -1889,6 +2119,8 @@ pub struct InteractiveStateColors {
     pub icon_foreground: Rgba,
     pub selection_bg: Rgba,
     pub progress_bar_bg: Rgba,
+    pub testing_icon_passed: Rgba,
+    pub testing_icon_failed: Rgba,
 
     // List & Tree hover/focus/states
     pub list_hover_fg: Rgba,
@@ -2018,6 +2250,8 @@ impl InteractiveStateColors {
                 icon_foreground: hex("#424242"),
                 selection_bg: base.editor_selection,
                 progress_bar_bg: hex("#0e70c0"),
+                testing_icon_passed: hex("#73c991"),
+                testing_icon_failed: hex("#f14c4c"),
                 list_hover_fg: base.editor_foreground,
                 list_inactive_selection_bg: hex("#e4e6f1"),
                 list_inactive_selection_fg: base.editor_foreground,
@@ -2128,6 +2362,8 @@ impl InteractiveStateColors {
                 icon_foreground: hex("#c5c5c5"),
                 selection_bg: base.editor_selection,
                 progress_bar_bg: hex("#0e70c0"),
+                testing_icon_passed: hex("#73c991"),
+                testing_icon_failed: hex("#f14c4c"),
                 list_hover_fg: base.editor_foreground,
                 list_inactive_selection_bg: hex("#37373d"),
                 list_inactive_selection_fg: base.editor_foreground,
@@ -2258,6 +2494,16 @@ impl InteractiveStateColors {
                 fb.selection_bg,
             ),
             progress_bar_bg: pick_token(theme, &["progressBar.background"], fb.progress_bar_bg),
+            testing_icon_passed: pick_token(
+                theme,
+                &["testing.iconPassed"],
+                fb.testing_icon_passed,
+            ),
+            testing_icon_failed: pick_token(
+                theme,
+                &["testing.iconFailed"],
+                fb.testing_icon_failed,
+            ),
             list_hover_fg: pick_token(theme, &["list.hoverForeground"], fb.list_hover_fg),
             list_inactive_selection_bg: pick_token(
                 theme,
@@ -2825,6 +3071,8 @@ pub struct WorkbenchThemeStyles {
     #[serde(default)]
     pub charts: ChartColors,
     #[serde(default)]
+    pub modern: ModernUi,
+    #[serde(default)]
     pub interactive: InteractiveStateColors,
 }
 
@@ -2906,6 +3154,7 @@ impl WorkbenchThemeStyles {
             symbols: SymbolIconColors::default(),
             charts: ChartColors::default(),
             interactive: InteractiveStateColors::default(),
+            modern: ModernUi::default(),
         };
         styles.widgets = WidgetColors::derived(&styles);
         styles.chrome = ChromeColors::derived(&styles);
@@ -3167,6 +3416,7 @@ impl WorkbenchThemeStyles {
             symbols: SymbolIconColors::default(),
             charts: ChartColors::default(),
             interactive: InteractiveStateColors::default(),
+            modern: ModernUi::default(),
         };
         styles.widgets = WidgetColors::from_theme(theme, &styles);
         styles.chrome = ChromeColors::from_theme(theme, &styles);
@@ -3177,6 +3427,7 @@ impl WorkbenchThemeStyles {
         styles.symbols = SymbolIconColors::from_theme(theme, &styles);
         styles.charts = ChartColors::from_theme(theme, &styles);
         styles.interactive = InteractiveStateColors::from_theme(theme, &styles);
+        styles.modern = ModernUi::from_theme(theme, &styles);
         styles
     }
 
@@ -3604,10 +3855,9 @@ mod tests {
     }
 
     #[test]
-    fn test_default_theme_resolves_dark_modern_workbench_chrome() {
+    fn test_dark_modern_resolves_workbench_chrome() {
         let svc = ThemeService::new();
-        assert_eq!(svc.current().name, crate::theme::DEFAULT_DARK_COLOR_THEME);
-        let s = WorkbenchThemeStyles::from_theme(svc.current());
+        let s = WorkbenchThemeStyles::from_theme(svc.get_theme("Default Dark Modern").unwrap());
 
         assert_eq!(s.statusbar_bg, hex("#181818"));
         assert_eq!(s.statusbar_fg, hex("#CCCCCC"));

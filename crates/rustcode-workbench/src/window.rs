@@ -760,7 +760,7 @@ impl WorkbenchWindow {
         let ui_font_metrics = FontMetrics::default_ui().with_measurer(text_measurer.clone());
         let terminal_font_metrics =
             FontMetrics::default_monospace().with_measurer(text_measurer.clone());
-        let view = WorkbenchView::new();
+        let mut view = WorkbenchView::new();
         let command_sink = Arc::new(WindowCommandSink {
             layout: view.layout.handle(),
             pending_commands: Mutex::new(Vec::new()),
@@ -768,6 +768,10 @@ impl WorkbenchWindow {
             suppress_command: Mutex::new(None),
         });
         let config = ConfigurationService::new();
+        // The first sync is skipped while the theme settings are still the defaults
+        // (`initial_theme_key`), so the editor area has to start with that theme already.
+        view.editor_area
+            .set_theme_on_all_views(&theme.resolved_theme_for_config(&config));
         let initial_theme_key = Some((
             config.get::<String>("workbench.colorTheme"),
             config.get::<bool>("window.autoDetectHighContrast"),
@@ -2922,15 +2926,27 @@ impl WorkbenchWindow {
                 }
             }
         }
-        let styles = match self.config.get_value("workbench.colorCustomizations") {
+        let mut styles = match self.config.get_value("workbench.colorCustomizations") {
             Some(custom) if custom.as_object().is_some_and(|map| !map.is_empty()) => {
                 WorkbenchThemeStyles::from_theme(&current.with_customizations(&custom))
             }
             _ => WorkbenchThemeStyles::from_theme(current),
         };
+        self.apply_modern_ui_settings(&mut styles.modern);
         *self.cached_theme_styles.lock() =
             Some((current.name.clone(), current.kind, cfg_rev, styles.clone()));
         styles
+    }
+
+    /// Copy the `workbench.experimental.modernUI*` settings into the theme's Modern UI state.
+    fn apply_modern_ui_settings(&self, modern: &mut rustcode_platform::render::ModernUi) {
+        let flag = |key: &str, default: bool| self.config.get::<bool>(key).unwrap_or(default);
+        let is = |key: &str, value: &str| self.config.get::<String>(key).as_deref() == Some(value);
+        modern.enabled = flag("workbench.experimental.modernUI", true);
+        modern.compact = modern.enabled && is("window.density.layout", "compact");
+        modern.uppercase_headers =
+            flag("workbench.experimental.modernUIUppercaseViewHeaders", false);
+        modern.pill_tabs = is("workbench.experimental.modernUIEditorTabStyle", "pill");
     }
 
     /// `explorer.fileNesting.patterns` when nesting is enabled.
@@ -3175,6 +3191,10 @@ impl WorkbenchWindow {
                 )
                 .unwrap_or(default_bracket_colors);
             editor.set_bracket_pair_colorization(bracket_colors);
+            editor.folding_controls = config
+                .get_for_resource::<String>("editor.showFoldingControls", doc_path.as_deref())
+                .map(|v| rustcode_editor::view::FoldingControls::from_setting(&v))
+                .unwrap_or_default();
             let bracket_guides = config
                 .get_for_resource::<bool>("editor.guides.bracketPairs", doc_path.as_deref())
                 .unwrap_or(default_bracket_guides);
@@ -10090,7 +10110,7 @@ impl WorkbenchWindow {
                 let regions = self.view.compute_regions(bounds);
                 if self.view.layout.panel_visible && self.view.layout.active_panel_tab == "terminal"
                 {
-                    let panel_content = WorkbenchView::panel_content_rect(regions.panel);
+                    let panel_content = self.view.panel_content_rect(regions.panel);
                     self.view.terminal_panel.resize_to_bounds(panel_content);
                 }
                 self.sync_webview_presentation(bounds, true, false);
@@ -10380,7 +10400,7 @@ impl WorkbenchWindow {
                     && bounds.is_finite_positive()
                 {
                     let regions = self.view.compute_regions(bounds);
-                    let panel_content = WorkbenchView::panel_content_rect(regions.panel);
+                    let panel_content = self.view.panel_content_rect(regions.panel);
                     self.view.terminal_panel.resize_to_bounds(panel_content);
                 }
                 self.poll_terminal_ptys();
@@ -10653,7 +10673,9 @@ impl WorkbenchWindow {
                         }
                     }
                 }
-                TestingAction::OpenUri(_) | TestingAction::SelectItem(_) => {}
+                TestingAction::OpenUri(_)
+                | TestingAction::SelectItem(_)
+                | TestingAction::FindTestExtensions => {}
             },
             WorkbenchAction::ExplorerAction(act) => match act {
                 ExplorerAction::ExpandContributedItem {
@@ -16178,6 +16200,54 @@ mod tests {
     }
 
     #[test]
+    fn modern_ui_setting_switches_the_layout_and_the_accessibility_tree() {
+        use rustcode_platform::configuration::ConfigurationTarget;
+        use serde_json::json;
+
+        let config = ConfigurationService::new();
+        let mut window = WorkbenchWindow::new(
+            ThemeService::new(),
+            KeybindingService::new(),
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        )
+        .with_config(config.clone());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+
+        for (modern, title_h, activity_w) in [(true, 35.0, 44.0), (false, 32.0, 48.0)] {
+            config
+                .update("workbench.experimental.modernUI", json!(modern), ConfigurationTarget::User)
+                .unwrap();
+            window.view.layout.mutate(|l| l.title_bar_visible = true);
+            window.sync_configuration();
+            let _ = window.render(&mut surface);
+            let regions = window.view.compute_regions(bounds);
+            assert_eq!(regions.title_bar.height(), title_h);
+            assert_eq!(regions.activity_bar.width(), activity_w);
+
+            // Every activity bar node covers the item drawn there.
+            let slots = window.view.activity_bar.item_rects(regions.activity_bar);
+            let tree = window.view.accessibility_tree(bounds, &FontMetrics::default_ui());
+            for (idx, rect) in slots {
+                let id = format!("activityBar.{}", window.view.activity_bar.model.items[idx].id);
+                assert_eq!(tree.find_by_id(&id).unwrap().bounds, rect);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_the_panel_focuses_it_and_closing_returns_to_the_editor() {
+        let mut view = WorkbenchView::new();
+        view.layout.set_panel_tab("output");
+        view.layout.mutate(|l| l.panel_visible = false);
+        view.toggle_panel();
+        assert_eq!(view.focused_region, FocusedRegion::Panel);
+        view.toggle_panel();
+        assert_eq!(view.focused_region, FocusedRegion::Editor);
+    }
+
+    #[test]
     fn test_window_sync_word_wrap_configuration_and_preserve_editor_state() {
         use rustcode_platform::configuration::ConfigurationTarget;
         use serde_json::json;
@@ -17152,8 +17222,8 @@ mod tests {
             .await;
 
         let hidden_scene = window.render(&mut surface);
-        assert!(!hidden_scene.contains_text("PROJECT OUTLINE"));
-        assert!(!hidden_scene.contains_text("BAD WHEN VIEW"));
+        assert!(!hidden_scene.contains_text("Project Outline"));
+        assert!(!hidden_scene.contains_text("Bad When View"));
 
         window.context_keys.set_bool("hasProj", true);
         window.sync_tree_views();
@@ -17182,10 +17252,10 @@ mod tests {
         tokio::task::yield_now().await;
 
         let visible_scene = window.render(&mut surface);
-        assert!(visible_scene.contains_text("PROJECT OUTLINE"));
+        assert!(visible_scene.contains_text("Project Outline"));
         assert!(visible_scene.contains_text("pkg_root"));
         assert!(visible_scene.contains_text("win_file.rs"));
-        assert!(!visible_scene.contains_text("BAD WHEN VIEW"));
+        assert!(!visible_scene.contains_text("Bad When View"));
 
         // Click pkg_root -> executes command AND toggles expand -> triggers child fetch (id 2)
         let tree1 = window.accessibility_tree(bounds);
@@ -17613,7 +17683,7 @@ mod tests {
         let no_folder_scene = window.build_scene(bounds.size);
         assert!(no_folder_scene.contains_text("Open Folder"));
         assert!(!no_folder_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(!no_folder_scene.contains_text("STAGED CHANGES"));
+        assert!(!no_folder_scene.contains_text("Staged Changes"));
         let a11y_no_folder = window.view.accessibility_tree(bounds, &window.font_metrics);
         assert!(a11y_no_folder.find_by_id("workbench.sidebar.scm.openFolderButton").is_some());
         assert!(a11y_no_folder.find_by_id("workbench.sidebar.scm.commitInput").is_none());
@@ -17641,7 +17711,7 @@ mod tests {
         assert!(non_git_scene.contains_text("Initialize Repository"));
         assert!(non_git_scene.contains_text("Publish to GitHub"));
         assert!(!non_git_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(!non_git_scene.contains_text("STAGED CHANGES"));
+        assert!(!non_git_scene.contains_text("Staged Changes"));
         let a11y_non_git = window.view.accessibility_tree(bounds, &window.font_metrics);
         assert!(a11y_non_git.find_by_id("workbench.sidebar.scm.initializeButton").is_some());
         assert!(a11y_non_git.find_by_id("workbench.sidebar.scm.commitInput").is_none());
@@ -17672,8 +17742,8 @@ mod tests {
 
         let active_scene = window.build_scene(bounds.size);
         assert!(active_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(active_scene.contains_text("CHANGES (2)"));
-        assert!(!active_scene.contains_text("UNTRACKED"));
+        assert!(active_scene.contains_text("Changes"));
+        assert!(!active_scene.contains_text("Untracked"));
         assert!(!active_scene.contains_text("Initialize Repository"));
 
         // 4. Stage all, paste commit message via Ctrl+V through WorkbenchWindow, test missing identity error toast
@@ -19106,9 +19176,9 @@ mod tests {
             )
             .unwrap();
         assert!(win.apply_os_theme_changed(false));
-        assert_eq!(win.theme.current().name, "Default Light Modern");
+        assert_eq!(win.theme.current().name, "Light 2026");
         assert!(win.apply_os_theme_changed(true));
-        assert_eq!(win.theme.current().name, "Default Dark Modern");
+        assert_eq!(win.theme.current().name, "Dark 2026");
     }
 
     #[test]

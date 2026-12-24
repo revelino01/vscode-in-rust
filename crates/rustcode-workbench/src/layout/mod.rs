@@ -462,6 +462,25 @@ pub struct WorkbenchLayout {
     pub silent_notifications: bool,
     #[serde(default)]
     pub view_placements: ViewPlacementRegistry,
+    /// `workbench.experimental.modernUI`: parts are cards separated by gaps. Follows the
+    /// setting, so it is never saved with the layout.
+    #[serde(skip)]
+    pub modern_ui: bool,
+    /// `window.density.layout: compact`: the cards meet without gaps.
+    #[serde(skip)]
+    pub modern_compact: bool,
+}
+
+/// Distances the layout uses, which differ between the classic and the Modern UI look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PartMetrics {
+    title_h: f32,
+    status_h: f32,
+    activity_w: f32,
+    /// Space between two neighbouring cards.
+    gap: f32,
+    /// Space between a card and the window edge or status bar.
+    outer: f32,
 }
 
 impl Default for WorkbenchLayout {
@@ -476,6 +495,39 @@ impl WorkbenchLayout {
     pub const STATUS_BAR_HEIGHT: f32 = 22.0;
     pub const ACTIVITY_BAR_WIDTH: f32 = 48.0;
     pub const COMPACT_ACTIVITY_BAR_HEIGHT: f32 = 35.0;
+    /// Title bar height in the Modern UI (VS Code's `DEFAULT_CUSTOM_TITLEBAR_HEIGHT`).
+    pub const MODERN_TITLE_BAR_HEIGHT: f32 = 35.0;
+    /// The 22 px status bar plus the padding the Modern UI puts around its items.
+    pub const MODERN_STATUS_BAR_HEIGHT: f32 = 28.0;
+    /// 36 px items plus an 8 px lane.
+    pub const MODERN_ACTIVITY_BAR_WIDTH: f32 = 44.0;
+    /// `panels.spacing`: the gap between Modern UI cards.
+    pub const MODERN_CARD_GAP: f32 = 4.0;
+
+    fn metrics(&self) -> PartMetrics {
+        if self.modern_ui {
+            let gap = if self.modern_compact || self.zen_mode {
+                0.0
+            } else {
+                Self::MODERN_CARD_GAP
+            };
+            PartMetrics {
+                title_h: Self::MODERN_TITLE_BAR_HEIGHT,
+                status_h: Self::MODERN_STATUS_BAR_HEIGHT,
+                activity_w: Self::MODERN_ACTIVITY_BAR_WIDTH,
+                gap,
+                outer: gap,
+            }
+        } else {
+            PartMetrics {
+                title_h: Self::TITLE_BAR_HEIGHT,
+                status_h: Self::STATUS_BAR_HEIGHT,
+                activity_w: Self::ACTIVITY_BAR_WIDTH,
+                gap: 0.0,
+                outer: 0.0,
+            }
+        }
+    }
 
     pub fn new() -> Self {
         Self {
@@ -507,6 +559,8 @@ impl WorkbenchLayout {
             line_numbers_visible: true,
             silent_notifications: false,
             view_placements: ViewPlacementRegistry::new(),
+            modern_ui: false,
+            modern_compact: false,
         }
     }
 
@@ -816,13 +870,14 @@ impl WorkbenchLayout {
             };
         }
 
+        let m = self.metrics();
         let title_h = if self.title_bar_visible {
-            (Self::TITLE_BAR_HEIGHT * self.title_scale()).min(bounds.height())
+            (m.title_h * self.title_scale()).min(bounds.height())
         } else {
             0.0
         };
         let status_h = if self.status_bar_visible {
-            Self::STATUS_BAR_HEIGHT.min((bounds.height() - title_h).max(0.0))
+            m.status_h.min((bounds.height() - title_h).max(0.0))
         } else {
             0.0
         };
@@ -852,79 +907,59 @@ impl WorkbenchLayout {
             status_h,
         ));
 
-        let top_y = bounds.min_y() + title_h + banner_h;
-        let main_h = (bounds.height() - title_h - banner_h - status_h).max(0.0);
+        // The cards touch the title bar or banner above them and keep `outer` below; with neither
+        // on top they keep it from the window edge as well.
+        let top_gap = if title_h + banner_h > 0.0 { 0.0 } else { m.outer };
+        let top_y = bounds.min_y() + title_h + banner_h + top_gap;
+        let main_h =
+            (bounds.height() - title_h - banner_h - status_h - top_gap - m.outer).max(0.0);
+        let left_edge = bounds.min_x() + m.outer;
+        let right_edge = bounds.max_x() - m.outer;
+        let full_w = (right_edge - left_edge).max(0.0);
 
         let show_vertical_activity_bar = self.activity_bar_visible
             && self.activity_bar_location == ActivityBarLocation::Default;
         let vertical_act_w = if show_vertical_activity_bar {
-            Self::ACTIVITY_BAR_WIDTH.min(bounds.width())
+            m.activity_w.min(full_w)
         } else {
             0.0
         };
 
-        let max_primary_w = (bounds.width() - vertical_act_w - 160.0).max(0.0);
+        let max_primary_w = (full_w - vertical_act_w - 160.0).max(0.0);
         let primary_w = if self.sidebar_visible {
             self.sidebar_width.clamp(0.0, max_primary_w)
         } else {
             0.0
         };
 
-        let max_secondary_w = (bounds.width() - vertical_act_w - primary_w - 160.0).max(0.0);
+        let max_secondary_w = (full_w - vertical_act_w - primary_w - 160.0).max(0.0);
         let secondary_w = if self.secondary_sidebar_visible {
             self.secondary_sidebar_width.clamp(0.0, max_secondary_w)
         } else {
             0.0
         };
 
-        let (vertical_act_rect, primary_sidebar, secondary_sidebar, center_x, center_w) =
+        // The activity bar and the primary side bar meet without a gap and read as one card.
+        let primary_side_w = vertical_act_w + primary_w;
+        let primary_side_gap = if primary_side_w > 0.0 { m.gap } else { 0.0 };
+        let secondary_gap = if secondary_w > 0.0 { m.gap } else { 0.0 };
+        let center_w =
+            (full_w - primary_side_w - primary_side_gap - secondary_w - secondary_gap).max(0.0);
+        let column = |x: f32, w: f32| sanitize(Rect::from_xywh(x, top_y, w, main_h));
+        let (vertical_act_rect, primary_sidebar, secondary_sidebar, center_x) =
             match self.sidebar_location {
-                SideBarLocation::Left => {
-                    let act = sanitize(Rect::from_xywh(
-                        bounds.min_x(),
-                        top_y,
-                        vertical_act_w,
-                        main_h,
-                    ));
-                    let primary = sanitize(Rect::from_xywh(
-                        bounds.min_x() + vertical_act_w,
-                        top_y,
-                        primary_w,
-                        main_h,
-                    ));
-                    let secondary = sanitize(Rect::from_xywh(
-                        bounds.max_x() - secondary_w,
-                        top_y,
-                        secondary_w,
-                        main_h,
-                    ));
-                    let cx = bounds.min_x() + vertical_act_w + primary_w;
-                    let cw = (bounds.width() - vertical_act_w - primary_w - secondary_w).max(0.0);
-                    (act, primary, secondary, cx, cw)
-                }
-                SideBarLocation::Right => {
-                    let secondary = sanitize(Rect::from_xywh(
-                        bounds.min_x(),
-                        top_y,
-                        secondary_w,
-                        main_h,
-                    ));
-                    let act = sanitize(Rect::from_xywh(
-                        bounds.max_x() - vertical_act_w,
-                        top_y,
-                        vertical_act_w,
-                        main_h,
-                    ));
-                    let primary = sanitize(Rect::from_xywh(
-                        bounds.max_x() - vertical_act_w - primary_w,
-                        top_y,
-                        primary_w,
-                        main_h,
-                    ));
-                    let cx = bounds.min_x() + secondary_w;
-                    let cw = (bounds.width() - vertical_act_w - primary_w - secondary_w).max(0.0);
-                    (act, primary, secondary, cx, cw)
-                }
+                SideBarLocation::Left => (
+                    column(left_edge, vertical_act_w),
+                    column(left_edge + vertical_act_w, primary_w),
+                    column(right_edge - secondary_w, secondary_w),
+                    left_edge + primary_side_w + primary_side_gap,
+                ),
+                SideBarLocation::Right => (
+                    column(right_edge - vertical_act_w, vertical_act_w),
+                    column(right_edge - primary_side_w, primary_w),
+                    column(left_edge, secondary_w),
+                    left_edge + secondary_w + secondary_gap,
+                ),
             };
 
         // Compact Top/Bottom Activity Bar lives inside the Primary Sidebar header or footer.
@@ -985,52 +1020,28 @@ impl WorkbenchLayout {
                 Rect::zero(),
             )
         } else {
+            let panel_h = self.panel_height.clamp(0.0, (main_h - 100.0).max(0.0));
+            let panel_w = self.panel_width.clamp(0.0, (center_w - 160.0).max(0.0));
+            let editor_h = (main_h - panel_h - m.gap).max(0.0);
+            let editor_w = (center_w - panel_w - m.gap).max(0.0);
+            let part = |x: f32, y: f32, w: f32, h: f32| sanitize(Rect::from_xywh(x, y, w, h));
             match self.effective_panel_position() {
-                PanelDockPosition::Bottom => {
-                    let panel_h = self.panel_height.clamp(0.0, (main_h - 100.0).max(0.0));
-                    let p = sanitize(Rect::from_xywh(
-                        center_x,
-                        top_y + main_h - panel_h,
-                        center_w,
-                        panel_h,
-                    ));
-                    let e = sanitize(Rect::from_xywh(
-                        center_x,
-                        top_y,
-                        center_w,
-                        (main_h - panel_h).max(0.0),
-                    ));
-                    (p, e)
-                }
-                PanelDockPosition::Top => {
-                    let panel_h = self.panel_height.clamp(0.0, (main_h - 100.0).max(0.0));
-                    let p = sanitize(Rect::from_xywh(center_x, top_y, center_w, panel_h));
-                    let e = sanitize(Rect::from_xywh(
-                        center_x,
-                        top_y + panel_h,
-                        center_w,
-                        (main_h - panel_h).max(0.0),
-                    ));
-                    (p, e)
-                }
-                PanelDockPosition::Left => {
-                    let panel_w = self.panel_width.clamp(0.0, (center_w - 160.0).max(0.0));
-                    let p = sanitize(Rect::from_xywh(center_x, top_y, panel_w, main_h));
-                    let e = sanitize(Rect::from_xywh(
-                        center_x + panel_w,
-                        top_y,
-                        (center_w - panel_w).max(0.0),
-                        main_h,
-                    ));
-                    (p, e)
-                }
-                PanelDockPosition::Right => {
-                    let panel_w = self.panel_width.clamp(0.0, (center_w - 160.0).max(0.0));
-                    let ed_w = (center_w - panel_w).max(0.0);
-                    let e = sanitize(Rect::from_xywh(center_x, top_y, ed_w, main_h));
-                    let p = sanitize(Rect::from_xywh(center_x + ed_w, top_y, panel_w, main_h));
-                    (p, e)
-                }
+                PanelDockPosition::Bottom => (
+                    part(center_x, top_y + main_h - panel_h, center_w, panel_h),
+                    part(center_x, top_y, center_w, editor_h),
+                ),
+                PanelDockPosition::Top => (
+                    part(center_x, top_y, center_w, panel_h),
+                    part(center_x, top_y + panel_h + m.gap, center_w, editor_h),
+                ),
+                PanelDockPosition::Left => (
+                    part(center_x, top_y, panel_w, main_h),
+                    part(center_x + panel_w + m.gap, top_y, editor_w, main_h),
+                ),
+                PanelDockPosition::Right => (
+                    part(center_x + editor_w + m.gap, top_y, panel_w, main_h),
+                    part(center_x, top_y, editor_w, main_h),
+                ),
             }
         };
 
@@ -1065,11 +1076,13 @@ impl WorkbenchLayout {
         banner_height: f32,
     ) -> Vec<LayoutSash> {
         let g = self.compute_regions_with_banner(bounds, banner_height);
+        // Sashes are 4 px wide and centred on the border, or in the gap between two cards.
+        let half_gap = self.metrics().gap * 0.5;
         let mut sashes = Vec::new();
         if self.sidebar_visible && g.primary_sidebar.is_finite_positive() {
             let x = match self.sidebar_location {
-                SideBarLocation::Left => g.primary_sidebar.max_x() - 2.0,
-                SideBarLocation::Right => g.primary_sidebar.min_x() - 2.0,
+                SideBarLocation::Left => g.primary_sidebar.max_x() + half_gap - 2.0,
+                SideBarLocation::Right => g.primary_sidebar.min_x() - half_gap - 2.0,
             };
             sashes.push(LayoutSash {
                 kind: LayoutSashKind::PrimarySidebar,
@@ -1079,8 +1092,8 @@ impl WorkbenchLayout {
         }
         if self.secondary_sidebar_visible && g.secondary_sidebar.is_finite_positive() {
             let x = match self.sidebar_location {
-                SideBarLocation::Left => g.secondary_sidebar.min_x() - 2.0,
-                SideBarLocation::Right => g.secondary_sidebar.max_x() - 2.0,
+                SideBarLocation::Left => g.secondary_sidebar.min_x() - half_gap - 2.0,
+                SideBarLocation::Right => g.secondary_sidebar.max_x() + half_gap - 2.0,
             };
             sashes.push(LayoutSash {
                 kind: LayoutSashKind::SecondarySidebar,
@@ -1096,19 +1109,19 @@ impl WorkbenchLayout {
         if self.panel_visible && !self.panel_maximized && g.panel.is_finite_positive() {
             let (rect, is_vertical) = match self.effective_panel_position() {
                 PanelDockPosition::Bottom => (
-                    Rect::from_xywh(g.panel.min_x(), g.panel.min_y() - 2.0, g.panel.width(), 4.0),
+                    Rect::from_xywh(g.panel.min_x(), g.panel.min_y() - half_gap - 2.0, g.panel.width(), 4.0),
                     false,
                 ),
                 PanelDockPosition::Top => (
-                    Rect::from_xywh(g.panel.min_x(), g.panel.max_y() - 2.0, g.panel.width(), 4.0),
+                    Rect::from_xywh(g.panel.min_x(), g.panel.max_y() + half_gap - 2.0, g.panel.width(), 4.0),
                     false,
                 ),
                 PanelDockPosition::Left => (
-                    Rect::from_xywh(g.panel.max_x() - 2.0, g.panel.min_y(), 4.0, g.panel.height()),
+                    Rect::from_xywh(g.panel.max_x() + half_gap - 2.0, g.panel.min_y(), 4.0, g.panel.height()),
                     true,
                 ),
                 PanelDockPosition::Right => (
-                    Rect::from_xywh(g.panel.min_x() - 2.0, g.panel.min_y(), 4.0, g.panel.height()),
+                    Rect::from_xywh(g.panel.min_x() - half_gap - 2.0, g.panel.min_y(), 4.0, g.panel.height()),
                     true,
                 ),
             };
@@ -1150,6 +1163,8 @@ impl WorkbenchLayout {
             return;
         }
         let g = self.compute_regions_with_banner(bounds, banner_height);
+        let m = self.metrics();
+        let half_gap = m.gap * 0.5;
         let vert_act_w = if self.activity_bar_visible
             && self.activity_bar_location == ActivityBarLocation::Default
         {
@@ -1157,60 +1172,61 @@ impl WorkbenchLayout {
         } else {
             0.0
         };
+        let left_edge = bounds.min_x() + m.outer;
+        let right_edge = bounds.max_x() - m.outer;
+        let full_w = (right_edge - left_edge).max(0.0);
         match sash {
             LayoutSashKind::PrimarySidebar => {
                 let sec_w = g.secondary_sidebar.width();
-                let max_w = (bounds.width() - vert_act_w - sec_w - 160.0).max(120.0);
+                let max_w = (full_w - vert_act_w - sec_w - 160.0).max(120.0);
                 let raw_w = match self.sidebar_location {
-                    SideBarLocation::Left => pos.x - (bounds.min_x() + vert_act_w),
-                    SideBarLocation::Right => (bounds.max_x() - vert_act_w) - pos.x,
+                    SideBarLocation::Left => pos.x - half_gap - (left_edge + vert_act_w),
+                    SideBarLocation::Right => (right_edge - vert_act_w) - pos.x - half_gap,
                 };
                 self.sidebar_width = raw_w.clamp(120.0, max_w);
             }
             LayoutSashKind::SecondarySidebar => {
                 let pri_w = g.primary_sidebar.width();
-                let max_w = (bounds.width() - vert_act_w - pri_w - 160.0).max(120.0);
+                let max_w = (full_w - vert_act_w - pri_w - 160.0).max(120.0);
                 let raw_w = match self.sidebar_location {
-                    SideBarLocation::Left => bounds.max_x() - pos.x,
-                    SideBarLocation::Right => pos.x - bounds.min_x(),
+                    SideBarLocation::Left => right_edge - pos.x - half_gap,
+                    SideBarLocation::Right => pos.x - half_gap - left_edge,
                 };
                 self.secondary_sidebar_width = raw_w.clamp(120.0, max_w);
             }
             LayoutSashKind::Panel => {
-                let top_y = bounds.min_y() + g.title_bar.height() + g.banner.height();
-                let main_h = (bounds.height()
-                    - g.title_bar.height()
-                    - g.banner.height()
-                    - g.status_bar.height())
-                .max(0.0);
-                let center_x = match self.sidebar_location {
-                    SideBarLocation::Left => bounds.min_x() + vert_act_w + g.primary_sidebar.width(),
-                    SideBarLocation::Right => bounds.min_x() + g.secondary_sidebar.width(),
+                // Panel and editor together cover the centre column.
+                let center = match (
+                    g.panel.is_finite_positive(),
+                    g.editor_area.is_finite_positive(),
+                ) {
+                    (true, true) => {
+                        let x0 = g.panel.min_x().min(g.editor_area.min_x());
+                        let y0 = g.panel.min_y().min(g.editor_area.min_y());
+                        let x1 = g.panel.max_x().max(g.editor_area.max_x());
+                        let y1 = g.panel.max_y().max(g.editor_area.max_y());
+                        Rect::from_xywh(x0, y0, x1 - x0, y1 - y0)
+                    }
+                    (true, false) => g.panel,
+                    _ => g.editor_area,
                 };
-                let center_w = (bounds.width()
-                    - vert_act_w
-                    - g.primary_sidebar.width()
-                    - g.secondary_sidebar.width())
-                .max(0.0);
+                let max_h = (center.height() - 80.0).max(80.0);
+                let max_w = (center.width() - 160.0).max(120.0);
                 match self.effective_panel_position() {
                     PanelDockPosition::Bottom => {
-                        let max_h = (main_h - 80.0).max(80.0);
-                        let raw_h = (top_y + main_h) - pos.y;
+                        let raw_h = center.max_y() - pos.y - half_gap;
                         self.panel_height = raw_h.clamp(80.0, max_h);
                     }
                     PanelDockPosition::Top => {
-                        let max_h = (main_h - 80.0).max(80.0);
-                        let raw_h = pos.y - top_y;
+                        let raw_h = pos.y - half_gap - center.min_y();
                         self.panel_height = raw_h.clamp(80.0, max_h);
                     }
                     PanelDockPosition::Left => {
-                        let max_w = (center_w - 160.0).max(120.0);
-                        let raw_w = pos.x - center_x;
+                        let raw_w = pos.x - half_gap - center.min_x();
                         self.panel_width = raw_w.clamp(120.0, max_w);
                     }
                     PanelDockPosition::Right => {
-                        let max_w = (center_w - 160.0).max(120.0);
-                        let raw_w = (center_x + center_w) - pos.x;
+                        let raw_w = center.max_x() - pos.x - half_gap;
                         self.panel_width = raw_w.clamp(120.0, max_w);
                     }
                 }
@@ -1509,6 +1525,74 @@ mod tests {
         assert!(layout.status_bar_visible);
         assert!(layout.activity_bar_visible);
         assert!(layout.title_bar_visible);
+    }
+
+    #[test]
+    fn modern_ui_lays_the_parts_out_as_cards_with_gaps() {
+        let mut layout = WorkbenchLayout::new();
+        layout.modern_ui = true;
+        layout.title_bar_visible = true;
+        layout.panel_visible = true;
+        layout.secondary_sidebar_visible = true;
+        let bounds = Rect::from_xywh(0.0, 0.0, 1400.0, 900.0);
+        let gap = WorkbenchLayout::MODERN_CARD_GAP;
+
+        let geo = layout.compute_regions(bounds);
+        assert_eq!(geo.title_bar.height(), WorkbenchLayout::MODERN_TITLE_BAR_HEIGHT);
+        assert_eq!(geo.status_bar.height(), WorkbenchLayout::MODERN_STATUS_BAR_HEIGHT);
+        assert_eq!(geo.activity_bar.width(), WorkbenchLayout::MODERN_ACTIVITY_BAR_WIDTH);
+        assert_eq!(geo.editor_area.min_x() - geo.primary_sidebar.max_x(), gap);
+        assert_eq!(geo.secondary_sidebar.min_x() - geo.editor_area.max_x(), gap);
+        assert_eq!(geo.panel.min_y() - geo.editor_area.max_y(), gap);
+        assert_eq!(bounds.max_x() - geo.secondary_sidebar.max_x(), gap);
+
+        // `window.density.layout: compact` drops the gaps.
+        layout.modern_compact = true;
+        let compact = layout.compute_regions(bounds);
+        assert_eq!(compact.editor_area.min_x(), compact.primary_sidebar.max_x());
+        assert_eq!(compact.secondary_sidebar.max_x(), bounds.max_x());
+
+        // Zen Mode leaves only the editor, which then fills the window.
+        layout.modern_compact = false;
+        layout.zen_config.center_layout = false;
+        layout.toggle_zen_mode();
+        assert_eq!(layout.compute_regions(bounds).editor_area, bounds);
+    }
+
+    #[test]
+    fn modern_ui_sashes_sit_in_the_gaps_and_resize_by_the_drag_distance() {
+        for location in [SideBarLocation::Left, SideBarLocation::Right] {
+            let mut layout = WorkbenchLayout::new();
+            layout.modern_ui = true;
+            layout.panel_visible = true;
+            layout.set_sidebar_location(location);
+            let bounds = Rect::from_xywh(0.0, 0.0, 1400.0, 900.0);
+            let geo = layout.compute_regions(bounds);
+            let (edge, grow) = match location {
+                SideBarLocation::Left => (
+                    (geo.primary_sidebar.max_x() + geo.editor_area.min_x()) * 0.5,
+                    40.0,
+                ),
+                SideBarLocation::Right => (
+                    (geo.primary_sidebar.min_x() + geo.editor_area.max_x()) * 0.5,
+                    -40.0,
+                ),
+            };
+            let start = Point::new(edge, 200.0);
+            assert_eq!(
+                layout.hit_test_sash(start, bounds),
+                Some(LayoutSashKind::PrimarySidebar)
+            );
+            let width = layout.sidebar_width;
+            layout.apply_sash_drag(LayoutSashKind::PrimarySidebar, start, bounds);
+            assert!((layout.sidebar_width - width).abs() <= 0.5, "no jump on press");
+            layout.apply_sash_drag(
+                LayoutSashKind::PrimarySidebar,
+                Point::new(edge + grow, 200.0),
+                bounds,
+            );
+            assert!((layout.sidebar_width - width - 40.0).abs() <= 0.5);
+        }
     }
 
     #[test]

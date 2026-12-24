@@ -713,7 +713,7 @@ impl BreadcrumbsBar {
             scene.push_finite_quad(
                 Quad::new(filter_rect)
                     .with_background(theme.widgets.input_bg)
-                    .with_border(theme.activity_bar_active_border, 1.0),
+                    .with_border(theme.focus_border, 1.0),
             );
             let fy =
                 filter_rect.min_y() + ((filter_rect.height() - font.line_height) * 0.5).max(0.0);

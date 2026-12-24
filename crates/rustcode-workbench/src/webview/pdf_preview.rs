@@ -941,7 +941,7 @@ impl View for PdfPreviewView {
                     .with_background(theme.editor_background)
                     .with_border(
                         if self.focus == PdfInputFocus::Page {
-                            theme.activity_bar_active_border
+                            theme.focus_border
                         } else {
                             theme.panel_border
                         },
@@ -1045,7 +1045,7 @@ impl View for PdfPreviewView {
                     .with_background(theme.editor_background)
                     .with_border(
                         if self.focus == PdfInputFocus::Search {
-                            theme.activity_bar_active_border
+                            theme.focus_border
                         } else {
                             theme.panel_border
                         },

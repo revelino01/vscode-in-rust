@@ -48,6 +48,8 @@ pub enum TestingAction {
     RunController(String),
     OpenUri(String),
     SelectItem(String),
+    /// "Install Additional Test Extensions..." in the empty view.
+    FindTestExtensions,
 }
 
 /// Extended M7.2 testing actions consumed by `p7-wiring` (`take_extended_action()`).
@@ -293,6 +295,9 @@ impl Default for TestingSidebarView {
         Self::new()
     }
 }
+
+/// Shown in a workspace without tests.
+const NO_TESTS_MESSAGE: &str = "No tests have been found in this workspace yet.";
 
 impl TestingSidebarView {
     pub fn new() -> Self {
@@ -1038,16 +1043,70 @@ impl TestingSidebarView {
         rows
     }
 
+    fn filter_text_is_empty(&self) -> bool {
+        self.state.read().filter_input.text.trim().is_empty()
+    }
+
+    /// The "Install Additional Test Extensions..." button of the empty view.
+    fn welcome_button_rect(body: Rect, font: &FontMetrics) -> Rect {
+        let pad = 20.0f32.min(body.width() * 0.1);
+        Rect::from_xywh(
+            body.min_x() + pad,
+            body.min_y() + 12.0 + font.line_height * 2.0 + 10.0,
+            (body.width() - pad * 2.0).max(0.0),
+            28.0,
+        )
+        .clamp_to_bounds(body)
+    }
+
+    /// VS Code's welcome content for a workspace without tests.
+    fn render_welcome(
+        &self,
+        layout: &TestingLayout,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        let button = Self::welcome_button_rect(layout.body_rect, font);
+        let text = self.localizer.t(
+            "testing.noTests",
+            NO_TESTS_MESSAGE,
+        );
+        let lines = crate::section::wrap_words(&text, button.width(), font, font.font_size);
+        for (idx, line) in lines.into_iter().take(2).enumerate() {
+            let y = layout.body_rect.min_y() + 12.0 + idx as f32 * font.line_height;
+            let line_rect = Rect::from_xywh(button.min_x(), y, button.width(), font.line_height)
+                .clamp_to_bounds(layout.body_rect);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    line,
+                    Point::new(button.min_x(), y),
+                    line_rect,
+                    theme.sidebar_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
+        }
+        if button.height() > 20.0 {
+            crate::section::push_welcome_button(
+                scene,
+                button,
+                "Install Additional Test Extensions...",
+                theme,
+                font,
+            );
+        }
+    }
+
     fn compute_layout(&self, bounds: Rect, font: &FontMetrics) -> TestingLayout {
         let header_h = 28.0f32.min(bounds.height().max(0.0));
         let header_rect =
             Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), header_h)
                 .clamp_to_bounds(bounds);
 
-        let run_label = "Run All";
-        let run_w = (font.text_width(run_label) + 12.0)
-            .max(52.0)
-            .min((bounds.width() * 0.42).max(0.0));
+        let _ = font;
+        let run_w = 20.0f32.min((bounds.width() * 0.42).max(0.0));
         let run_h = 20.0f32.min(header_h);
         let btn_y = header_rect.min_y() + ((header_h - run_h) * 0.5).max(0.0);
         let run_all_rect = Rect::from_xywh(
@@ -1090,7 +1149,9 @@ impl TestingSidebarView {
         let collapse_all_rect = alloc_header_icon();
         let expand_all_rect = alloc_header_icon();
 
-        let filter_h = if bounds.height() >= 110.0 && bounds.width() >= 140.0 {
+        // Nothing to filter in a workspace without tests: the welcome text starts at the top.
+        let has_filter = !self.state.read().controllers.is_empty() || !self.filter_text_is_empty();
+        let filter_h = if has_filter && bounds.height() >= 110.0 && bounds.width() >= 140.0 {
             24.0
         } else {
             0.0
@@ -1292,7 +1353,7 @@ impl TestingSidebarView {
             tree.add_child(AccessibleNode::new(
                 "testing.empty",
                 AccessibleRole::StaticText,
-                "No tests found",
+                NO_TESTS_MESSAGE,
                 layout.body_rect,
             ));
         } else {
@@ -1423,9 +1484,10 @@ impl View for TestingSidebarView {
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,
-                        font.font_size * 0.85,
+                        theme.modern.title_size(font.font_size),
                     )
-                    .with_font_metrics(font),
+                    .with_font_metrics(font)
+                    .with_style(theme.modern.enabled, false, false),
                 );
             }
 
@@ -1460,7 +1522,7 @@ impl View for TestingSidebarView {
                     r,
                     bounds,
                     "$(eye)",
-                    watch_global.then_some(theme.activity_bar_active_border),
+                    watch_global.then_some(theme.focus_border),
                     if watch_global {
                         theme.chrome.button_fg
                     } else {
@@ -1485,24 +1547,15 @@ impl View for TestingSidebarView {
 
             if layout.run_all_rect.width() > 4.0 && layout.run_all_rect.height() > 4.0 {
                 let run_rect = layout.run_all_rect.clamp_to_bounds(bounds);
-                scene.push_finite_quad(
-                    Quad::new(run_rect)
-                        .with_background(theme.widgets.button_bg)
-                        .with_corner_radius(2.0),
-                );
-                let run_sz = (font.font_size * 0.78).max(9.5);
-                let run_w = font.text_width_sized("Run All", run_sz);
-                let btn_x = run_rect.min_x() + ((run_rect.width() - run_w) * 0.5).max(0.0);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "Run All".to_string(),
-                        Point::new(btn_x, run_rect.min_y()),
-                        run_rect,
-                        theme.chrome.button_fg,
-                        run_sz,
-                    )
-                    .with_font_metrics(font)
-                    .with_line_height(run_rect.height()),
+                draw_small_icon_btn(
+                    scene,
+                    run_rect,
+                    bounds,
+                    "$(run-all)",
+                    None,
+                    theme.sidebar_header_fg,
+                    font,
+                    hdr_icon_sz,
                 );
             }
         }
@@ -1511,7 +1564,7 @@ impl View for TestingSidebarView {
         if let Some(fr) = layout.filter_rect {
             let guard = self.state.read();
             let border = if guard.filter_focused {
-                theme.activity_bar_active_border
+                theme.focus_border
             } else {
                 theme.panel_border
             };
@@ -1549,26 +1602,7 @@ impl View for TestingSidebarView {
 
         if layout.rows.is_empty() {
             if layout.body_rect.height() > 0.0 && layout.body_rect.width() > 0.0 {
-                let empty_x = (layout.body_rect.min_x() + 12.0).min(layout.body_rect.max_x());
-                let empty_y = (layout.body_rect.min_y() + 12.0).min(layout.body_rect.max_y());
-                let er = Rect::from_xywh(
-                    empty_x,
-                    empty_y,
-                    (layout.body_rect.max_x() - empty_x - 8.0).max(0.0),
-                    font.line_height
-                        .min((layout.body_rect.max_y() - empty_y).max(0.0)),
-                )
-                .clamp_to_bounds(layout.body_rect);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "No tests found".to_string(),
-                        Point::new(empty_x, empty_y),
-                        er,
-                        theme.tab_inactive_fg,
-                        font.font_size * 0.9,
-                    )
-                    .with_font_metrics(font),
-                );
+                self.render_welcome(&layout, theme, font, scene);
             }
         } else {
             for item_layout in &layout.rows {
@@ -1577,9 +1611,10 @@ impl View for TestingSidebarView {
                     continue;
                 }
                 if selected_id.as_deref() == Some(row.item_id.as_str()) {
-                    scene.push_finite_quad(
-                        Quad::new(item_layout.rect.clamp_to_bounds(bounds))
-                            .with_background(theme.list_active_selection_bg),
+                    crate::hover::push_list_selection(
+                        scene,
+                        item_layout.rect.clamp_to_bounds(bounds),
+                        theme,
                     );
                 }
 
@@ -1589,52 +1624,38 @@ impl View for TestingSidebarView {
 
                 // Expand/collapse chevron for parent nodes
                 if let Some(chev_r) = item_layout.chevron_rect {
-                    let glyph = if row.is_expanded { "▾" } else { "▸" };
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            glyph.to_string(),
-                            Point::new(chev_r.min_x() + 1.0, text_y),
-                            chev_r,
-                            theme.sidebar_header_fg,
-                            font.font_size * 0.85,
-                        )
-                        .with_font_metrics(font),
+                    crate::section::push_twistie(
+                        scene,
+                        chev_r,
+                        row.is_expanded,
+                        theme.sidebar_header_fg,
+                        font,
                     );
                     cur_x = (chev_r.max_x() + 2.0).min(item_layout.rect.max_x());
                 }
 
                 if let Some(st) = &row.state {
-                    let (badge, badge_color) = match st.as_str() {
-                        "passed" => ("[PASS]", theme.editor_info_foreground),
-                        "failed" | "errored" => ("[FAIL]", theme.editor_error_foreground),
-                        "skipped" => ("[SKIP]", theme.editor_warning_foreground),
-                        "running" | "enqueued" => ("[RUN]", theme.activity_bar_active_border),
-                        _ => ("[TEST]", theme.tab_inactive_fg),
+                    let (icon, icon_color) = match st.as_str() {
+                        "passed" => ("$(pass)", theme.interactive.testing_icon_passed),
+                        "failed" | "errored" => ("$(error)", theme.interactive.testing_icon_failed),
+                        "skipped" => ("$(debug-step-over)", theme.tab_inactive_fg),
+                        "running" => ("$(sync)", theme.focus_border),
+                        "enqueued" => ("$(history)", theme.editor_warning_foreground),
+                        _ => ("$(circle-large-outline)", theme.tab_inactive_fg),
                     };
-                    let badge_size = font.font_size * 0.85;
-                    let bw = font
-                        .text_width_sized(badge, badge_size)
-                        .min((item_layout.rect.max_x() - cur_x).max(0.0));
-                    if bw > 0.0 {
-                        let br = Rect::from_xywh(
-                            cur_x,
-                            text_y,
-                            bw,
-                            font.line_height.min(item_layout.rect.height()),
-                        )
-                        .clamp_to_bounds(item_layout.rect);
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                badge.to_string(),
-                                Point::new(cur_x, text_y),
-                                br,
-                                badge_color,
-                                badge_size,
-                            )
-                            .with_font_metrics(font),
-                        );
-                        cur_x = (cur_x + bw + 5.0).min(item_layout.rect.max_x());
-                    }
+                    let icon_w = push_label_glyph_runs(
+                        scene,
+                        icon,
+                        Point::new(cur_x, text_y),
+                        item_layout.rect,
+                        font,
+                        font.font_size,
+                        icon_color,
+                        false,
+                        false,
+                        false,
+                    );
+                    cur_x = (cur_x + icon_w + 5.0).min(item_layout.rect.max_x());
                 }
 
                 let action_left_x = item_layout
@@ -1753,7 +1774,7 @@ impl View for TestingSidebarView {
                         r,
                         bounds,
                         "$(eye)",
-                        row.is_watched.then_some(theme.activity_bar_active_border),
+                        row.is_watched.then_some(theme.focus_border),
                         if row.is_watched {
                             theme.chrome.button_fg
                         } else {
@@ -1876,6 +1897,12 @@ impl View for TestingSidebarView {
 
                 if layout.run_all_rect.contains(mouse.position) {
                     hit = Some(TestingRowHit::RunAll);
+                } else if layout.rows.is_empty()
+                    && self.filter_text_is_empty()
+                    && Self::welcome_button_rect(layout.body_rect, &font).contains(mouse.position)
+                {
+                    self.last_action = Some(TestingAction::FindTestExtensions);
+                    return EventResult::Consumed;
                 } else if layout
                     .cancel_rect
                     .is_some_and(|r| r.contains(mouse.position))
@@ -2310,7 +2337,7 @@ mod tests {
         let mut empty_scene = Scene::new();
         view.render(bounds, &theme, &font, &mut empty_scene);
         assert!(empty_scene.contains_text("Testing"));
-        assert!(empty_scene.contains_text("No tests found"));
+        assert!(empty_scene.contains_text("No tests have been found"));
 
         mgr.handle_rpc_call(
             "tests.createController",

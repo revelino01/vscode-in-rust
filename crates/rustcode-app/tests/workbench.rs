@@ -63,7 +63,7 @@ fn test_end_to_end_gpui_presentation_layer() {
     let files_icon = rustcode_platform::render::codicon("files").unwrap().to_string();
     assert!(scene.contains_text(&files_icon));
     // - Explorer tree items
-    assert!(scene.contains_text("WORKSPACE"));
+    assert!(scene.contains_text("workspace"));
     assert!(scene.contains_text("main.rs"));
     // - Editor buffer text & gutter
     assert!(scene.contains_text("fn main() {"));
@@ -307,7 +307,8 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     assert_eq!(window.view.layout.active_panel_tab, "problems");
 
     let panel_scene = window.render(&mut surface);
-    assert!(panel_scene.contains_text("Problems 2"));
+    assert!(panel_scene.contains_text("Problems"));
+    assert!(panel_scene.glyph_runs().iter().any(|r| r.text == "2"), "count badge on the tab");
     assert!(panel_scene.contains_text("calc.rs"));
     assert!(!panel_scene.contains_text("src/calc.rs"));
     assert!(panel_scene.contains_text("[Error]"));
@@ -315,7 +316,7 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
 
     // 6. Click on problem row in Problems panel: jumps to location in editor
     let panel_regions = window.view.compute_regions(bounds);
-    let click_y = panel_regions.panel.min_y() + 26.0 + 24.0 + 22.0 + 5.0;
+    let click_y = window.view.panel_content_rect(panel_regions.panel).min_y() + 24.0 + 22.0 + 5.0;
     let click_x = panel_regions.panel.min_x() + 40.0;
     let click_ev = InputEvent::MouseDown(MouseEvent::new(Point::new(click_x, click_y), MouseButton::Left));
     window.dispatch_event(&click_ev, bounds);
@@ -1189,7 +1190,7 @@ async fn test_end_to_end_extensions_marketplace_sidebar_ui() {
     assert_ne!(window.theme.current().name, "E2E Dark");
 
     let scene_inst = window.render(&mut surface);
-    assert!(scene_inst.contains_text("INSTALLED (1)"));
+    assert!(scene_inst.contains_text("Installed"));
     assert!(scene_inst.contains_text("Disable"));
 
     // 6. Click [Disable] -> persists .disabled.json & disposes contributed command
@@ -1928,7 +1929,7 @@ fn test_tasks_git_blame_timeline_and_merge_editor_end_to_end() {
     window.sync_all();
     assert!(window.effective_inline_blame_enabled());
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("TIMELINE"));
+    assert!(scene.contains_text("Timeline"));
 
     // Create real conflict & verify SCM Merge Changes + MergeEditorView resolution + acceptMerge
     let merge = git(&["merge", "feature"]);

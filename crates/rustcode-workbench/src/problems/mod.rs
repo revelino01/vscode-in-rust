@@ -619,8 +619,9 @@ fn push_toolbar_pill(
     let w = (font.text_width_sized(label, size) + 10.0).max(26.0);
     let rect = Rect::from_xywh(x, y, w, h);
     if rect.is_finite_positive() {
+        // Neutral, so the severity colours of the labels stay readable on it.
         let bg = if active {
-            theme.editor_selection
+            theme.interactive.toolbar_hover_bg
         } else {
             theme.panel_bg
         };
@@ -628,7 +629,7 @@ fn push_toolbar_pill(
             Quad::new(rect)
                 .with_background(bg)
                 .with_border_edges(theme.panel_border, Edges::all(1.0))
-                .with_corner_radius(3.0),
+                .with_corner_radius(theme.modern.item_radius().max(3.0)),
         );
         scene.push_finite_text(
             GlyphRun::new(
@@ -877,14 +878,21 @@ impl View for ProblemsPanel {
                             row_cache.push((uri.clone(), None, file_row_rect));
                         }
                         if self.selected_file_header.as_deref() == Some(uri.as_str()) {
-                            scene.push_finite_quad(
-                                Quad::new(file_row_rect)
-                                    .with_background(theme.list_active_selection_bg)
-                                    .with_corner_radius(2.0),
-                            );
+                            crate::hover::push_list_selection(scene, file_row_rect, theme);
                         }
 
-                        let arrow = if is_collapsed { "▶ " } else { "▼ " };
+                        crate::section::push_twistie(
+                            scene,
+                            Rect::from_xywh(
+                                file_row_rect.min_x() + 4.0,
+                                file_row_rect.min_y(),
+                                16.0,
+                                file_row_rect.height(),
+                            ),
+                            !is_collapsed,
+                            theme.sidebar_header_fg,
+                            font,
+                        );
                         let (name, folder) = problem_file_label(&uri, &self.workspace_roots);
                         let label_size = font.font_size * 0.9;
                         let badge_size = font.font_size * 0.85;
@@ -894,10 +902,10 @@ impl View for ProblemsPanel {
                         // The count sits at the right edge; name and folder stop short of it.
                         let badge_x = (file_row_rect.max_x() - badge_w - 8.0)
                             .max(bounds.min_x() + 8.0);
-                        let text_x = bounds.min_x() + 8.0;
+                        let text_x = bounds.min_x() + 24.0;
                         let text_room = (badge_x - 6.0 - text_x).max(0.0);
                         let name_label = crate::editor_area::truncate_plain_text_to_width(
-                            &format!("{arrow}{name}"),
+                            &name,
                             text_room,
                             font,
                             label_size,
@@ -986,11 +994,7 @@ impl View for ProblemsPanel {
                                     .as_ref()
                                     .is_some_and(|(u, i)| u == &uri && *i == orig_idx);
                                 if is_selected {
-                                    scene.push_finite_quad(
-                                        Quad::new(diag_rect)
-                                            .with_background(theme.list_active_selection_bg)
-                                            .with_corner_radius(2.0),
-                                    );
+                                    crate::hover::push_list_selection(scene, diag_rect, theme);
                                 }
 
                                 // Quick Fix lightbulb pill at right side of row
@@ -1195,9 +1199,7 @@ impl View for ProblemsPanel {
                             .as_ref()
                             .is_some_and(|(u, i)| u == uri && *i == *orig_idx);
                         if is_selected {
-                            scene.push_finite_quad(
-                                Quad::new(rrect).with_background(theme.list_active_selection_bg),
-                            );
+                            crate::hover::push_list_selection(scene, rrect, theme);
                         }
                         let (sev_str, sev_color) = match diag.severity {
                             DiagnosticSeverity::Error => ("Error", theme.editor_error_foreground),

@@ -3644,7 +3644,7 @@ impl TerminalPanelView {
                             pane_rect.width(),
                             2.0,
                         ))
-                        .with_background(theme.activity_bar_active_border),
+                        .with_background(theme.chrome.terminal_tab_active_border),
                     );
                 }
 
@@ -3672,7 +3672,7 @@ impl TerminalPanelView {
                     .divider_drag
                     .is_some_and(|d| d.divider_index == div_idx);
                 let div_color = if is_dragging {
-                    theme.activity_bar_active_border
+                    theme.focus_border
                 } else {
                     theme.terminal.border
                 };

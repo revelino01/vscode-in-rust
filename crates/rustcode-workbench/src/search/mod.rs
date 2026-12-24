@@ -1072,9 +1072,10 @@ impl View for SearchView {
                     Point::new(layout.header_title_rect.min_x(), title_y),
                     layout.header_title_rect,
                     theme.sidebar_header_fg,
-                    font.font_size * 0.85,
+                    theme.modern.title_size(font.font_size),
                 )
-                .with_font_metrics(font),
+                .with_font_metrics(font)
+                .with_style(theme.modern.enabled, false, false),
             );
         }
 
@@ -1475,11 +1476,9 @@ impl View for SearchView {
                 let is_hovered = self.hovered_row == Some(entry.row_index);
 
                 if is_selected {
-                    scene.push_finite_quad(
-                        Quad::new(row_rect).with_background(theme.list_active_selection_bg),
-                    );
+                    crate::hover::push_list_selection(scene, row_rect, theme);
                 } else if is_hovered {
-                    scene.push_finite_quad(Quad::new(row_rect).with_background(theme.list_hover_bg));
+                    crate::hover::push_list_hover(scene, row_rect, theme);
                 }
 
                 // Right-edge action buttons (per-file / per-match replace + dismiss)

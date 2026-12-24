@@ -87,9 +87,9 @@ describe('theme color token coverage', () => {
     assert.deepStrictEqual(unexplained, [], 'Modern theme colors neither resolved nor explained');
   });
 
-  test('all 17 bundled themes have 100% accounted color tokens with zero stale unmapped entries', () => {
+  test('all bundled themes have 100% accounted color tokens with zero stale unmapped entries', () => {
     const files = listAllBundledThemeFiles();
-    assert.ok(files.length >= 17, `expected at least 17 bundled themes, found ${files.length}`);
+    assert.ok(files.length >= 19, `expected at least 19 bundled themes, found ${files.length}`);
 
     const allThemed = new Set(
       files.flatMap((filePath) => Object.keys(parseThemeFile(filePath).colors || {})),

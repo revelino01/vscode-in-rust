@@ -224,6 +224,11 @@ impl ActivityBarPopupMenu {
 
 /// Height of one vertical activity bar entry.
 const SLOT_H: f32 = 48.0;
+/// Modern UI: 36 px entries with an 8 px gap between them.
+const MODERN_SLOT_H: f32 = 36.0;
+const MODERN_SLOT_GAP: f32 = 8.0;
+/// Modern UI: space above the first and below the last entry.
+const MODERN_EDGE: f32 = 3.0;
 /// Width of one compact horizontal activity bar entry (`Top` / `Bottom` location).
 const COMPACT_SLOT_W: f32 = 32.0;
 /// Codicon size inside a vertical entry.
@@ -299,6 +304,8 @@ pub struct ActivityBarView {
     pub is_focused: bool,
     /// Index of the keyboard-focused Activity Bar view entry.
     pub focused_item_index: Option<usize>,
+    /// Entries follow the Modern UI's 36 px layout (`workbench.experimental.modernUI`).
+    pub modern: bool,
     /// Pointer position while it rests over the bar (hover brightens the icon under it).
     pub hover_pos: Option<Point>,
     last_font: RwLock<FontMetrics>,
@@ -323,6 +330,7 @@ impl ActivityBarView {
             accounts: Vec::new(),
             is_focused: false,
             focused_item_index: None,
+            modern: false,
             hover_pos: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
@@ -587,6 +595,26 @@ impl ActivityBarView {
         }
     }
 
+    /// Edge padding, entry height and distance between entries of the vertical bar.
+    fn vertical_metrics(&self) -> (f32, f32, f32) {
+        if self.modern {
+            (MODERN_EDGE, MODERN_SLOT_H, MODERN_SLOT_H + MODERN_SLOT_GAP)
+        } else {
+            (0.0, SLOT_H, SLOT_H)
+        }
+    }
+
+    /// The rounded square the Modern UI paints behind a hovered or active entry.
+    fn modern_item_rect(slot: Rect, compact: bool) -> Rect {
+        let side = if compact { 24.0 } else { 32.0 };
+        Rect::from_xywh(
+            slot.min_x() + (slot.width() - side) * 0.5,
+            slot.min_y() + (slot.height() - side) * 0.5,
+            side,
+            side,
+        )
+    }
+
     /// Compute view-container icon slot rectangles for current `self.location`.
     pub fn item_rects(&self, bounds: Rect) -> Vec<(usize, Rect)> {
         if self.location == ActivityBarLocation::Hidden || !bounds.is_finite_positive() {
@@ -607,14 +635,15 @@ impl ActivityBarView {
                 ));
             }
         } else {
+            let (edge, slot_h, step) = self.vertical_metrics();
             for idx in 0..self.model.items.len() {
-                let y = bounds.min_y() + (idx as f32) * SLOT_H;
-                if y + SLOT_H > bounds.max_y() {
+                let y = bounds.min_y() + edge + (idx as f32) * step;
+                if y + slot_h > bounds.max_y() {
                     break;
                 }
                 rects.push((
                     idx,
-                    Rect::from_xywh(bounds.min_x(), y, bounds.width(), SLOT_H),
+                    Rect::from_xywh(bounds.min_x(), y, bounds.width(), slot_h),
                 ));
             }
         }
@@ -640,14 +669,15 @@ impl ActivityBarView {
                 })
                 .collect()
         } else {
-            let views_end = bounds.min_y() + self.model.items.len() as f32 * SLOT_H;
+            let (edge, slot_h, step) = self.vertical_metrics();
+            let views_end = bounds.min_y() + edge + self.model.items.len() as f32 * step;
             GLOBAL_ENTRIES
                 .iter()
                 .enumerate()
                 .filter_map(|(i, (icon, action))| {
-                    let y = bounds.max_y() - (i as f32 + 1.0) * SLOT_H;
+                    let y = bounds.max_y() - edge - (i as f32) * step - slot_h;
                     (y >= views_end).then(|| {
-                        let rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), SLOT_H);
+                        let rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), slot_h);
                         (rect, *icon, action.clone())
                     })
                 })
@@ -1003,7 +1033,8 @@ impl View for ActivityBarView {
             },
             ActivityBarLocation::Hidden => Edges::all(0.0),
         };
-        if let Some(border) = theme.chrome.activity_bar_border {
+        let modern = theme.modern;
+        if let Some(border) = theme.chrome.activity_bar_border.filter(|_| !modern.enabled) {
             scene.push_quad(Quad::new(bounds).with_border_edges(border, border_edges));
         }
 
@@ -1019,8 +1050,25 @@ impl View for ActivityBarView {
                 continue;
             };
             let is_active = idx == self.model.active_item_index;
+            let hovered = is_hovered(self.hover_pos, slot);
 
-            if is_active {
+            if modern.enabled {
+                if is_active || hovered {
+                    let (bg, outline) = if theme.has_contrast_border() {
+                        (Rgba::transparent(), theme.focus_outline_color())
+                    } else if is_active {
+                        (modern.item_active_bg, Rgba::transparent())
+                    } else {
+                        (modern.item_hover_bg, Rgba::transparent())
+                    };
+                    scene.push_finite_quad(
+                        Quad::new(Self::modern_item_rect(slot, is_compact))
+                            .with_background(bg)
+                            .with_border(outline, 1.0)
+                            .with_corner_radius(modern.item_radius()),
+                    );
+                }
+            } else if is_active {
                 let bar_rect = match self.location {
                     ActivityBarLocation::Top => {
                         Rect::from_xywh(slot.min_x(), slot.max_y() - 2.0, slot.width(), 2.0)
@@ -1063,7 +1111,11 @@ impl View for ActivityBarView {
                 );
             }
 
-            let text_color = if is_active || is_hovered(self.hover_pos, slot) {
+            let text_color = if modern.enabled && is_active {
+                modern.item_active_fg
+            } else if modern.enabled && hovered {
+                modern.item_hover_fg
+            } else if is_active || hovered {
                 theme.activity_bar_fg
             } else {
                 theme.activity_bar_inactive_fg
@@ -1113,6 +1165,13 @@ impl View for ActivityBarView {
                         | (ActivityBarPopupKind::Accounts, ActivityBarAction::Accounts)
                 )
             });
+            if modern.enabled && (is_open || is_hovered(self.hover_pos, slot)) {
+                scene.push_finite_quad(
+                    Quad::new(Self::modern_item_rect(slot, is_compact))
+                        .with_background(modern.item_hover_bg)
+                        .with_corner_radius(modern.item_radius()),
+                );
+            }
             let color = if is_open || is_hovered(self.hover_pos, slot) {
                 theme.activity_bar_fg
             } else {
@@ -1233,7 +1292,8 @@ mod tests {
                 .filter_map(|q| q.border_color)
                 .collect::<Vec<_>>()
         };
-        let modern = WorkbenchThemeStyles::from_theme(themes.current());
+        let modern =
+            WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark Modern").unwrap());
         assert_eq!(right_borders(&modern), vec![Rgba::from_hex("#2B2B2B").unwrap()]);
         let plus =
             WorkbenchThemeStyles::from_theme(themes.get_theme("Default Dark+").unwrap());

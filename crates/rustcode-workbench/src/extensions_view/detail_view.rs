@@ -1285,7 +1285,6 @@ impl View for ExtensionDetailView {
                 }),
             );
         }
-        drop(push_btn);
 
         let mut push_ext_btn = |label: &str, primary: bool, target: DetailClickTarget| {
             let bw = (font.text_width_sized(label, btn_sz) + 18.0).max(64.0);
@@ -1403,7 +1402,6 @@ impl View for ExtensionDetailView {
                 );
             }
         }
-        drop(push_ext_btn);
 
         if let Some(status) = &self.status_message {
             let sy = hy + btn_h + 6.0;
@@ -1471,7 +1469,7 @@ impl View for ExtensionDetailView {
                         (tw - 8.0).max(8.0),
                         2.0,
                     ))
-                    .with_background(theme.activity_bar_active_border),
+                    .with_background(theme.focus_border),
                 );
             }
             targets.push((trect, DetailClickTarget::Tab(tab)));

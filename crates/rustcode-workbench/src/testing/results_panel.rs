@@ -406,7 +406,7 @@ impl View for TestResultsPanelView {
             } else if run.is_ended {
                 theme.editor_info_foreground
             } else {
-                theme.activity_bar_active_border
+                theme.focus_border
             };
             let summary = format!(
                 "{} {} ({}/{} {}ms)",

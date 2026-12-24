@@ -68,7 +68,8 @@ pub use svg::{
 };
 pub use theme_style::{
     ime_text_display_width, render_ime_preedit, ChartColors, ChromeColors, DiffEditorColors,
-    EditorDecorationColors, GitDecorationColors, InteractiveStateColors, SymbolIconColors,
+    EditorDecorationColors, GitDecorationColors, InteractiveStateColors, ModernUi,
+    SymbolIconColors,
     TerminalAnsiColors, WidgetColors, WorkbenchThemeStyles,
 };
 pub use view::{GpuiElement, View, ViewContext};

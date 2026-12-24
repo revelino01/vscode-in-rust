@@ -960,7 +960,7 @@ impl View for KeybindingsView {
         let border_col = if self.editing_when && self.when_validation_error.is_some() {
             theme.editor_error_foreground
         } else if self.record_keys_mode || self.editing_when {
-            theme.activity_bar_active_border
+            theme.focus_border
         } else {
             theme.widgets.input_border
         };
@@ -991,7 +991,7 @@ impl View for KeybindingsView {
             let (search_text, search_color) = if self.record_keys_mode && self.query.is_empty() {
                 (
                     "Recording keys — press a chord (Esc to exit)...",
-                    theme.activity_bar_active_border,
+                    theme.focus_border,
                 )
             } else if self.query.is_empty() {
                 (

@@ -300,7 +300,7 @@ impl View for GutterDiffPeekView {
         scene.push_finite_quad(
             Quad::new(bounds)
                 .with_background(theme.editor_background)
-                .with_border_edges(theme.activity_bar_active_border, Edges::symmetric(2.0, 1.0)),
+                .with_border_edges(theme.focus_border, Edges::symmetric(2.0, 1.0)),
         );
 
         let header = Rect::from_xywh(

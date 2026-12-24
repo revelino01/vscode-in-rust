@@ -61,7 +61,9 @@ impl SyntaxScope {
             Self::StorageType => "storage.type",
             Self::Function | Self::EntityNameFunction => "entity.name.function",
             Self::SupportFunction => "support.function",
-            Self::Variable => "variable",
+            // Plain identifiers: VS Code's grammars scope these `variable.other.*`, which themes such
+            // as Dark 2026 colour differently from the bare `variable` scope.
+            Self::Variable => "variable.other",
             Self::VariableParameter => "variable.parameter",
             Self::Property => "variable.other.property",
             Self::Operator => "keyword.operator",

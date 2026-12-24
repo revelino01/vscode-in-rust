@@ -5249,9 +5249,11 @@ impl WorkbenchWindow {
         let roots = folders.clone();
         let (sender, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            rustcode_platform::startup_trace::mark("git scan started");
             let refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
             let mut found = crate::scm::ScmMultiRepoState::new();
             found.discover(&refs, 3, &git_binary);
+            rustcode_platform::startup_trace::mark("git scan finished");
             let _ = sender.send(found);
             let cb = wake.lock().clone();
             if let Some(cb) = cb {

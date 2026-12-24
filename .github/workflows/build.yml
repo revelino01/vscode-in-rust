@@ -90,11 +90,11 @@ jobs:
 
       - name: Measure startup (temporary)
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 14
         shell: pwsh
         run: |
           function Measure-Startup([string]$label, [string]$exe) {
-            foreach ($run in 1..3) {
+            foreach ($run in 1..5) {
               $tag = "$label-$run"
               $trace = Join-Path $env:RUNNER_TEMP "startup-$tag.txt"
               $env:RUSTCODE_STARTUP_TRACE = $trace

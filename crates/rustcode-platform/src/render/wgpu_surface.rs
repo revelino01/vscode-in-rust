@@ -3229,8 +3229,10 @@ mod desktop_impl {
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             };
+            crate::startup_trace::mark("requesting GPU device");
             block_on(adapter.request_device(&desc))
                 .or_else(|_| {
+                    crate::startup_trace::mark("GPU device refused the low-memory settings");
                     block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                         required_limits: low_memory_limits(),
                         memory_hints: wgpu::MemoryHints::MemoryUsage,

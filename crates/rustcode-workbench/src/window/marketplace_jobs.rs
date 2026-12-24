@@ -61,6 +61,17 @@ pub(super) struct IconFetchOutcome {
     pub result: Result<(Vec<u8>, String), String>,
 }
 
+/// A README or changelog image download. `image` is `None` when it failed or can't be drawn.
+pub(super) struct ReadmeImageOutcome {
+    pub url: String,
+    pub image: Option<rustcode_platform::render::RemoteImage>,
+}
+
+/// Cap parallel README image downloads.
+const MAX_CONCURRENT_README_IMAGE_FETCHES: usize = 4;
+/// Downloaded README images kept for pages opened again.
+const MAX_CACHED_README_IMAGES: usize = 200;
+
 /// Cap parallel sidebar icon fetch threads so opening the Extensions view stays lightweight.
 const MAX_CONCURRENT_ICON_FETCHES: usize = 6;
 
@@ -146,6 +157,11 @@ pub(super) struct MarketplaceJobs {
     pack_installs: HashMap<String, PendingJob<PackInstallJobOutcome>>,
     icon_fetches: HashMap<String, PendingJob<IconFetchOutcome>>,
     attempted_icon_fetches: HashSet<String>,
+    readme_image_fetches: HashMap<String, PendingJob<ReadmeImageOutcome>>,
+    /// Addresses already downloaded or tried, so a failed image isn't fetched again.
+    attempted_readme_images: HashSet<String>,
+    /// Downloaded README images, for pages opened again later.
+    readme_image_cache: HashMap<String, rustcode_platform::render::RemoteImage>,
     update_check: Option<PendingJob<Result<Vec<ExtensionUpdateAvailable>, String>>>,
     scheduled_update: Option<PendingJob<ScheduledUpdateOutcome>>,
     update_scheduler: Option<ExtensionUpdateScheduler>,
@@ -164,6 +180,7 @@ impl MarketplaceJobs {
             || !self.installs.is_empty()
             || !self.pack_installs.is_empty()
             || !self.icon_fetches.is_empty()
+            || !self.readme_image_fetches.is_empty()
             || self.update_check.is_some()
             || self.scheduled_update.is_some()
     }
@@ -720,6 +737,65 @@ impl MarketplaceJobs {
                 }
             }),
         );
+    }
+
+    /// Start downloading a README image unless it is in flight, done or failed already.
+    /// Returns whether a download started.
+    pub fn spawn_readme_image_fetch(&mut self, client: Arc<MarketplaceClient>, url: &str) -> bool {
+        if self.readme_image_fetches.len() >= MAX_CONCURRENT_README_IMAGE_FETCHES
+            || !self.attempted_readme_images.insert(url.to_string())
+        {
+            return false;
+        }
+        let wake = self.wake_callback.clone();
+        let owned = url.to_string();
+        self.readme_image_fetches.insert(
+            owned.clone(),
+            PendingJob::spawn_with_wake(wake, move || {
+                let fetched =
+                    run_async_on_worker(async { client.download_readme_image(&owned).await });
+                let image = match fetched {
+                    Ok(Ok((bytes, content_type))) => rustcode_platform::render::decode_remote_image(
+                        &bytes,
+                        content_type.as_deref(),
+                    ),
+                    _ => None,
+                };
+                ReadmeImageOutcome { url: owned, image }
+            }),
+        );
+        true
+    }
+
+    /// A README image downloaded earlier in this session.
+    pub fn cached_readme_image(&self, url: &str) -> Option<&rustcode_platform::render::RemoteImage> {
+        self.readme_image_cache.get(url)
+    }
+
+    pub fn poll_readme_image_fetches(&mut self) -> Vec<ReadmeImageOutcome> {
+        let mut completed = Vec::new();
+        let mut finished = Vec::new();
+        for (key, job) in &self.readme_image_fetches {
+            if let Some(maybe_val) = job.try_take() {
+                finished.push(key.clone());
+                if let Some(outcome) = maybe_val {
+                    completed.push(outcome);
+                }
+            }
+        }
+        for key in finished {
+            self.readme_image_fetches.remove(&key);
+        }
+        for outcome in &completed {
+            if let Some(image) = &outcome.image {
+                if self.readme_image_cache.len() >= MAX_CACHED_README_IMAGES {
+                    self.readme_image_cache.clear();
+                }
+                self.readme_image_cache
+                    .insert(outcome.url.clone(), image.clone());
+            }
+        }
+        completed
     }
 
     pub fn poll_icon_fetches(&mut self) -> Vec<IconFetchOutcome> {
@@ -2152,6 +2228,47 @@ impl WorkbenchWindow {
                 if let Some((bytes, mime)) = detail_res.icon {
                     let ct = if mime.is_empty() { None } else { Some(mime.as_str()) };
                     let _ = detail.set_icon_bytes(&bytes, ct);
+                }
+            }
+        }
+
+        // 4a. Web images of open README and changelog pages: keep finished downloads, then
+        // start the next ones, as VS Code's extension page loads them.
+        for outcome in self.marketplace_jobs.poll_readme_image_fetches() {
+            if let Some(image) = outcome.image {
+                for detail in self.view.editor_area.extension_detail_views.values_mut() {
+                    if detail.accept_remote_image(&outcome.url, &image) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(client) = self.view.extensions_view.effective_client() {
+            let wanted: Vec<String> = self
+                .view
+                .editor_area
+                .extension_detail_views
+                .values_mut()
+                .flat_map(|detail| {
+                    let have = detail.remote_images.keys().cloned().collect::<HashSet<_>>();
+                    detail
+                        .remote_image_urls()
+                        .iter()
+                        .filter(|url| !have.contains(*url))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            for url in wanted {
+                if let Some(image) = self.marketplace_jobs.cached_readme_image(&url).cloned() {
+                    for detail in self.view.editor_area.extension_detail_views.values_mut() {
+                        if detail.accept_remote_image(&url, &image) {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    self.marketplace_jobs
+                        .spawn_readme_image_fetch(Arc::clone(&client), &url);
                 }
             }
         }

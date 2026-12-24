@@ -85,6 +85,85 @@ pub enum MdBlock {
     },
 }
 
+/// A web image a view downloaded for its Markdown (an extension README, for instance).
+#[derive(Debug, Clone)]
+pub enum RemoteImage {
+    Raster(ImageData),
+    /// Kept as bytes and drawn at the size the layout asks for.
+    Svg(std::sync::Arc<Vec<u8>>),
+}
+
+/// Downloaded web images by the address written in the Markdown.
+pub type RemoteImages = std::collections::HashMap<String, RemoteImage>;
+
+/// Decode a downloaded image. PNG and SVG are drawn; other formats return `None`, and the
+/// Markdown keeps showing the image's alt text as a link to it.
+pub fn decode_remote_image(bytes: &[u8], content_type: Option<&str>) -> Option<RemoteImage> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG_SIGNATURE) {
+        return decode_png_bytes(bytes).ok().map(RemoteImage::Raster);
+    }
+    let declared_svg = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("svg"));
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    let looks_svg =
+        head.contains("<svg") || (head.trim_start().starts_with("<?xml") && head.contains("svg"));
+    if declared_svg || looks_svg {
+        // Reject markup that can't be drawn now, so the alt text link stays.
+        rasterize_svg_cached(bytes, 32.0, 32.0, 1.0, None).ok()?;
+        return Some(RemoteImage::Svg(std::sync::Arc::new(bytes.to_vec())));
+    }
+    None
+}
+
+/// Whether a Markdown image address is one a view downloads (https only, as VS Code's
+/// extension page allows).
+pub fn is_remote_image_url(src: &str) -> bool {
+    let lower = src.trim().to_ascii_lowercase();
+    lower.starts_with("https://") && lower.len() > "https://".len()
+}
+
+/// The https image addresses in `markdown`, in order of appearance, without repeats.
+pub fn remote_image_urls(markdown: &str) -> Vec<String> {
+    fn push(src: &str, out: &mut Vec<String>) {
+        let src = src.trim();
+        if is_remote_image_url(src) && !out.iter().any(|u| u == src) {
+            out.push(src.to_string());
+        }
+    }
+    fn from_inlines(inlines: &[MdInline], out: &mut Vec<String>) {
+        for inline in inlines {
+            if let MdInline::Image { src, .. } = inline {
+                push(src, out);
+            }
+        }
+    }
+    fn from_blocks(blocks: &[MdBlock], out: &mut Vec<String>) {
+        for block in blocks {
+            match block {
+                MdBlock::Heading { inlines, .. } | MdBlock::Paragraph(inlines) => {
+                    from_inlines(inlines, out)
+                }
+                MdBlock::Table { headers, rows, .. } => {
+                    for cell in headers.iter().chain(rows.iter().flatten()) {
+                        from_inlines(cell, out);
+                    }
+                }
+                MdBlock::Blockquote(inner) => from_blocks(inner, out),
+                MdBlock::List(items) => {
+                    for item in items {
+                        from_inlines(&item.inlines, out);
+                    }
+                }
+                MdBlock::Image { src, .. } => push(src, out),
+                MdBlock::CodeBlock { .. } | MdBlock::HorizontalRule => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    from_blocks(&parse_markdown(markdown), &mut out);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Render options, hit-testing results, and reusable surface state
 // ---------------------------------------------------------------------------
@@ -101,6 +180,8 @@ pub struct MarkdownRenderOptions<'a> {
     pub default_foreground: Option<Rgba>,
     pub draw_scrollbar: bool,
     pub clip_to_bounds: bool,
+    /// Downloaded web images; an address missing here shows its alt text as a link.
+    pub remote_images: Option<&'a RemoteImages>,
 }
 
 impl Default for MarkdownRenderOptions<'_> {
@@ -116,6 +197,7 @@ impl Default for MarkdownRenderOptions<'_> {
             default_foreground: None,
             draw_scrollbar: false,
             clip_to_bounds: true,
+            remote_images: None,
         }
     }
 }
@@ -948,6 +1030,7 @@ fn resolve_markdown_image(
     scale_factor: f32,
     current_color: Rgba,
     base_dir: Option<&Path>,
+    remote_images: Option<&RemoteImages>,
 ) -> Option<ImageData> {
     let trimmed = src.trim();
     if trimmed.is_empty() || !max_w.is_finite() || !max_h.is_finite() || max_w <= 1.0 || max_h <= 1.0 {
@@ -983,7 +1066,22 @@ fn resolve_markdown_image(
         return None;
     }
 
-    // 2. Safe relative path under `base_dir`
+    // 2. A web image the view has downloaded
+    if is_remote_image_url(trimmed) {
+        return match remote_images?.get(trimmed)? {
+            RemoteImage::Raster(image) => Some(image.clone()),
+            RemoteImage::Svg(bytes) => rasterize_svg_cached(
+                bytes,
+                max_w.clamp(16.0, 960.0),
+                max_h.clamp(16.0, 640.0),
+                scale_factor,
+                Some(current_color),
+            )
+            .ok(),
+        };
+    }
+
+    // 3. Safe relative path under `base_dir`
     let base = base_dir?;
     let path = resolve_safe_relative_image_path(base, trimmed)?;
     let ext = path
@@ -1493,6 +1591,7 @@ fn wrap_inlines(
     scale_factor: f32,
     default_fg: Rgba,
     base_dir: Option<&Path>,
+    remote_images: Option<&RemoteImages>,
 ) -> Vec<WrappedLine> {
     let limit = max_width.max(font_size.max(12.0));
     let mut lines: Vec<WrappedLine> = Vec::new();
@@ -1655,6 +1754,7 @@ fn wrap_inlines(
                     scale_factor,
                     default_fg,
                     base_dir,
+                    remote_images,
                 ) {
                     let aspect = image.width.max(1) as f32 / image.height.max(1) as f32;
                     let draw_h = target_h;
@@ -1723,6 +1823,7 @@ struct RenderCtx<'a> {
     default_fg: Rgba,
     scale_factor: f32,
     base_dir: Option<&'a Path>,
+    remote_images: Option<&'a RemoteImages>,
     hovered_point: Option<Point>,
     emit_scene: bool,
     link_hits: Vec<MarkdownLinkHit>,
@@ -1776,6 +1877,7 @@ impl<'a> RenderCtx<'a> {
             default_fg,
             scale_factor,
             base_dir: options.base_dir,
+            remote_images: options.remote_images,
             hovered_point: options.hovered_point,
             emit_scene,
             link_hits: Vec::new(),
@@ -1980,6 +2082,7 @@ impl<'a> RenderCtx<'a> {
                         self.scale_factor,
                         self.default_fg,
                         self.base_dir,
+                        self.remote_images,
                     );
                     let heading_fg = if *level <= 2 {
                         self.theme.chrome.settings_header_fg
@@ -2020,6 +2123,7 @@ impl<'a> RenderCtx<'a> {
                         self.scale_factor,
                         self.default_fg,
                         self.base_dir,
+                        self.remote_images,
                     );
                     y = self.render_wrapped_lines(
                         &wrapped,
@@ -2213,6 +2317,7 @@ impl<'a> RenderCtx<'a> {
                             self.scale_factor,
                             self.default_fg,
                             self.base_dir,
+                            self.remote_images,
                         );
                         let first_h = wrapped.first().map_or(base_lh, |l| l.height);
                         if self.visible(y, first_h) {
@@ -2267,6 +2372,7 @@ impl<'a> RenderCtx<'a> {
                                 self.scale_factor,
                                 self.default_fg,
                                 self.base_dir,
+                                self.remote_images,
                             )
                         })
                         .collect();
@@ -2331,6 +2437,7 @@ impl<'a> RenderCtx<'a> {
                                     self.scale_factor,
                                     self.default_fg,
                                     self.base_dir,
+                                    self.remote_images,
                                 )
                             })
                             .collect();
@@ -2390,6 +2497,7 @@ impl<'a> RenderCtx<'a> {
                         self.scale_factor,
                         self.default_fg,
                         self.base_dir,
+                        self.remote_images,
                     ) {
                         let scale_div = self.scale_factor.max(1.0);
                         let natural_w = (image.width as f32 / scale_div).max(16.0);
@@ -2824,5 +2932,61 @@ pub fn answer() -> i32 {
         assert!(runs.iter().any(|r| r.text == "Screenshot" && r.underline));
         assert!(!runs.iter().any(|r| r.text.contains("[Screenshot]")));
         assert!(runs.iter().any(|r| r.text.contains("[Missing]")));
+    }
+
+    #[test]
+    fn downloaded_web_images_are_drawn() {
+        let md = "# Shots\n\n![Screenshot](https://example.com/shot.png)\n\n\
+                  Built ![badge](https://img.example.com/badge.svg) today.\n\n\
+                  ![Video](https://example.com/demo.gif)\n";
+        assert_eq!(
+            remote_image_urls(md),
+            vec![
+                "https://example.com/shot.png".to_string(),
+                "https://img.example.com/badge.svg".to_string(),
+                "https://example.com/demo.gif".to_string(),
+            ]
+        );
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20"><rect width="90" height="20" fill="#4c1"/></svg>"##;
+        let mut images = RemoteImages::new();
+        images.insert(
+            "https://example.com/shot.png".to_string(),
+            decode_remote_image(&encode_test_png_2x2([255, 0, 0, 255]), Some("image/png")).unwrap(),
+        );
+        images.insert(
+            "https://img.example.com/badge.svg".to_string(),
+            decode_remote_image(svg, None).unwrap(),
+        );
+        // GIF isn't decoded here: it keeps the alt-text link.
+        assert!(decode_remote_image(b"GIF89a....", Some("image/gif")).is_none());
+        assert!(decode_remote_image(b"<html>not found</html>", Some("text/html")).is_none());
+
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 600.0);
+        let opts = MarkdownRenderOptions {
+            remote_images: Some(&images),
+            ..Default::default()
+        };
+        let mut scene = Scene::new();
+        let res = render_markdown(md, bounds, &theme, &font, &opts, &mut scene);
+        assert_eq!(scene.images().len(), 2, "the PNG and the SVG badge are drawn");
+        let urls: Vec<&str> = res.link_hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls, vec!["https://example.com/demo.gif"]);
+
+        // Without downloads every image is still a link.
+        let mut plain = Scene::new();
+        let res = render_markdown(md, bounds, &theme, &font, &MarkdownRenderOptions::default(), &mut plain);
+        assert!(plain.images().is_empty());
+        assert_eq!(res.link_hits.len(), 3);
+    }
+
+    #[test]
+    fn only_https_images_are_downloaded() {
+        assert!(is_remote_image_url("https://example.com/a.png"));
+        assert!(!is_remote_image_url("http://example.com/a.png"));
+        assert!(!is_remote_image_url("images/a.png"));
+        assert!(!is_remote_image_url("data:image/png;base64,AAAA"));
+        assert!(remote_image_urls("![a](http://example.com/a.png)").is_empty());
     }
 }

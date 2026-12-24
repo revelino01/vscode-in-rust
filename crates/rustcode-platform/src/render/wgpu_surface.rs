@@ -2005,6 +2005,7 @@ mod desktop_impl {
                 break;
             }
         }
+        crate::startup_trace::mark("font system loaded");
         font_system
     }
 
@@ -3273,6 +3274,7 @@ mod desktop_impl {
             scale_factor: f32,
             force_software: bool,
         ) -> Result<Self, String> {
+            crate::startup_trace::mark("GPU instance and surface created");
             let adapter = request_adapter_with_options(
                 &instance,
                 wgpu::PowerPreference::None,
@@ -3280,8 +3282,16 @@ mod desktop_impl {
                 force_software,
             )
             .map_err(|e| format!("No compatible GPU adapter found for window surface: {e}"))?;
+            if crate::startup_trace::enabled() {
+                let info = adapter.get_info();
+                crate::startup_trace::mark(&format!(
+                    "GPU adapter chosen: {} ({:?}, {:?})",
+                    info.name, info.backend, info.device_type
+                ));
+            }
 
             let (device, queue) = Self::request_device_with_optional_features(&adapter)?;
+            crate::startup_trace::mark("GPU device created");
 
             let caps = surface.get_capabilities(&adapter);
             // Scene colours are already sRGB-encoded, so an sRGB target would encode them
@@ -3484,6 +3494,7 @@ mod desktop_impl {
                 });
             }
 
+            crate::startup_trace::mark("GPU pipelines and atlases ready");
             Ok(Self {
                 _instance: instance,
                 device,

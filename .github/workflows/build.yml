@@ -79,6 +79,27 @@ jobs:
           RUSTCODE_BINARY_BUDGET_MB: "80"
         run: pwsh -File scripts/package.ps1 -Build -Desktop -Jobs 4
 
+      - name: Measure startup (temporary)
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem -Path dist -Directory -Filter "rustcode-*-windows-*" | Select-Object -First 1
+          $exe = "$($bundle.FullName)\bin\rustcode.exe"
+          foreach ($run in 1..3) {
+            $trace = "$env:RUNNER_TEMP\startup-$run.txt"
+            $env:RUSTCODE_STARTUP_TRACE = $trace
+            $p = Start-Process -FilePath $exe -PassThru -ArgumentList @("--new-window", "--user-data-dir", "$env:RUNNER_TEMP\rc-data-$run", "--extensions-dir", "$env:RUNNER_TEMP\rc-ext-$run", "$env:GITHUB_WORKSPACE")
+            Start-Sleep -Seconds 32
+            $p.Refresh()
+            Write-Host "=== run $run: working set $([math]::Round($p.WorkingSet64/1MB)) MB, private $([math]::Round($p.PrivateMemorySize64/1MB)) MB, peak working set $([math]::Round($p.PeakWorkingSet64/1MB)) MB, threads $($p.Threads.Count)"
+            Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | ForEach-Object { Write-Host "  child: $($_.Name) ws $([math]::Round($_.WorkingSetSize/1MB)) MB" }
+            Get-Process | Where-Object { $_.Name -like "msedgewebview2*" -or $_.Name -like "node*" } | ForEach-Object { Write-Host "  other: $($_.Name) ws $([math]::Round($_.WorkingSet64/1MB)) MB" }
+            $p.Modules | Sort-Object ModuleMemorySize -Descending | Select-Object -First 15 | ForEach-Object { Write-Host "  dll: $($_.ModuleName) $([math]::Round($_.ModuleMemorySize/1MB,1)) MB" }
+            Stop-Process -Id $p.Id -Force
+            Start-Sleep -Seconds 2
+            if (Test-Path $trace) { Get-Content $trace } else { Write-Host "no trace file" }
+          }
+
       - name: Upload Windows build
         uses: actions/upload-artifact@v6
         with:

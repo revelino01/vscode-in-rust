@@ -405,6 +405,24 @@ impl ScmView {
         self.input_state.read().history.clone()
     }
 
+    /// The `git` program this view runs.
+    pub fn git_binary(&self) -> &str {
+        &self.git_binary
+    }
+
+    /// Take repositories that [`ScmMultiRepoState::discover`] found on another thread and
+    /// select the first, the same end state as [`Self::discover_workspace_repos`].
+    pub fn adopt_discovered_repos(&mut self, discovered: ScmMultiRepoState) -> usize {
+        let collapsed = self.multi_repo.collapsed;
+        self.multi_repo = discovered;
+        self.multi_repo.collapsed = collapsed;
+        let count = self.multi_repo.repos.len();
+        if count > 0 {
+            self.select_repository(0);
+        }
+        count
+    }
+
     /// Discover all Git repositories under one or more workspace folders and select the first.
     pub fn discover_workspace_repos(&mut self, workspace_roots: &[&Path]) -> usize {
         let count = self.multi_repo.discover(workspace_roots, 3, &self.git_binary);

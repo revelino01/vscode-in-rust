@@ -2129,6 +2129,17 @@ mod desktop_impl {
         }
     }
 
+    /// Device limits for the renderer. Only the bindless-descriptor limit is lowered from
+    /// the defaults: DirectX 12 sizes its GPU descriptor heap from it, and the default one
+    /// million entries (32 MB, in shared system memory on an integrated GPU) is far more
+    /// than the few bind groups this renderer creates.
+    fn low_memory_limits() -> wgpu::Limits {
+        wgpu::Limits {
+            max_non_sampler_bindings: 65_536,
+            ..wgpu::Limits::default()
+        }
+    }
+
     /// The GPU API to start first for a window on this OS, or `None` to start all of them.
     /// `WGPU_BACKEND` still overrides the choice, as it does for every instance.
     fn preferred_window_backends() -> Option<wgpu::Backends> {
@@ -3208,12 +3219,24 @@ mod desktop_impl {
             {
                 required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
             }
+            // `MemoryUsage` makes wgpu reserve GPU memory in 8 MB blocks (DirectX 12; Vulkan
+            // starts at 8 MB too) instead of 256 MB ones. The whole UI needs a few tens of MB,
+            // and on an integrated GPU or the software renderer those blocks are system RAM.
             let desc = wgpu::DeviceDescriptor {
                 label: Some("rustcode_wgpu_device"),
                 required_features,
+                required_limits: low_memory_limits(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             };
             block_on(adapter.request_device(&desc))
+                .or_else(|_| {
+                    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                        required_limits: low_memory_limits(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                        ..Default::default()
+                    }))
+                })
                 .or_else(|_| block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())))
                 .map_err(|e| format!("Failed to request wgpu device: {e}"))
         }

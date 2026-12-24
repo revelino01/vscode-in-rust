@@ -1130,6 +1130,7 @@ impl WorkbenchWindow {
     /// when a job finishes so a sleeping desktop event loop wakes immediately.
     pub fn set_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
         self.marketplace_jobs.set_wake_callback(Arc::clone(&cb));
+        *self.git_jobs.late_wake.lock() = Some(Arc::clone(&cb));
         self.wake_callback = Some(cb);
     }
 
@@ -5199,6 +5200,9 @@ impl WorkbenchWindow {
             changed = true;
         }
         self.wire_clipboard_on_open_editors();
+        if self.collect_workspace_git_scan() {
+            changed = true;
+        }
         if self.collect_scm_refresh() {
             changed = true;
         }
@@ -5234,6 +5238,63 @@ impl WorkbenchWindow {
                 probe_workspace_git(&ws_root)
             }));
         }
+    }
+
+    /// Start finding the Git repositories of the open folders on another thread. Each one
+    /// costs several `git` runs, which made opening a folder take seconds before the window
+    /// could draw; the Source Control view and status bar fill in when the scan ends.
+    pub(super) fn spawn_workspace_git_scan(&mut self, folders: Vec<PathBuf>) {
+        let git_binary = self.view.scm_view.git_binary().to_string();
+        let wake = Arc::clone(&self.git_jobs.late_wake);
+        let roots = folders.clone();
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            let mut found = crate::scm::ScmMultiRepoState::new();
+            found.discover(&refs, 3, &git_binary);
+            let _ = sender.send(found);
+            let cb = wake.lock().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        });
+        self.git_jobs.workspace_scan = Some(GitJob::from_receiver(folders, answer));
+    }
+
+    /// Apply a finished workspace repository scan, as the synchronous folder open does.
+    fn collect_workspace_git_scan(&mut self) -> bool {
+        let Some((folders, answer)) = take_finished(&mut self.git_jobs.workspace_scan) else {
+            return false;
+        };
+        let current: Vec<PathBuf> = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        if current != folders {
+            // The folders changed while the scan ran; their own scan is on its way.
+            return false;
+        }
+        let Some(found) = answer else {
+            return false;
+        };
+        let discovered = self.view.scm_view.adopt_discovered_repos(found);
+        // The scan already loaded the graph and sync data of the repositories it found, so
+        // only a folder inside a repository (found by looking up, not down) loads them here.
+        if discovered == 0 {
+            if let Some(first) = folders.first() {
+                let _ = self.view.open_workspace_git(first);
+            }
+            self.view.scm_view.refresh_graph_and_sync_status();
+        }
+        self.view.sync_scm_status_bar();
+        self.invalidate_git_caches();
+        self.sync_git_blame_and_timeline();
+        self.sync_active_editor_git_gutter();
+        self.sync_live_status_bar_items();
+        true
     }
 
     fn collect_scm_refresh(&mut self) -> bool {
@@ -5393,6 +5454,7 @@ impl WorkbenchWindow {
         }
         if self.git_jobs.status.is_some()
             || self.git_jobs.status_dirty
+            || self.git_jobs.workspace_scan.is_some()
             || self.git_jobs.history.is_some()
             || self.git_jobs.blame.is_some()
             || self.search_job.is_some()
@@ -17654,6 +17716,58 @@ mod tests {
             .unwrap();
         assert!(window.view.scm_view.repo.staged.is_empty());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_window_background_git_opens_folder_without_running_git_then_fills_scm() {
+        use crate::scm::ScmRepoState;
+        use crate::statusbar::STATUS_GIT_BRANCH_ID;
+
+        let tmp = make_temp_test_dir("scm_background_open");
+        std::fs::write(tmp.join("README.md"), "# Project\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // No git on this machine.
+        }
+
+        let mut window = WorkbenchWindow::default();
+        window.background_git = true;
+        window.open_workspace(&tmp);
+        // The folder opens at once; the repository scan runs on its own thread.
+        assert!(window.git_jobs.workspace_scan.is_some());
+        assert!(window.has_active_background_work());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while window.git_jobs.workspace_scan.is_some() && std::time::Instant::now() < deadline {
+            window.poll_runtime_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(window.git_jobs.workspace_scan.is_none(), "scan should finish");
+        assert_eq!(window.view.scm_view.repo_state(), &ScmRepoState::Repository);
+        assert!(window.view.scm_view.is_repo_active());
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_some());
+        assert!(window
+            .view
+            .scm_view
+            .repo
+            .untracked
+            .iter()
+            .chain(window.view.scm_view.repo.changes.iter())
+            .any(|e| e.path.ends_with("README.md")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

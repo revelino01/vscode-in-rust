@@ -1293,15 +1293,19 @@ impl WorkbenchWindow {
             .iter()
             .map(|f| f.path.clone())
             .collect();
-        let path_refs: Vec<&Path> = folder_paths.iter().map(PathBuf::as_path).collect();
-        let discovered = self.view.scm_view.discover_workspace_repos(&path_refs);
-        if discovered == 0 {
-            if let Some(first) = folder_paths.first() {
-                let _ = self.view.open_workspace_git(first);
+        if self.background_git && !folder_paths.is_empty() {
+            self.spawn_workspace_git_scan(folder_paths);
+        } else {
+            let path_refs: Vec<&Path> = folder_paths.iter().map(PathBuf::as_path).collect();
+            let discovered = self.view.scm_view.discover_workspace_repos(&path_refs);
+            if discovered == 0 {
+                if let Some(first) = folder_paths.first() {
+                    let _ = self.view.open_workspace_git(first);
+                }
             }
+            self.view.scm_view.refresh_graph_and_sync_status();
+            self.view.sync_scm_status_bar();
         }
-        self.view.scm_view.refresh_graph_and_sync_status();
-        self.view.sync_scm_status_bar();
 
         // Multi-root launch.json discovery
         let folder_pairs: Vec<(String, PathBuf)> = self

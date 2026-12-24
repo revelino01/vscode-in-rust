@@ -37,6 +37,13 @@ impl<K, T: Send + 'static> GitJob<K, T> {
     }
 }
 
+impl<K, T> GitJob<K, T> {
+    /// A job whose thread was started by the caller and answers on `answer`.
+    pub fn from_receiver(key: K, answer: Receiver<T>) -> Self {
+        Self { key, answer }
+    }
+}
+
 /// Remove and return a finished job. The answer is `None` when its thread died.
 pub(super) fn take_finished<K, T>(slot: &mut Option<GitJob<K, T>>) -> Option<(K, Option<T>)> {
     let answer = match slot.as_ref()?.answer.try_recv() {
@@ -88,6 +95,11 @@ pub(super) struct GitJobs {
     pub status: Option<GitJob<PathBuf, GitStatusRefreshOutcome>>,
     /// A refresh was asked for while one was already running.
     pub status_dirty: bool,
+    /// Repository discovery for newly opened workspace folders, keyed by those folders.
+    pub workspace_scan: Option<GitJob<Vec<PathBuf>, crate::scm::ScmMultiRepoState>>,
+    /// Wakes the event loop when the workspace scan ends. Filled by `set_wake_callback`,
+    /// which can come after the scan started (the first folder opens before the window).
+    pub late_wake: Arc<parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 /// Runs a repository status refresh on a background thread.

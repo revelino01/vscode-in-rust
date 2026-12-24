@@ -9,7 +9,7 @@ use regex::{Captures, Regex, RegexBuilder};
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
     render_ime_preedit, FontMetrics, GlyphRun, ImeComposition, KeyCode, KeyEvent, Point, Quad,
-    Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    Rect, Scene, Shadow, WorkbenchThemeStyles,
 };
 use std::collections::BTreeMap;
 
@@ -1520,7 +1520,7 @@ impl FindReplaceWidget {
             offset: Point::new(0.0, 4.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
 
         scene.push_quad(

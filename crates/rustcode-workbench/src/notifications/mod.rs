@@ -3041,7 +3041,7 @@ impl View for PromptOverlay {
             offset: Point::new(0.0, 6.0),
             blur: 16.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+            color: theme.widgets.widget_shadow,
         });
 
         scene.push_finite_quad(

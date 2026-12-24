@@ -6,7 +6,7 @@ use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FileIcons,
-    FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene,
     Shadow, View, WorkbenchThemeStyles, FILE_ICON_ADVANCE,
 };
 use rustcode_protocols::lsp::types::SymbolKind;
@@ -694,7 +694,7 @@ impl BreadcrumbsBar {
             offset: Point::new(0.0, 3.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)

@@ -19,7 +19,7 @@ use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
     FileIcons, FILE_ICON_ADVANCE,
     measure_label_width, push_label_glyph_runs, truncate_label_to_width, CursorShape, Edges,
-    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Scene,
     View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::{ColorTheme, ThemeService};
@@ -6985,7 +6985,7 @@ impl EditorAreaView {
                                 if let Some((_, tr, _)) = rects.get(target_index) {
                                     scene.push_finite_quad(
                                         Quad::new(Rect::from_xywh(tr.min_x(), tr.min_y(), 3.0, tr.height()))
-                                            .with_background(theme.focus_border),
+                                            .with_background(theme.interactive.tab_drag_and_drop_border),
                                     );
                                 }
                             }
@@ -6994,7 +6994,7 @@ impl EditorAreaView {
                             if let Some((_, grect)) = group_rects.into_iter().find(|(id, _)| *id == gid) {
                                 scene.push_finite_quad(
                                     Quad::new(grect)
-                                        .with_background(Rgba::new(0.0, 0.48, 0.8, 0.16))
+                                        .with_background(theme.interactive.editor_group_drop_bg)
                                         .with_border_edges(theme.focus_border, Edges::all(2.0)),
                                 );
                             }
@@ -7019,7 +7019,7 @@ impl EditorAreaView {
                                 };
                                 scene.push_finite_quad(
                                     Quad::new(preview)
-                                        .with_background(Rgba::new(0.0, 0.48, 0.8, 0.22))
+                                        .with_background(theme.interactive.editor_group_drop_bg)
                                         .with_border_edges(theme.focus_border, Edges::all(2.0)),
                                 );
                             }

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use rustcode_editor::{Position, Range};
 use rustcode_platform::render::{
     push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode,
-    MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    MouseButton, Point, Quad, Rect, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_protocols::lsp::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, TypeHierarchyItem,
@@ -241,7 +241,7 @@ impl View for PeekHierarchyWidget {
             offset: Point::new(0.0, 4.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(bounds)

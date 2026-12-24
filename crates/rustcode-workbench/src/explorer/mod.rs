@@ -4459,7 +4459,7 @@ impl View for FileExplorerView {
             {
                 scene.push_finite_quad(
                     Quad::new(row_rect)
-                        .with_background(theme.list_hover_bg)
+                        .with_background(theme.interactive.list_drop_bg)
                         .with_border_edges(theme.focus_border, Edges::all(1.0)),
                 );
             }

@@ -4,7 +4,7 @@
 use rustcode_editor::document::TextEncoding;
 use rustcode_editor::syntax::builtin_grammars::BUILTIN_TEXTMATE_GRAMMARS;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Scene, Shadow, WorkbenchThemeStyles,
 };
 use serde::{Deserialize, Serialize};
 
@@ -540,7 +540,7 @@ impl StatusBarPicker {
             offset: Point::new(0.0, 4.0),
             blur: 14.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.45),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)
@@ -694,7 +694,7 @@ impl StatusBarContextMenu {
             offset: Point::new(0.0, -2.0),
             blur: 10.0,
             spread: 0.0,
-            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+            color: theme.widgets.widget_shadow,
         });
         scene.push_finite_quad(
             Quad::new(rect)

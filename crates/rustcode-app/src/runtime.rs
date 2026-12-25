@@ -1666,6 +1666,7 @@ pub fn bootstrap_app(
         use_os_backends,
     );
 
+    rustcode_platform::startup_trace::mark("bootstrap: context created");
     load_disk_resources_for_locale(
         &mut context,
         &app_paths,
@@ -1673,6 +1674,7 @@ pub fn bootstrap_app(
         opts.disable_extensions,
         &effective_locale,
     );
+    rustcode_platform::startup_trace::mark("bootstrap: settings, themes and extensions loaded");
     if let Some(ws_file) = code_workspace_files.first() {
         if let Err(err) = context.config.load_code_workspace_from_disk(ws_file) {
             eprintln!("Warning: {err}");
@@ -1740,6 +1742,7 @@ pub fn bootstrap_app(
     };
     let mut runtime_loop =
         RuntimeLoop::new_with_shared_loader(runtime_cfg, Arc::clone(&shared_ext_loader))?;
+    rustcode_platform::startup_trace::mark("bootstrap: runtime loop started");
     runtime_loop._transient_guard = transient_guard;
     runtime_loop
         .updater

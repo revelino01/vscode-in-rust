@@ -14,9 +14,11 @@ Compared side by side with VS Code 1.151.1.
 - VS Code's Modern UI, on by default: rounded cards with gaps, taller title and status bars, title-case headers, connected editor and panel tabs, sash grips. Settings: `workbench.experimental.modernUI`, `modernUIEditorTabStyle`, `modernUIUppercaseViewHeaders`, `window.density.layout`.
 - `editor.showFoldingControls`. Fold arrows show while the pointer is over the gutter, or always on a collapsed region.
 - Testing without tests shows VS Code's welcome text and an "Install Additional Test Extensions..." button.
+- `RUSTCODE_STARTUP_TRACE`: set it to `1` (stderr) or a file path to log each startup stage with its time and memory use.
 
 ### Changed
 
+- Faster startup and less memory. Opening a folder no longer runs about 20 `git` commands before the window can draw: the repository scan runs in the background and Source Control and the status bar fill in when it ends. The system fonts are scanned once, in the background, instead of twice. On Windows only DirectX 12 is started unless it has no hardware GPU (then every graphics API is tried, as before). The GPU device reserves memory in 8 MB blocks instead of 256 MB ones. On a Windows test machine the first frame came about 3 s sooner and private memory went from 421 MB to 76 MB.
 - Opening the panel focuses it, and starts a shell when the Terminal tab is showing.
 - Source Control: no "Staged Changes" group while nothing is staged, count badges, authors and branch pills in the graph.
 - Run and Debug hides Variables, Watch, Call Stack and Breakpoints until there is something to show.

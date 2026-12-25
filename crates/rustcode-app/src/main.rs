@@ -592,6 +592,7 @@ fn release_own_console() {
 }
 
 fn main() -> ExitCode {
+    rustcode_platform::startup_trace::init();
     #[cfg(all(windows, not(debug_assertions), feature = "desktop"))]
     release_own_console();
     // A staged update relaunches the new binary in apply mode (see updater::spawn_apply_helper).

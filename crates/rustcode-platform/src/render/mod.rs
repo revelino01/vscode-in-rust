@@ -83,6 +83,6 @@ pub use wgpu_surface::{
 };
 #[cfg(feature = "desktop")]
 pub use wgpu_surface::{
-    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
-    ShapedGlyphRun, TextShaper, WgpuRenderSurface,
+    create_configured_font_system, desktop_text_measurer, prewarm_system_fonts, CosmicTextMeasurer,
+    ShapedGlyphInfo, ShapedGlyphRun, TextShaper, WgpuRenderSurface,
 };

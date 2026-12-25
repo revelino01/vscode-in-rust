@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rustcode_platform::accessibility::AccessKitBridge;
 use rustcode_platform::backups::BackupService;
+use rustcode_platform::startup_trace;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
@@ -2745,6 +2746,7 @@ impl DesktopApp {
                 .create_window(attrs)
                 .map_err(|e| format!("Failed to create desktop window: {e}"))?,
         );
+        startup_trace::mark("OS window created");
         // `accesskit_winit::Adapter` must be created while the window is still hidden.
         let accesskit_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
             event_loop,
@@ -4072,6 +4074,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         }
 
         if let Some(mut initial) = self.initial_window.take() {
+            startup_trace::mark("event loop resumed");
             // Automated runs open exactly what they asked for.
             if self.smoke.is_none() && self.driver.is_none() {
                 self.restore_into_blank_window(&mut initial);
@@ -4083,6 +4086,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 self.finish_and_exit(event_loop);
                 return;
             }
+            startup_trace::mark("first window set up");
             if self.smoke.is_some() {
                 smoke_trace("window created");
             }
@@ -4605,6 +4609,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                 {
                                     presented_this_frame = true;
                                     win.presented_swapchain_frames += 1;
+                                    if win.presented_swapchain_frames == 1 {
+                                        startup_trace::mark("first frame presented");
+                                    }
                                     win.last_presented_stats = stats;
                                     if capture_scene {
                                         win.last_presented_scene = Some(scene);
@@ -4870,6 +4877,16 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     opts.extensions_dir = Some(app_paths.extensions_dir.clone());
     opts.transient = false;
     let request = OpenRequest::from_cli(&opts).with_absolute_paths();
+    if startup_trace::enabled() {
+        startup_trace::mark("desktop start");
+        // Idle memory once the window has settled.
+        std::thread::spawn(|| {
+            for secs in [3u64, 7, 10, 10] {
+                std::thread::sleep(Duration::from_secs(secs));
+                startup_trace::mark("idle");
+            }
+        });
+    }
     let wake_slot: Arc<Mutex<Option<EventLoopProxy<DesktopWakeEvent>>>> = Arc::new(Mutex::new(None));
     let wake_cb_slot = Arc::clone(&wake_slot);
     let driver = match &opts.test_driver {
@@ -4911,7 +4928,11 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
         }
     };
 
+    startup_trace::mark("single-instance check done");
+    // The system font scan has no inputs, so let it run while the services start.
+    rustcode_platform::render::prewarm_system_fonts();
     let bootstrapped = bootstrap_app(&opts, true)?;
+    startup_trace::mark("services started");
     if opts.smoke_screenshot.is_some() {
         smoke_trace("services started");
     }
@@ -4925,6 +4946,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     *wake_slot.lock() = Some(proxy.clone());
+    startup_trace::mark("event loop built");
     let mut app = DesktopApp::new(bootstrapped, proxy, ipc_server);
     app.driver = driver;
     app.smoke = opts.smoke_screenshot.clone().map(|path| SmokeCapture {

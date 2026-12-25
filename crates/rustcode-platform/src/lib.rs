@@ -14,6 +14,7 @@ pub mod keybindings;
 pub mod os_ux;
 pub mod profiles;
 pub mod render;
+pub mod startup_trace;
 pub mod storage;
 pub mod theme;
 pub mod trust;

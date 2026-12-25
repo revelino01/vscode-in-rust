@@ -1984,27 +1984,63 @@ mod desktop_impl {
         resolved
     }
 
+    /// The system font scan, done once per process and shared by every `FontSystem`.
+    struct ScannedFonts {
+        locale: String,
+        db: cosmic_text::fontdb::Database,
+    }
+
+    static SCANNED_FONTS: std::sync::OnceLock<ScannedFonts> = std::sync::OnceLock::new();
+
+    fn scanned_fonts() -> &'static ScannedFonts {
+        SCANNED_FONTS.get_or_init(|| {
+            let mut font_system = FontSystem::new();
+            font_system.db_mut().load_font_data(CODICON_FONT_BYTES.to_vec());
+            font_system.db_mut().load_font_data(SETI_FONT_BYTES.to_vec());
+
+            let ui_candidates = parse_font_family_list(default_ui_font_family());
+            for candidate in ui_candidates {
+                if let Some(found) = find_installed_family(font_system.db(), &candidate) {
+                    font_system.db_mut().set_sans_serif_family(found);
+                    break;
+                }
+            }
+            let mono_candidates = parse_font_family_list(default_monospace_font_family());
+            for candidate in mono_candidates {
+                if let Some(found) = find_installed_family(font_system.db(), &candidate) {
+                    font_system.db_mut().set_monospace_family(found);
+                    break;
+                }
+            }
+            let (locale, db) = font_system.into_locale_and_db();
+            crate::startup_trace::mark("system fonts scanned");
+            ScannedFonts { locale, db }
+        })
+    }
+
+    /// Start the system font scan on a background thread, so it runs while the rest of the
+    /// app starts instead of when the first window needs text. Later callers wait for it.
+    pub fn prewarm_system_fonts() {
+        if SCANNED_FONTS.get().is_some() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("rustcode-font-scan".to_string())
+            .spawn(|| {
+                let _ = scanned_fonts();
+            });
+    }
+
     /// Construct a `cosmic_text::FontSystem` with bundled Codicon & Seti fonts loaded and
     /// platform-default UI/monospace fallbacks configured identically for shaping and measuring.
+    ///
+    /// The system fonts are scanned once per process; each `FontSystem` gets its own copy of
+    /// that font list (font files are memory-mapped, so the copies share the font data).
     pub fn create_configured_font_system() -> FontSystem {
-        let mut font_system = FontSystem::new();
-        font_system.db_mut().load_font_data(CODICON_FONT_BYTES.to_vec());
-        font_system.db_mut().load_font_data(SETI_FONT_BYTES.to_vec());
-
-        let ui_candidates = parse_font_family_list(default_ui_font_family());
-        for candidate in ui_candidates {
-            if let Some(found) = find_installed_family(font_system.db(), &candidate) {
-                font_system.db_mut().set_sans_serif_family(found);
-                break;
-            }
-        }
-        let mono_candidates = parse_font_family_list(default_monospace_font_family());
-        for candidate in mono_candidates {
-            if let Some(found) = find_installed_family(font_system.db(), &candidate) {
-                font_system.db_mut().set_monospace_family(found);
-                break;
-            }
-        }
+        let scanned = scanned_fonts();
+        let font_system =
+            FontSystem::new_with_locale_and_db(scanned.locale.clone(), scanned.db.clone());
+        crate::startup_trace::mark("font system ready");
         font_system
     }
 
@@ -2093,6 +2129,57 @@ mod desktop_impl {
         }
     }
 
+    /// Device limits for the renderer. Only the bindless-descriptor limit is lowered from
+    /// the defaults: DirectX 12 sizes its GPU descriptor heap from it, and the default one
+    /// million entries (32 MB, in shared system memory on an integrated GPU) is far more
+    /// than the few bind groups this renderer creates.
+    fn low_memory_limits() -> wgpu::Limits {
+        wgpu::Limits {
+            max_non_sampler_bindings: 65_536,
+            ..wgpu::Limits::default()
+        }
+    }
+
+    /// The GPU API to start first for a window on this OS, or `None` to start all of them.
+    /// `WGPU_BACKEND` still overrides the choice, as it does for every instance.
+    fn preferred_window_backends() -> Option<wgpu::Backends> {
+        if cfg!(windows) {
+            Some(wgpu::Backends::DX12)
+        } else if cfg!(target_os = "macos") {
+            Some(wgpu::Backends::METAL)
+        } else if cfg!(target_os = "linux") {
+            Some(wgpu::Backends::VULKAN)
+        } else {
+            None
+        }
+    }
+
+    fn new_instance(backends: wgpu::Backends) -> wgpu::Instance {
+        wgpu::Instance::new(
+            &wgpu::InstanceDescriptor {
+                backends,
+                ..wgpu::InstanceDescriptor::default()
+            }
+            .with_env(),
+        )
+    }
+
+    /// The best hardware (non-CPU) adapter of `instance` that can draw to `compatible_surface`.
+    fn best_hardware_adapter(
+        instance: &wgpu::Instance,
+        power_preference: wgpu::PowerPreference,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Option<wgpu::Adapter> {
+        instance
+            .enumerate_adapters(wgpu::Backends::PRIMARY)
+            .into_iter()
+            .filter(|adapter| {
+                compatible_surface.is_none_or(|surf| adapter.is_surface_supported(surf))
+            })
+            .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+            .max_by_key(|adapter| adapter_rank(&adapter.get_info(), power_preference))
+    }
+
     /// Choose the best compatible GPU adapter, strongly preferring hardware GPUs over
     /// software fallback adapters (WARP / llvmpipe) unless `force_software` is requested.
     fn request_adapter_with_fallback(
@@ -2132,15 +2219,9 @@ mod desktop_impl {
         force_software: bool,
     ) -> Result<wgpu::Adapter, String> {
         if !force_software {
-            let best_hw = instance
-                .enumerate_adapters(wgpu::Backends::PRIMARY)
-                .into_iter()
-                .filter(|adapter| {
-                    compatible_surface.is_none_or(|surf| adapter.is_surface_supported(surf))
-                })
-                .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
-                .max_by_key(|adapter| adapter_rank(&adapter.get_info(), power_preference));
-            if let Some(adapter) = best_hw {
+            if let Some(adapter) =
+                best_hardware_adapter(instance, power_preference, compatible_surface)
+            {
                 return Ok(adapter);
             }
         }
@@ -3138,12 +3219,26 @@ mod desktop_impl {
             {
                 required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
             }
+            // `MemoryUsage` makes wgpu reserve GPU memory in 8 MB blocks (DirectX 12; Vulkan
+            // starts at 8 MB too) instead of 256 MB ones. The whole UI needs a few tens of MB,
+            // and on an integrated GPU or the software renderer those blocks are system RAM.
             let desc = wgpu::DeviceDescriptor {
                 label: Some("rustcode_wgpu_device"),
                 required_features,
+                required_limits: low_memory_limits(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             };
+            crate::startup_trace::mark("requesting GPU device");
             block_on(adapter.request_device(&desc))
+                .or_else(|_| {
+                    crate::startup_trace::mark("GPU device refused the low-memory settings");
+                    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                        required_limits: low_memory_limits(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                        ..Default::default()
+                    }))
+                })
                 .or_else(|_| block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())))
                 .map_err(|e| format!("Failed to request wgpu device: {e}"))
         }
@@ -3158,7 +3253,37 @@ mod desktop_impl {
         where
             W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
         {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            // Start only this OS's main GPU API first: starting every API also loads the
+            // Vulkan and OpenGL drivers on Windows, which costs startup time and memory even
+            // though the DirectX 12 adapter is the one picked. Only a hardware adapter is taken
+            // here; without one, every API is started and the adapter is chosen as before.
+            if let Some(backends) = preferred_window_backends() {
+                let instance = new_instance(backends);
+                match instance.create_surface(Arc::clone(&window)) {
+                    Ok(surface) => {
+                        crate::startup_trace::mark("GPU instance and surface created");
+                        if let Some(adapter) = best_hardware_adapter(
+                            &instance,
+                            wgpu::PowerPreference::None,
+                            Some(&surface),
+                        ) {
+                            return Self::init_with_adapter(
+                                instance,
+                                surface,
+                                adapter,
+                                width,
+                                height,
+                                scale_factor,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        crate::startup_trace::mark(&format!("preferred GPU API failed: {err}"));
+                    }
+                }
+                crate::startup_trace::mark("no hardware adapter on the preferred GPU API");
+            }
+            let instance = new_instance(wgpu::Backends::all());
             let surface = instance
                 .create_surface(window)
                 .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
@@ -3273,6 +3398,7 @@ mod desktop_impl {
             scale_factor: f32,
             force_software: bool,
         ) -> Result<Self, String> {
+            crate::startup_trace::mark("GPU instance and surface created");
             let adapter = request_adapter_with_options(
                 &instance,
                 wgpu::PowerPreference::None,
@@ -3280,8 +3406,27 @@ mod desktop_impl {
                 force_software,
             )
             .map_err(|e| format!("No compatible GPU adapter found for window surface: {e}"))?;
+            Self::init_with_adapter(instance, surface, adapter, width, height, scale_factor)
+        }
+
+        fn init_with_adapter(
+            instance: wgpu::Instance,
+            surface: wgpu::Surface<'static>,
+            adapter: wgpu::Adapter,
+            width: u32,
+            height: u32,
+            scale_factor: f32,
+        ) -> Result<Self, String> {
+            if crate::startup_trace::enabled() {
+                let info = adapter.get_info();
+                crate::startup_trace::mark(&format!(
+                    "GPU adapter chosen: {} ({:?}, {:?})",
+                    info.name, info.backend, info.device_type
+                ));
+            }
 
             let (device, queue) = Self::request_device_with_optional_features(&adapter)?;
+            crate::startup_trace::mark("GPU device created");
 
             let caps = surface.get_capabilities(&adapter);
             // Scene colours are already sRGB-encoded, so an sRGB target would encode them
@@ -3484,6 +3629,7 @@ mod desktop_impl {
                 });
             }
 
+            crate::startup_trace::mark("GPU pipelines and atlases ready");
             Ok(Self {
                 _instance: instance,
                 device,
@@ -5513,8 +5659,8 @@ pub use crate::render::png_diff::{read_png_rgba, write_png_rgba};
 
 #[cfg(feature = "desktop")]
 pub use desktop_impl::{
-    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
-    ShapedGlyphRun, TextShaper, WgpuRenderSurface,
+    create_configured_font_system, desktop_text_measurer, prewarm_system_fonts, CosmicTextMeasurer,
+    ShapedGlyphInfo, ShapedGlyphRun, TextShaper, WgpuRenderSurface,
 };
 
 #[cfg(test)]
